@@ -1,7 +1,7 @@
 ---
 name: pdf-tools
 description: Use when the user wants to read, summarise, extract text/tables from, split, merge, or fill a PDF. Explains when to read a PDF visually vs. extract its text, and how to manipulate PDFs via code execution.
-version: "1.0"
+version: "1.1"
 license: Apache-2.0
 ---
 
@@ -19,8 +19,7 @@ license: Apache-2.0
 ## Manipulating a PDF (code execution)
 
 Use the code-execution tool. Prefer `pypdf` (pure-Python, no system deps); fall
-back to `pdfplumber` for tables. Install on first use if missing
-(`pip install pypdf`).
+back to `pdfplumber` for tables.
 
 - **Extract text:**
   ```python
