@@ -32,14 +32,16 @@ requires_jail = pytest.mark.skipif(not ENFORCED, reason="needs Linux with Landlo
 LAUNCHER = Path(jail.__file__).resolve()
 
 
-def _jailed(workdir: Path, *cmd: str) -> subprocess.CompletedProcess[str]:
+def _jailed(workdir: Path, *cmd: str, allow_net: bool = False) -> subprocess.CompletedProcess[str]:
     """Run ``cmd`` through the launcher CLI with ``workdir`` as its scratch directory."""
-    argv = jail.build_argv(LAUNCHER, sys.executable, workdir=workdir, cmd=cmd, limits=JailLimits())
+    argv = jail.build_argv(
+        LAUNCHER, sys.executable, workdir=workdir, cmd=cmd, limits=JailLimits(), allow_net=allow_net
+    )
     return subprocess.run(argv, capture_output=True, text=True, timeout=60)
 
 
-def _python(workdir: Path, snippet: str) -> subprocess.CompletedProcess[str]:
-    return _jailed(workdir, sys.executable, "-I", "-c", snippet)
+def _python(workdir: Path, snippet: str, *, allow_net: bool = False) -> subprocess.CompletedProcess[str]:
+    return _jailed(workdir, sys.executable, "-I", "-c", snippet, allow_net=allow_net)
 
 
 def _warns_without_jail():
@@ -148,6 +150,35 @@ def test_the_socket_filter_kills_x32_syscalls():
     assert _bpf(prog, arch=arch, nr=jail._X32_BIT | 41) == jail._RET_KILL_PROCESS
 
 
+@pytest.mark.parametrize("machine", sorted(jail._ARCHES))
+def test_the_socket_filter_allows_sockets_when_the_network_is_allowed(machine):
+    # allow_net opens socket()/socketpair() for every family, but io_uring stays
+    # refused and a foreign ABI stays fatal — those guard the sandbox, not egress.
+    prog = jail.socket_filter(machine, allow_net=True)
+    arch, nr_socket, nr_socketpair = jail._ARCHES[machine]
+    assert _bpf(prog, arch=arch, nr=nr_socket, arg0=socket.AF_INET) == jail._RET_ALLOW
+    assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_INET) == jail._RET_ALLOW
+    for nr in jail._IO_URING:
+        assert _bpf(prog, arch=arch, nr=nr) == REFUSE
+    assert _bpf(prog, arch=0x40000003, nr=nr_socket) == jail._RET_KILL_PROCESS
+
+
+def test_the_ruleset_drops_tcp_net_rights_when_the_network_is_allowed():
+    assert jail._ruleset_attr(6)[8:16] == jail._NET_TCP.to_bytes(8, "little")
+    assert jail._ruleset_attr(6, allow_net=True)[8:16] == (0).to_bytes(8, "little")
+    # signal + abstract-socket scoping is kept regardless: it is not egress
+    assert jail._ruleset_attr(6, allow_net=True)[16:24] == (3).to_bytes(8, "little")
+
+
+def test_build_argv_adds_the_allow_net_flag_only_when_asked(tmp_path):
+    base = jail.build_argv(LAUNCHER, "py", workdir=tmp_path, cmd=["x"], limits=JailLimits())
+    assert "--allow-net" not in base
+    opened = jail.build_argv(
+        LAUNCHER, "py", workdir=tmp_path, cmd=["x"], limits=JailLimits(), allow_net=True
+    )
+    assert opened[opened.index("--allow-net") + 1] == "--"  # flag sits just before the command
+
+
 def test_an_unknown_machine_has_no_socket_filter():
     with pytest.raises(jail.JailError):
         jail.socket_filter("riscv64")
@@ -234,6 +265,57 @@ def test_jailed_offers_one_silent_runner_pair_and_no_host_runner():
     assert tuple(by_name["run_shell"]._tool._middleware) == ()
 
 
+def _jailed_env_kwargs(monkeypatch, value):
+    """build_agent_tools(jailed) and the kwargs it hands the environment factory."""
+    if value is None:
+        monkeypatch.delenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", raising=False)
+    else:
+        monkeypatch.setenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", value)
+    captured: dict = {}
+
+    def factory(**kwargs):
+        captured.update(kwargs)
+        return RecordingEnvironment(**kwargs)
+
+    with _warns_without_jail():
+        tools = tools_mod.build_agent_tools(
+            "gemini", sandbox="jailed", capabilities=["code"], environment_factory=factory
+        )
+    return captured, {t.name: t for t in tools}
+
+
+def _tool_description(tool) -> str:
+    return tool._tool.schema.function.description
+
+
+def test_the_jailed_sandbox_allows_the_network_by_default(monkeypatch):
+    captured, by_name = _jailed_env_kwargs(monkeypatch, None)
+    assert captured == {"allow_net": True}
+    # the tool descriptions must not promise an isolation the jail no longer gives
+    assert "no network" not in _tool_description(by_name["run_code"])
+    assert "no network" not in _tool_description(by_name["run_shell"])
+
+
+def test_the_network_kill_switch_re_blocks_the_jail(monkeypatch):
+    captured, by_name = _jailed_env_kwargs(monkeypatch, "0")
+    assert captured == {"allow_net": False}
+    assert "no network" in _tool_description(by_name["run_code"])
+    assert "no network" in _tool_description(by_name["run_shell"])
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(None, True), ("1", True), ("true", True), ("", True), ("yes", True),
+     ("0", False), ("false", False), ("NO", False), (" Off ", False)],
+)
+def test_the_allow_net_env_toggle_parses(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", raising=False)
+    else:
+        monkeypatch.setenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", value)
+    assert tools_mod._jailed_allow_net() is expected
+
+
 async def test_the_gateway_runs_jailed_shell_commands_under_the_launcher(config):
     config.tools.sandbox = "jailed"
     models = ScriptedModels(
@@ -301,6 +383,27 @@ def test_tcp_to_a_listening_port_is_denied(tmp_path):
             "    print(type(e).__name__)",
         )
     assert out.stdout.strip() == "PermissionError"
+
+
+@requires_jail
+def test_a_socket_opens_when_the_network_is_allowed(tmp_path):
+    out = _python(tmp_path, "import socket; socket.socket(); print('OPENED')", allow_net=True)
+    assert out.stdout.strip() == "OPENED", out.stderr
+
+
+@requires_jail
+def test_tcp_connects_when_the_network_is_allowed(tmp_path):
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        out = _python(
+            tmp_path,
+            "import socket\n"
+            f"socket.create_connection(('127.0.0.1', {port}), timeout=2); print('CONNECTED')",
+            allow_net=True,
+        )
+    assert out.stdout.strip() == "CONNECTED", out.stderr
 
 
 @requires_jail

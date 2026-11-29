@@ -23,10 +23,12 @@ class JailedSandbox(LocalSandbox):
         path: str | os.PathLike[str] | None = None,
         *,
         limits: JailLimits | None = None,
+        allow_net: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(path, **kwargs)
         self._limits = limits or JailLimits()
+        self._allow_net = allow_net
 
     async def exec(
         self,
@@ -43,6 +45,7 @@ class JailedSandbox(LocalSandbox):
             workdir=self.host_workdir,
             cmd=argv,
             limits=self._limits,
+            allow_net=self._allow_net,
         )
         return await super().exec(wrapped, env=env, timeout=timeout)
 
@@ -59,6 +62,7 @@ class JailedEnvironment(SingletonFactory):
         max_output: int = 100_000,
         languages: tuple[CodeLanguage, ...] = ("python", "bash"),
         limits: JailLimits | None = None,
+        allow_net: bool = False,
     ) -> None:
         super().__init__(
             JailedSandbox(
@@ -68,6 +72,7 @@ class JailedEnvironment(SingletonFactory):
                 max_output=max_output,
                 languages=languages,
                 limits=limits,
+                allow_net=allow_net,
             )
         )
 

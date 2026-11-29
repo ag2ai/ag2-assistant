@@ -1,6 +1,15 @@
 """Landlock + seccomp + rlimit launcher: run a command confined, then kill what it left.
 
 Stdlib-only, so it also runs standalone: ``python -I jail.py --workdir DIR -- CMD``.
+
+Outbound network is denied by default (the seccomp filter refuses ``socket()``
+for every family and Landlock denies TCP bind/connect). Pass ``--allow-net`` /
+``allow_net=True`` to lift *both* of those so the command may open sockets; the
+rest of the confinement (workdir-only filesystem, stripped env, signal scoping,
+io_uring refusal, foreign-ABI kill, subreaper cleanup) is unchanged. Allowing
+the network does not weaken the filesystem or secret isolation — where a jailed
+command may *connect* is a destination question for a network policy to answer,
+which neither Landlock nor seccomp can express.
 """
 
 import argparse
@@ -139,9 +148,12 @@ def _workdir_access(abi: int) -> int:
     return _handled_fs(abi) & ~_FS_RIGHTS["ioctl_dev"][0]
 
 
-def _ruleset_attr(abi: int) -> bytes:
-    """``struct landlock_ruleset_attr``, cut to the size this ABI knows."""
-    net = _NET_TCP if abi >= 4 else 0
+def _ruleset_attr(abi: int, allow_net: bool = False) -> bytes:
+    """``struct landlock_ruleset_attr``, cut to the size this ABI knows.
+
+    ``allow_net`` leaves TCP bind/connect unhandled, so Landlock does not mediate
+    it; signal/abstract-socket scoping is kept regardless, as it is not egress."""
+    net = 0 if allow_net else (_NET_TCP if abi >= 4 else 0)
     scoped = _SCOPE_ALL if abi >= 6 else 0
     size = 24 if abi >= 6 else 16 if abi >= 4 else 8
     return struct.pack("<QQQ", _handled_fs(abi), net, scoped)[:size]
@@ -170,15 +182,16 @@ def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access: int) 
         os.close(fd)
 
 
-def apply_landlock(workdir: Path, ro_paths: Sequence[Path]) -> None:
+def apply_landlock(workdir: Path, ro_paths: Sequence[Path], allow_net: bool = False) -> None:
     """Restrict this process to ``workdir`` (rw) and ``ro_paths`` (read+exec), signals scoped.
 
-    Raises :class:`JailError` when the kernel cannot enforce that or any step fails."""
+    Unless ``allow_net``, TCP bind/connect is also denied. Raises :class:`JailError`
+    when the kernel cannot enforce that or any step fails."""
     abi = landlock_abi()
     if abi < MIN_ABI:
         raise JailError(f"Landlock ABI {abi} is too old (needs {MIN_ABI}, Linux 6.12)")
     libc = _libc()
-    attr = _ruleset_attr(abi)
+    attr = _ruleset_attr(abi, allow_net)
     buf = ctypes.create_string_buffer(attr, len(attr))
     ruleset_fd = libc.syscall(
         ctypes.c_long(_NR_CREATE_RULESET), buf, ctypes.c_size_t(len(attr)), ctypes.c_uint32(0)
@@ -202,10 +215,15 @@ def apply_landlock(workdir: Path, ro_paths: Sequence[Path]) -> None:
         os.close(ruleset_fd)
 
 
-def socket_filter(machine: str) -> list[tuple[int, int, int, int]]:
-    """BPF ``(code, jt, jf, k)`` that refuses socket(), io_uring and non-unix socketpair().
+def socket_filter(machine: str, allow_net: bool = False) -> list[tuple[int, int, int, int]]:
+    """BPF ``(code, jt, jf, k)`` that refuses io_uring and, unless ``allow_net``,
+    socket() and non-unix socketpair().
 
-    A foreign syscall ABI (x32, 32-bit compat) kills the process."""
+    A foreign syscall ABI (x32, 32-bit compat) kills the process. io_uring is
+    refused in *both* modes: it runs socket and file operations asynchronously,
+    out of seccomp's syscall-level view, so leaving it open would let a command
+    bypass this filter and Landlock alike — a sandbox-integrity concern that is
+    independent of whether the network itself is permitted."""
     if machine not in _ARCHES:
         raise JailError(f"no socket filter for machine {machine!r}")
     arch, nr_socket, nr_socketpair = _ARCHES[machine]
@@ -218,15 +236,17 @@ def socket_filter(machine: str) -> list[tuple[int, int, int, int]]:
     ]
     if machine == "x86_64":
         prog += [(_BPF_JGE_K, 0, 1, _X32_BIT), (_BPF_RET_K, 0, 0, _RET_KILL_PROCESS)]
-    for nr in (nr_socket, *_IO_URING):
+    for nr in _IO_URING:
         prog += [(_BPF_JEQ_K, 0, 1, nr), (_BPF_RET_K, 0, 0, refuse)]
-    prog += [
-        (_BPF_JEQ_K, 0, 3, nr_socketpair),
-        (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
-        (_BPF_JEQ_K, 1, 0, _AF_UNIX),
-        (_BPF_RET_K, 0, 0, refuse),
-        (_BPF_RET_K, 0, 0, _RET_ALLOW),
-    ]
+    if not allow_net:
+        prog += [(_BPF_JEQ_K, 0, 1, nr_socket), (_BPF_RET_K, 0, 0, refuse)]
+        prog += [
+            (_BPF_JEQ_K, 0, 3, nr_socketpair),
+            (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
+            (_BPF_JEQ_K, 1, 0, _AF_UNIX),
+            (_BPF_RET_K, 0, 0, refuse),
+        ]
+    prog += [(_BPF_RET_K, 0, 0, _RET_ALLOW)]
     return prog
 
 
@@ -243,9 +263,9 @@ class _SockFprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(_SockFilter))]
 
 
-def apply_socket_filter() -> None:
+def apply_socket_filter(allow_net: bool = False) -> None:
     """Install :func:`socket_filter` on this process; needs no_new_privs already set."""
-    prog = socket_filter(os.uname().machine)
+    prog = socket_filter(os.uname().machine, allow_net)
     filters = (_SockFilter * len(prog))(*(_SockFilter(*ins) for ins in prog))
     fprog = _SockFprog(len(prog), filters)
     if _libc().prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
@@ -301,6 +321,7 @@ def confine_and_exec(
     ro_paths: Sequence[Path],
     limits: JailLimits,
     env: Mapping[str, str],
+    allow_net: bool = False,
 ) -> int:
     """Confine this process and ``execve`` ``cmd``; returns only when it did not run.
 
@@ -309,8 +330,8 @@ def confine_and_exec(
         return 2
     try:
         apply_rlimits(limits)
-        apply_landlock(workdir, ro_paths)
-        apply_socket_filter()
+        apply_landlock(workdir, ro_paths, allow_net)
+        apply_socket_filter(allow_net)
         os.chdir(workdir)
     except (JailError, OSError) as e:
         sys.stderr.write(f"[jail] refusing to run unconfined: {e}\n")
@@ -393,6 +414,7 @@ def run_confined(
     ro_paths: Sequence[Path],
     limits: JailLimits,
     env: Mapping[str, str],
+    allow_net: bool = False,
 ) -> int:
     """Run ``cmd`` jailed under a keeper in its own session; nothing it starts outlives it."""
     if landlock_abi() < MIN_ABI:
@@ -408,7 +430,8 @@ def run_confined(
         code = _keep(
             launcher,
             lambda: confine_and_exec(
-                cmd, workdir=workdir, ro_paths=ro_paths, limits=limits, env=env
+                cmd, workdir=workdir, ro_paths=ro_paths, limits=limits, env=env,
+                allow_net=allow_net,
             ),
         )
         os._exit(code)
@@ -417,7 +440,13 @@ def run_confined(
 
 
 def build_argv(
-    launcher: Path, python: str, *, workdir: Path, cmd: Sequence[str], limits: JailLimits
+    launcher: Path,
+    python: str,
+    *,
+    workdir: Path,
+    cmd: Sequence[str],
+    limits: JailLimits,
+    allow_net: bool = False,
 ) -> list[str]:
     """The ``argv`` that runs ``cmd`` under this launcher."""
     return [
@@ -436,6 +465,7 @@ def build_argv(
         str(limits.as_mb),
         "--procs",
         str(limits.procs),
+        *(["--allow-net"] if allow_net else []),
         "--",
         *cmd,
     ]
@@ -450,6 +480,7 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--nofile", type=int, default=defaults.nofile)
     p.add_argument("--as-mb", type=int, default=defaults.as_mb)
     p.add_argument("--procs", type=int, default=defaults.procs)
+    p.add_argument("--allow-net", action="store_true", help="permit outbound sockets (default: denied)")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     ns = p.parse_args(argv)
     if ns.cmd[:1] == ["--"]:
@@ -473,6 +504,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             procs=ns.procs,
         ),
         env=env,
+        allow_net=ns.allow_net,
     )
 
 

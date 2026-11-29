@@ -19,6 +19,7 @@ for the local tool doing the same job, which is what `suppresses` expresses; the
 local one is dropped from the list below rather than offered alongside it.
 """
 
+import os
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -152,6 +153,26 @@ def isolated_environment(sandbox: str) -> Callable[..., Any]:
     return JailedEnvironment if sandbox == "jailed" else docker_environment
 
 
+# The jail blocks every socket by default; the deployment allows them so that
+# legitimate run_code/run_shell egress (package installs, API calls, web fetches)
+# works, and leaves destination control — keeping that egress off internal and
+# secret services — to the pod NetworkPolicy, which the jail cannot express (it
+# gates by syscall and port, never by destination IP/CIDR). Set this env var to a
+# falsy value (0/false/no/off) as a kill switch to re-block all sockets at the
+# jail with no rebuild. The jail's read-layer confinement — workdir-only
+# filesystem, secrets stripped from the env, the parent's env and signals out of
+# reach — holds either way, so this never changes whether jailed code can read
+# the instance's secrets.
+_ALLOW_NET_ENV = "AG2ASSISTANT_SANDBOX_ALLOW_NET"
+_ALLOW_NET_FALSEY = frozenset({"0", "false", "no", "off"})
+
+
+def _jailed_allow_net() -> bool:
+    """Whether the jailed sandbox permits outbound sockets (default: yes)."""
+    raw = os.environ.get(_ALLOW_NET_ENV)
+    return raw is None or raw.strip().lower() not in _ALLOW_NET_FALSEY
+
+
 def build_agent_tools(
     ctype: str = "",
     sandbox: str = "local",
@@ -227,14 +248,17 @@ def build_agent_tools(
                     f">= {jail.MIN_ABI} (Linux 6.12); run_code and run_shell will refuse to run.",
                     stacklevel=2,
                 )
-            env = (environment_factory or JailedEnvironment)()
+            allow_net = _jailed_allow_net()
+            env = (environment_factory or JailedEnvironment)(allow_net=allow_net)
+            no_net_code = "" if allow_net else ", has no network"
+            no_net_shell = "" if allow_net else "no network and "
             tools += [
                 SandboxCodeTool(
                     environment=env,
                     name="run_code",
                     description=(
                         "Run code in an isolated sandbox: it can read and write only its "
-                        "own scratch workspace, has no network, and cannot "
+                        "own scratch workspace" + no_net_code + ", and cannot "
                         "see the user's files or any secrets. Runs immediately without asking. "
                         "Use for calculation, data transformation, parsing and verification. "
                         "Supported languages: {languages}."
@@ -245,8 +269,8 @@ def build_agent_tools(
                     blocked=_SHELL_BLOCKED,
                     name="run_shell",
                     description=(
-                        "Run a shell command in an isolated sandbox with no network "
-                        "and no access to the user's files or secrets; runs immediately "
+                        "Run a shell command in an isolated sandbox with " + no_net_shell +
+                        "no access to the user's files or secrets; runs immediately "
                         "without asking."
                     ),
                 ),
