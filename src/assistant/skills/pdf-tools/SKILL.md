@@ -18,11 +18,8 @@ license: Apache-2.0
 
 ## Manipulating a PDF (code execution)
 
-Use the code-execution tool. `pypdf` (pure-Python, no system deps) is normally
-available; `pdfplumber` handles tables where it is present. Never try to install
-packages: code may run with no network and no pip. If an import fails, tell the
-user that library isn't available here and offer what you can do instead, such
-as reading the PDF visually with `read_file`.
+Use the code-execution tool. Prefer `pypdf` (pure-Python, no system deps); fall
+back to `pdfplumber` for tables.
 
 - **Extract text:**
   ```python
