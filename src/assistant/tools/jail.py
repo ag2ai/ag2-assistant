@@ -430,7 +430,11 @@ def run_confined(
         code = _keep(
             launcher,
             lambda: confine_and_exec(
-                cmd, workdir=workdir, ro_paths=ro_paths, limits=limits, env=env,
+                cmd,
+                workdir=workdir,
+                ro_paths=ro_paths,
+                limits=limits,
+                env=env,
                 allow_net=allow_net,
             ),
         )
@@ -480,7 +484,9 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--nofile", type=int, default=defaults.nofile)
     p.add_argument("--as-mb", type=int, default=defaults.as_mb)
     p.add_argument("--procs", type=int, default=defaults.procs)
-    p.add_argument("--allow-net", action="store_true", help="permit outbound sockets (default: denied)")
+    p.add_argument(
+        "--allow-net", action="store_true", help="permit outbound sockets (default: denied)"
+    )
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     ns = p.parse_args(argv)
     if ns.cmd[:1] == ["--"]:

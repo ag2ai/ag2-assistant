@@ -40,7 +40,9 @@ def _jailed(workdir: Path, *cmd: str, allow_net: bool = False) -> subprocess.Com
     return subprocess.run(argv, capture_output=True, text=True, timeout=60)
 
 
-def _python(workdir: Path, snippet: str, *, allow_net: bool = False) -> subprocess.CompletedProcess[str]:
+def _python(
+    workdir: Path, snippet: str, *, allow_net: bool = False
+) -> subprocess.CompletedProcess[str]:
     return _jailed(workdir, sys.executable, "-I", "-c", snippet, allow_net=allow_net)
 
 
@@ -265,12 +267,15 @@ def test_jailed_offers_one_silent_runner_pair_and_no_host_runner():
     assert tuple(by_name["run_shell"]._tool._middleware) == ()
 
 
-def _jailed_env_kwargs(monkeypatch, value):
-    """build_agent_tools(jailed) and the kwargs it hands the environment factory."""
-    if value is None:
-        monkeypatch.delenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", raising=False)
-    else:
-        monkeypatch.setenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", value)
+def _jailed_env_kwargs(paths, value):
+    """build_agent_tools(jailed) and the kwargs it hands the environment factory.
+
+    The allow-net decision is resolved from AG2ASSISTANT_SANDBOX_ALLOW_NET at the
+    config boundary (config.ToolsConfig.sandbox_allow_net), so drive it through a
+    Config rather than the process environment."""
+    config = Config.for_paths(paths)
+    if value is not None:
+        apply_env_overrides(config, {"AG2ASSISTANT_SANDBOX_ALLOW_NET": value})
     captured: dict = {}
 
     def factory(**kwargs):
@@ -279,7 +284,11 @@ def _jailed_env_kwargs(monkeypatch, value):
 
     with _warns_without_jail():
         tools = tools_mod.build_agent_tools(
-            "gemini", sandbox="jailed", capabilities=["code"], environment_factory=factory
+            "gemini",
+            sandbox="jailed",
+            capabilities=["code"],
+            config=config,
+            environment_factory=factory,
         )
     return captured, {t.name: t for t in tools}
 
@@ -288,16 +297,16 @@ def _tool_description(tool) -> str:
     return tool._tool.schema.function.description
 
 
-def test_the_jailed_sandbox_allows_the_network_by_default(monkeypatch):
-    captured, by_name = _jailed_env_kwargs(monkeypatch, None)
+def test_the_jailed_sandbox_allows_the_network_by_default(paths):
+    captured, by_name = _jailed_env_kwargs(paths, None)
     assert captured == {"allow_net": True}
     # the tool descriptions must not promise an isolation the jail no longer gives
     assert "no network" not in _tool_description(by_name["run_code"])
     assert "no network" not in _tool_description(by_name["run_shell"])
 
 
-def test_the_network_kill_switch_re_blocks_the_jail(monkeypatch):
-    captured, by_name = _jailed_env_kwargs(monkeypatch, "0")
+def test_the_network_kill_switch_re_blocks_the_jail(paths):
+    captured, by_name = _jailed_env_kwargs(paths, "0")
     assert captured == {"allow_net": False}
     assert "no network" in _tool_description(by_name["run_code"])
     assert "no network" in _tool_description(by_name["run_shell"])
@@ -305,15 +314,23 @@ def test_the_network_kill_switch_re_blocks_the_jail(monkeypatch):
 
 @pytest.mark.parametrize(
     "value,expected",
-    [(None, True), ("1", True), ("true", True), ("", True), ("yes", True),
-     ("0", False), ("false", False), ("NO", False), (" Off ", False)],
+    [
+        (None, True),
+        ("1", True),
+        ("true", True),
+        ("", True),
+        ("yes", True),
+        ("0", False),
+        ("false", False),
+        ("NO", False),
+        (" Off ", False),
+    ],
 )
-def test_the_allow_net_env_toggle_parses(monkeypatch, value, expected):
-    if value is None:
-        monkeypatch.delenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", raising=False)
-    else:
-        monkeypatch.setenv("AG2ASSISTANT_SANDBOX_ALLOW_NET", value)
-    assert tools_mod._jailed_allow_net() is expected
+def test_the_allow_net_env_toggle_parses(paths, value, expected):
+    config = Config.for_paths(paths)
+    if value is not None:
+        apply_env_overrides(config, {"AG2ASSISTANT_SANDBOX_ALLOW_NET": value})
+    assert config.tools.sandbox_allow_net is expected
 
 
 async def test_the_gateway_runs_jailed_shell_commands_under_the_launcher(config):
