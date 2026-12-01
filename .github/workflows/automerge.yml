@@ -32,9 +32,10 @@ jobs:
             echo 'Not a verified Dependabot head; leaving this PR for manual review.'
             exit 0
           fi
-          approved=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
-            --jq "flatten | map(select(.user.login == \"github-actions[bot]\" and
-              .state == \"APPROVED\" and .commit_id == \"$HEAD_SHA\")) | length")
+          reviews=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews")
+          approved=$(jq --arg head "$HEAD_SHA" 'flatten | map(select(.user.login ==
+            "github-actions[bot]" and .state == "APPROVED" and .commit_id == $head)) | length' \
+            <<< "$reviews")
           if [ "$approved" -eq 0 ]; then
             gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
               -f event=APPROVE -f commit_id="$HEAD_SHA" > /dev/null
