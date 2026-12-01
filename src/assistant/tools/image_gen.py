@@ -95,7 +95,10 @@ def _image_agent(config: Config):
     if provider == "gemini":
         image_model = config.image_model or DEFAULT_GEMINI_IMAGE_MODEL
         gemini_cfg = GeminiConfig(
-            model=image_model, api_key=key, response_modalities=["TEXT", "IMAGE"]
+            model=image_model,
+            api_key=key,
+            api_version=options.get("api_version", "v1beta"),
+            response_modalities=["TEXT", "IMAGE"],
         )
         return Agent("imager", config=gemini_cfg)
     if provider == "openai":
