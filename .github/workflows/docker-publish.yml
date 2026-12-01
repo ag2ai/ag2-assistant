@@ -42,7 +42,7 @@ jobs:
       contents: read
       packages: write # push to GHCR with the built-in GITHUB_TOKEN
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
 
@@ -82,7 +82,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           # Artifact names must be unique per job, and a platform like `linux/amd64`
           # contains a `/`, which artifact names disallow — so index the matrix leg.

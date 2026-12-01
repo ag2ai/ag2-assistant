@@ -14,7 +14,7 @@ jobs:
     env:
       RUFF_VERSION: "0.15.18"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.8" # matches the pin in Dockerfile
@@ -27,7 +27,7 @@ jobs:
     name: uv.lock is in sync
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.8" # matches the pin in Dockerfile
@@ -42,7 +42,7 @@ jobs:
     name: Python typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.8"
@@ -75,7 +75,7 @@ jobs:
       # The single leg that also collects coverage; must be the newest in the matrix.
       COVERAGE_PYTHON: "3.14"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.8" # matches the pin in Dockerfile
@@ -109,8 +109,8 @@ jobs:
     name: SPA bundle is up to date
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -137,8 +137,8 @@ jobs:
     name: Web typecheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
