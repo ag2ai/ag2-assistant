@@ -178,16 +178,7 @@ class ToolsConfig(BaseModel):
     # Let web_fetch reach loopback, private and link-local hosts
     # (env: AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE).
     web_fetch_allow_private: bool = False
-    # The jailed sandbox permits outbound sockets by default so legitimate
-    # run_code/run_shell egress (package installs, API calls, web fetches) works;
-    # destination control — keeping that egress off internal/secret services — is
-    # left to the pod NetworkPolicy, which the jail cannot express (it gates by
-    # syscall and port, never by destination IP/CIDR). Set the env var to a falsy
-    # value (0/false/no/off) as a kill switch to re-block all sockets at the jail
-    # with no rebuild. The jail's read-layer confinement (workdir-only FS, secrets
-    # stripped from the env, parent env and signals out of reach) holds either way,
-    # so this never changes whether jailed code can read the instance's secrets
-    # (env: AG2ASSISTANT_SANDBOX_ALLOW_NET).
+    # Allow jailed TCP and UDP egress (env: AG2ASSISTANT_SANDBOX_ALLOW_NET).
     sandbox_allow_net: bool = True
 
 
@@ -431,7 +422,7 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
     if v := get("AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE"):
         cfg.tools.web_fetch_allow_private = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := get("AG2ASSISTANT_SANDBOX_ALLOW_NET"):
-        cfg.tools.sandbox_allow_net = v.strip().lower() not in {"0", "false", "no", "off"}
+        cfg.tools.sandbox_allow_net = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := get("AG2ASSISTANT_AGGREGATE_EVERY_N"):
         try:
             cfg.memory.aggregate_every_n_turns = int(v)

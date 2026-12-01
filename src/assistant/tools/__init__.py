@@ -227,10 +227,7 @@ def build_agent_tools(
                     f">= {jail.MIN_ABI} (Linux 6.12); run_code and run_shell will refuse to run.",
                     stacklevel=2,
                 )
-            # Allow-by-default lives here, in the deployment wiring, not in the jail
-            # library (JailedSandbox stays fail-closed); the kill switch is the
-            # config field resolved from AG2ASSISTANT_SANDBOX_ALLOW_NET.
-            allow_net = config.tools.sandbox_allow_net if config is not None else True
+            allow_net = config is None or config.tools.sandbox_allow_net
             env = (environment_factory or JailedEnvironment)(allow_net=allow_net)
             no_net_code = "" if allow_net else ", has no network"
             no_net_shell = "" if allow_net else "no network and "

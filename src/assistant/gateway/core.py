@@ -163,6 +163,8 @@ _ISOLATED = frozenset({"docker", "jailed"})
 def _sandbox_key(config: Config) -> str:
     """The lease key of the isolated code backend `config` asks for."""
     tools = config.tools
+    if tools.sandbox == "jailed":
+        return fingerprint([tools.sandbox, tools.sandbox_allow_net])
     return fingerprint([tools.sandbox, tools.docker_image, tools.docker_network])
 
 

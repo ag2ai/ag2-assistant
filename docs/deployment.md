@@ -179,10 +179,15 @@ or `jailed` offers no code or shell tool at all.
 | Confines | How |
 |----------|-----|
 | Files | read+write only in the sandbox's scratch directory, read+exec on the runtime (`/usr`, `/lib`, the Python prefix, a few `/etc` files); everything else, `/proc` and secret mounts included, is denied |
-| Network | `socket()` and io_uring are refused, so no TCP, MPTCP, UDP, DNS, ICMP or unix socket can be opened; only `socketpair()` between the command's own processes works |
+| Network | IPv4/IPv6 stream and datagram sockets are allowed by default; Unix sockets (other than `socketpair()`), raw sockets, explicit TCP binds and io_uring are denied. With the network turned off, only `socketpair()` works. |
 | Processes | jailed code cannot signal or ptrace the assistant; every process a command starts, background and `setsid` ones included, is killed when the command ends or times out |
 | Environment | only `PATH`, locale, `TZ`, `TERM` and `PYTHONHASHSEED` are passed on |
 | Resources | CPU time, file size, open files and address space (4 GiB) are capped, and a command may start at most 128 more tasks than its user already runs |
+
+Set `AG2ASSISTANT_SANDBOX_ALLOW_NET=false` to block all jailed networking.
+While it is on, commands can reach localhost, including the assistant gateway and services
+in the same pod. Enable this only where those services have an independent access
+boundary. A Kubernetes NetworkPolicy can limit traffic leaving the pod.
 
 What it does not confine: skill scripts, which run on the host as they do with `local`. The
 scratch directory lasts as long as the profile's sandbox, so files persist across calls and
@@ -260,6 +265,7 @@ Notes:
 | `AG2ASSISTANT_DATA_DIR` | install root: secrets, profiles, config, memory | `/data` |
 | `AG2ASSISTANT_WORKSPACE` | the agent's readable/writable file space | `/workspace` |
 | `AG2ASSISTANT_SANDBOX` | `local` (in-container), `docker` (sibling containers) or `jailed` (Landlock, see [below](#jailed-sandbox)) | `local` |
+| `AG2ASSISTANT_SANDBOX_ALLOW_NET` | Allow jailed IPv4/IPv6 stream and datagram sockets; only `1`/`true`/`yes`/`on` keep it on once set | `true` |
 | `AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE` | set to `true` to let `web_fetch` reach loopback, private and link-local hosts | `false` |
 | `AG2ASSISTANT_DISABLE_NATIVE_TOOLS` | set to `true` to remove the tools that only work in the native app | `false` |
 | `TZ` | IANA timezone for scheduled tasks (wall-clock local) — **set this** | unset → `UTC` |

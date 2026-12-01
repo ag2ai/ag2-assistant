@@ -2,14 +2,6 @@
 
 Stdlib-only, so it also runs standalone: ``python -I jail.py --workdir DIR -- CMD``.
 
-Outbound network is denied by default (the seccomp filter refuses ``socket()``
-for every family and Landlock denies TCP bind/connect). Pass ``--allow-net`` /
-``allow_net=True`` to lift *both* of those so the command may open sockets; the
-rest of the confinement (workdir-only filesystem, stripped env, signal scoping,
-io_uring refusal, foreign-ABI kill, subreaper cleanup) is unchanged. Allowing
-the network does not weaken the filesystem or secret isolation — where a jailed
-command may *connect* is a destination question for a network policy to answer,
-which neither Landlock nor seccomp can express.
 """
 
 import argparse
@@ -62,7 +54,8 @@ _FILE_ONLY = sum(
 )
 _READ_EXEC = _FS_RIGHTS["read_file"][0] | _FS_RIGHTS["read_dir"][0] | _FS_RIGHTS["execute"][0]
 _READ_WRITE = _FS_RIGHTS["read_file"][0] | _FS_RIGHTS["write_file"][0]
-_NET_TCP = (1 << 0) | (1 << 1)  # bind + connect, ABI 4
+_NET_BIND_TCP = 1 << 0
+_NET_TCP = _NET_BIND_TCP | (1 << 1)  # bind + connect, ABI 4
 _SCOPE_ALL = (1 << 0) | (1 << 1)  # abstract unix sockets + signals, ABI 6
 
 #: The lowest ABI that also scopes signals; below it the jail refuses to run.
@@ -72,6 +65,7 @@ MIN_ABI = 6
 _BPF_LD_W_ABS = 0x20
 _BPF_JEQ_K = 0x15
 _BPF_JGE_K = 0x35
+_BPF_AND_K = 0x54
 _BPF_RET_K = 0x06
 _SECCOMP_MODE_FILTER = 2
 _RET_KILL_PROCESS = 0x80000000
@@ -104,6 +98,7 @@ _DEFAULT_RO = (
     sys.base_prefix,
     sys.prefix,
 )
+_NETWORK_RO = ("/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs")
 _DEV_NODES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
 _ENV_ALLOW = frozenset({"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "PYTHONHASHSEED"})
 
@@ -149,11 +144,8 @@ def _workdir_access(abi: int) -> int:
 
 
 def _ruleset_attr(abi: int, allow_net: bool = False) -> bytes:
-    """``struct landlock_ruleset_attr``, cut to the size this ABI knows.
-
-    ``allow_net`` leaves TCP bind/connect unhandled, so Landlock does not mediate
-    it; signal/abstract-socket scoping is kept regardless, as it is not egress."""
-    net = 0 if allow_net else (_NET_TCP if abi >= 4 else 0)
+    """Pack the Landlock ruleset fields supported by this ABI."""
+    net = (_NET_BIND_TCP if allow_net else _NET_TCP) if abi >= 4 else 0
     scoped = _SCOPE_ALL if abi >= 6 else 0
     size = 24 if abi >= 6 else 16 if abi >= 4 else 8
     return struct.pack("<QQQ", _handled_fs(abi), net, scoped)[:size]
@@ -183,10 +175,7 @@ def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access: int) 
 
 
 def apply_landlock(workdir: Path, ro_paths: Sequence[Path], allow_net: bool = False) -> None:
-    """Restrict this process to ``workdir`` (rw) and ``ro_paths`` (read+exec), signals scoped.
-
-    Unless ``allow_net``, TCP bind/connect is also denied. Raises :class:`JailError`
-    when the kernel cannot enforce that or any step fails."""
+    """Restrict filesystem access, TCP operations, signals, and abstract Unix sockets."""
     abi = landlock_abi()
     if abi < MIN_ABI:
         raise JailError(f"Landlock ABI {abi} is too old (needs {MIN_ABI}, Linux 6.12)")
@@ -216,14 +205,7 @@ def apply_landlock(workdir: Path, ro_paths: Sequence[Path], allow_net: bool = Fa
 
 
 def socket_filter(machine: str, allow_net: bool = False) -> list[tuple[int, int, int, int]]:
-    """BPF ``(code, jt, jf, k)`` that refuses io_uring and, unless ``allow_net``,
-    socket() and non-unix socketpair().
-
-    A foreign syscall ABI (x32, 32-bit compat) kills the process. io_uring is
-    refused in *both* modes: it runs socket and file operations asynchronously,
-    out of seccomp's syscall-level view, so leaving it open would let a command
-    bypass this filter and Landlock alike — a sandbox-integrity concern that is
-    independent of whether the network itself is permitted."""
+    """Filter socket families and types, io_uring, and foreign syscall ABIs."""
     if machine not in _ARCHES:
         raise JailError(f"no socket filter for machine {machine!r}")
     arch, nr_socket, nr_socketpair = _ARCHES[machine]
@@ -238,14 +220,28 @@ def socket_filter(machine: str, allow_net: bool = False) -> list[tuple[int, int,
         prog += [(_BPF_JGE_K, 0, 1, _X32_BIT), (_BPF_RET_K, 0, 0, _RET_KILL_PROCESS)]
     for nr in _IO_URING:
         prog += [(_BPF_JEQ_K, 0, 1, nr), (_BPF_RET_K, 0, 0, refuse)]
-    if not allow_net:
-        prog += [(_BPF_JEQ_K, 0, 1, nr_socket), (_BPF_RET_K, 0, 0, refuse)]
+    if allow_net:
         prog += [
-            (_BPF_JEQ_K, 0, 3, nr_socketpair),
+            (_BPF_JEQ_K, 0, 10, nr_socket),
             (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
-            (_BPF_JEQ_K, 1, 0, _AF_UNIX),
+            (_BPF_JEQ_K, 2, 0, 2),  # AF_INET
+            (_BPF_JEQ_K, 1, 0, 10),  # AF_INET6
             (_BPF_RET_K, 0, 0, refuse),
+            (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0 + 8),
+            (_BPF_AND_K, 0, 0, 0xF),
+            (_BPF_JEQ_K, 2, 0, 1),  # SOCK_STREAM
+            (_BPF_JEQ_K, 1, 0, 2),  # SOCK_DGRAM
+            (_BPF_RET_K, 0, 0, refuse),
+            (_BPF_RET_K, 0, 0, _RET_ALLOW),
         ]
+    else:
+        prog += [(_BPF_JEQ_K, 0, 1, nr_socket), (_BPF_RET_K, 0, 0, refuse)]
+    prog += [
+        (_BPF_JEQ_K, 0, 3, nr_socketpair),
+        (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
+        (_BPF_JEQ_K, 1, 0, _AF_UNIX),
+        (_BPF_RET_K, 0, 0, refuse),
+    ]
     prog += [(_BPF_RET_K, 0, 0, _RET_ALLOW)]
     return prog
 
@@ -501,7 +497,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     return run_confined(
         ns.cmd,
         workdir=ns.workdir.resolve(),
-        ro_paths=[Path(p) for p in _DEFAULT_RO],
+        ro_paths=[Path(p) for p in (*_DEFAULT_RO, *(_NETWORK_RO if ns.allow_net else ()))],
         limits=JailLimits(
             cpu_sec=ns.cpu_sec,
             fsize_mb=ns.fsize_mb,

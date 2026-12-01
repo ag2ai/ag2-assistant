@@ -111,9 +111,14 @@ def test_ruleset_attr_carries_only_the_fields_the_abi_knows():
     assert jail._ruleset_attr(6)[16:24] == (3).to_bytes(8, "little")
 
 
-def _bpf(prog, *, arch: int, nr: int, arg0: int = 0) -> int:
+def _bpf(prog, *, arch: int, nr: int, arg0: int = 0, arg1: int = 0) -> int:
     """Run a classic-BPF seccomp program over one syscall and return its action."""
-    data = {jail._DATA_ARCH: arch, jail._DATA_NR: nr, jail._DATA_ARG0: arg0}
+    data = {
+        jail._DATA_ARCH: arch,
+        jail._DATA_NR: nr,
+        jail._DATA_ARG0: arg0,
+        jail._DATA_ARG0 + 8: arg1,
+    }
     acc, pc = 0, 0
     while True:
         code, jt, jf, k = prog[pc]
@@ -121,6 +126,8 @@ def _bpf(prog, *, arch: int, nr: int, arg0: int = 0) -> int:
             return k
         if code == jail._BPF_LD_W_ABS:
             acc, pc = data[k], pc + 1
+        elif code == jail._BPF_AND_K:
+            acc, pc = acc & k, pc + 1
         elif code == jail._BPF_JEQ_K:
             pc += 1 + (jt if acc == k else jf)
         elif code == jail._BPF_JGE_K:
@@ -154,20 +161,23 @@ def test_the_socket_filter_kills_x32_syscalls():
 
 @pytest.mark.parametrize("machine", sorted(jail._ARCHES))
 def test_the_socket_filter_allows_sockets_when_the_network_is_allowed(machine):
-    # allow_net opens socket()/socketpair() for every family, but io_uring stays
-    # refused and a foreign ABI stays fatal — those guard the sandbox, not egress.
     prog = jail.socket_filter(machine, allow_net=True)
     arch, nr_socket, nr_socketpair = jail._ARCHES[machine]
-    assert _bpf(prog, arch=arch, nr=nr_socket, arg0=socket.AF_INET) == jail._RET_ALLOW
-    assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_INET) == jail._RET_ALLOW
+    for family in (2, 10):  # Linux AF_INET and AF_INET6
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            assert _bpf(prog, arch=arch, nr=nr_socket, arg0=family, arg1=kind) == jail._RET_ALLOW
+        assert _bpf(prog, arch=arch, nr=nr_socket, arg0=family, arg1=socket.SOCK_RAW) == REFUSE
+    assert _bpf(prog, arch=arch, nr=nr_socket, arg0=socket.AF_UNIX) == REFUSE
+    assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_UNIX) == jail._RET_ALLOW
+    assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_INET) == REFUSE
     for nr in jail._IO_URING:
         assert _bpf(prog, arch=arch, nr=nr) == REFUSE
     assert _bpf(prog, arch=0x40000003, nr=nr_socket) == jail._RET_KILL_PROCESS
 
 
-def test_the_ruleset_drops_tcp_net_rights_when_the_network_is_allowed():
+def test_the_ruleset_keeps_tcp_bind_restricted_when_the_network_is_allowed():
     assert jail._ruleset_attr(6)[8:16] == jail._NET_TCP.to_bytes(8, "little")
-    assert jail._ruleset_attr(6, allow_net=True)[8:16] == (0).to_bytes(8, "little")
+    assert jail._ruleset_attr(6, allow_net=True)[8:16] == jail._NET_BIND_TCP.to_bytes(8, "little")
     # signal + abstract-socket scoping is kept regardless: it is not egress
     assert jail._ruleset_attr(6, allow_net=True)[16:24] == (3).to_bytes(8, "little")
 
@@ -267,49 +277,22 @@ def test_jailed_offers_one_silent_runner_pair_and_no_host_runner():
     assert tuple(by_name["run_shell"]._tool._middleware) == ()
 
 
-def _jailed_env_kwargs(paths, value):
-    """build_agent_tools(jailed) and the kwargs it hands the environment factory.
-
-    The allow-net decision is resolved from AG2ASSISTANT_SANDBOX_ALLOW_NET at the
-    config boundary (config.ToolsConfig.sandbox_allow_net), so drive it through a
-    Config rather than the process environment."""
+@pytest.mark.parametrize("value, enabled", [(None, True), ("1", True), ("0", False)])
+def test_jailed_runner_descriptions_reflect_network_policy(paths, value, enabled):
     config = Config.for_paths(paths)
     if value is not None:
         apply_env_overrides(config, {"AG2ASSISTANT_SANDBOX_ALLOW_NET": value})
-    captured: dict = {}
-
-    def factory(**kwargs):
-        captured.update(kwargs)
-        return RecordingEnvironment(**kwargs)
-
     with _warns_without_jail():
         tools = tools_mod.build_agent_tools(
             "gemini",
             sandbox="jailed",
             capabilities=["code"],
             config=config,
-            environment_factory=factory,
+            environment_factory=RecordingEnvironment,
         )
-    return captured, {t.name: t for t in tools}
-
-
-def _tool_description(tool) -> str:
-    return tool._tool.schema.function.description
-
-
-def test_the_jailed_sandbox_allows_the_network_by_default(paths):
-    captured, by_name = _jailed_env_kwargs(paths, None)
-    assert captured == {"allow_net": True}
-    # the tool descriptions must not promise an isolation the jail no longer gives
-    assert "no network" not in _tool_description(by_name["run_code"])
-    assert "no network" not in _tool_description(by_name["run_shell"])
-
-
-def test_the_network_kill_switch_re_blocks_the_jail(paths):
-    captured, by_name = _jailed_env_kwargs(paths, "0")
-    assert captured == {"allow_net": False}
-    assert "no network" in _tool_description(by_name["run_code"])
-    assert "no network" in _tool_description(by_name["run_shell"])
+    by_name = {tool.name: tool for tool in tools}
+    for name in ("run_code", "run_shell"):
+        assert ("no network" in by_name[name]._tool.schema.function.description) is not enabled
 
 
 @pytest.mark.parametrize(
@@ -324,6 +307,7 @@ def test_the_network_kill_switch_re_blocks_the_jail(paths):
         ("false", False),
         ("NO", False),
         (" Off ", False),
+        ("nope", False),
     ],
 )
 def test_the_allow_net_env_toggle_parses(paths, value, expected):
@@ -358,6 +342,36 @@ async def test_the_gateway_runs_jailed_shell_commands_under_the_launcher(config)
     assert len(results) == 1
     expected = "jailed-ran" if ENFORCED else "[jail] refusing to run unconfined"
     assert expected in results[0]
+
+
+@requires_jail
+async def test_gateway_reloads_jailed_network_policy(config):
+    config.tools.sandbox = "jailed"
+    command = f"""{sys.executable} -I -c 'import socket; socket.socket(); print("socket-opened")'"""
+    models = ScriptedModels(
+        script=lambda cfg, model: [
+            ToolCallEvent(name="run_shell", arguments=json.dumps({"command": command})),
+            "done",
+        ]
+    )
+    gateway = real_gateway(config, memory=False, onboard=False, model_factory=models)
+    results = []
+
+    async def collect(event):
+        if isinstance(event, ToolResultEvent):
+            results.append(event.result.parts[0].content)
+
+    await gateway.start()
+    (await gateway.stream_for("jail")).subscribe(collect)
+    try:
+        for turn, enabled in enumerate((True, False, True)):
+            config.tools.sandbox_allow_net = enabled
+            await gateway.send_message(f"Run command {turn}", chat_id="jail")
+            assert len(results) == turn + 1
+            expected = "socket-opened" if enabled else "PermissionError"
+            assert expected in results[-1]
+    finally:
+        await gateway.close()
 
 
 # --- enforcement (Linux, Landlock ABI >= 4) ---------------------------------
@@ -417,7 +431,7 @@ def test_tcp_connects_when_the_network_is_allowed(tmp_path):
         out = _python(
             tmp_path,
             "import socket\n"
-            f"socket.create_connection(('127.0.0.1', {port}), timeout=2); print('CONNECTED')",
+            f"socket.create_connection(('localhost', {port}), timeout=2); print('CONNECTED')",
             allow_net=True,
         )
     assert out.stdout.strip() == "CONNECTED", out.stderr
