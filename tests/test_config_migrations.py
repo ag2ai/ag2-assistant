@@ -119,6 +119,22 @@ other: *body
     assert after["llm_configs"]["configs"][1]["params"] == {"max_tokens": 500}
 
 
+def test_upgrade_removes_null_sampling_options_after_the_13_migration(paths):
+    old_marker = paths.config_yaml.parent / ".migrations" / "ag2-1.3-anthropic-sampling"
+    old_marker.parent.mkdir(parents=True)
+    old_marker.write_text("1\n")
+    store = LlmConfigStore(paths)
+    entry = store.save_config({"name": "A", "type": "anthropic", "model": "claude"})
+    data = read_yaml(paths.config_yaml)
+    data["llm_configs"]["configs"][0]["options"] = {"temperature": None, "max_tokens": 500}
+    write_yaml(paths.config_yaml, data)
+
+    migrate_anthropic_sampling(paths.config_yaml)
+
+    assert store.get_config(entry["id"])["options"] == {"max_tokens": 500}
+    assert sampling_marker(paths.config_yaml).exists()
+
+
 @pytest.mark.parametrize("content", ["llm: [broken", "- not a mapping"])
 def test_bad_yaml_is_retryable_after_repair(paths, content):
     paths.root.mkdir(parents=True)
@@ -227,10 +243,11 @@ async def test_gateway_start_adopts_saved_options_before_the_first_turn(paths):
 
 @pytest.mark.parametrize("key", ["temperature", "top_p", "top_k"])
 @pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("value", [0.5, None])
 def test_new_anthropic_sampling_options_are_refused_at_save_and_model_boundaries(
-    paths, key, nested
+    paths, key, nested, value
 ):
-    options = {"extra_body": {key: 0.5}} if nested else {key: 0.5}
+    options = {"extra_body": {key: value}} if nested else {key: value}
     with pytest.raises(ValueError, match=key):
         LlmConfigStore(paths).save_config(
             {"name": "A", "type": "anthropic", "model": "claude", "options": options}

@@ -188,6 +188,7 @@ def model_config(config: Config, model: str | None = None):
     gemini_kwargs: dict[str, Any] = {
         "model": model,
         "api_key": api_key,
+        "api_version": "v1beta",
         "max_output_tokens": 32768,
         "streaming": config.llm.streaming,
         **opts,

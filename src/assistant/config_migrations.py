@@ -22,7 +22,7 @@ def _without_sampling(value):
 
 def sampling_marker(config_path: Path) -> Path:
     """The file recording that ``config_path`` has been adopted."""
-    return config_path.parent / ".migrations" / "ag2-1.3-anthropic-sampling"
+    return config_path.parent / ".migrations" / "ag2-1.4-anthropic-sampling"
 
 
 def migrate_anthropic_sampling(config_path: Path) -> None:
