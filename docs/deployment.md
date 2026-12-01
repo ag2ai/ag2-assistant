@@ -179,19 +179,37 @@ or `jailed` offers no code or shell tool at all.
 | Confines | How |
 |----------|-----|
 | Files | read+write only in the sandbox's scratch directory, read+exec on the runtime (`/usr`, `/lib`, the Python prefix, a few `/etc` files); everything else, `/proc` and secret mounts included, is denied |
-| Network | IPv4/IPv6 stream and datagram sockets are allowed by default; Unix sockets (other than `socketpair()`), raw sockets, explicit TCP binds and io_uring are denied. With the network turned off, only `socketpair()` works. |
+| Network | Off by default: only Unix `socketpair()` works. Opting in allows IPv4/IPv6 stream and datagram clients. Unix `socket()`, raw sockets, explicit binds, listening, accepting connections and io_uring remain denied. |
 | Processes | jailed code cannot signal or ptrace the assistant; every process a command starts, background and `setsid` ones included, is killed when the command ends or times out |
 | Environment | only `PATH`, locale, `TZ`, `TERM` and `PYTHONHASHSEED` are passed on |
 | Resources | CPU time, file size, open files and address space (4 GiB) are capped, and a command may start at most 128 more tasks than its user already runs |
 
-Set `AG2ASSISTANT_SANDBOX_ALLOW_NET=false` to block all jailed networking.
-While it is on, commands can reach localhost, including the assistant gateway and services
-in the same pod. Enable this only where those services have an independent access
-boundary. A Kubernetes NetworkPolicy can limit traffic leaving the pod.
+To opt in, set `AG2ASSISTANT_SANDBOX_ALLOW_NET=true` or set `tools.sandbox_allow_net: true`
+in `config.yaml`. The environment variable takes precedence when present; `false` or an
+empty value disables networking even if the file enables it. Existing jailed installs
+stay offline unless they opt in.
 
-What it does not confine: skill scripts, which run on the host as they do with `local`. The
-scratch directory lasts as long as the profile's sandbox, so files persist across calls and
-chats.
+When enabled, commands can reach localhost, including the assistant gateway and other
+services in the same pod. Enable this only where those services have an independent access
+boundary. A Kubernetes NetworkPolicy can limit traffic leaving the pod, but not loopback
+traffic within it. Datagram clients can receive packets on their automatically assigned
+ports; use network policy if you need to restrict packet sources or destinations.
+
+To install Python packages from inside the standard container with networking enabled,
+create a virtual environment in scratch rather than modifying the assistant's environment:
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install idna
+```
+
+Changes in `config.yaml` apply to new turns without clearing scratch. A turn already in
+progress retains the policy it started with. To change the environment override, restart
+the process with the updated environment.
+
+What it does not confine: skill scripts, which run on the host as they do with `local`.
+Scratch files persist across calls and chats until the profile stops using the jailed sandbox
+or the gateway shuts down.
 
 ### Coding agents from Docker (ACP host bridge)
 
@@ -265,7 +283,7 @@ Notes:
 | `AG2ASSISTANT_DATA_DIR` | install root: secrets, profiles, config, memory | `/data` |
 | `AG2ASSISTANT_WORKSPACE` | the agent's readable/writable file space | `/workspace` |
 | `AG2ASSISTANT_SANDBOX` | `local` (in-container), `docker` (sibling containers) or `jailed` (Landlock, see [below](#jailed-sandbox)) | `local` |
-| `AG2ASSISTANT_SANDBOX_ALLOW_NET` | Allow jailed IPv4/IPv6 stream and datagram sockets; only `1`/`true`/`yes`/`on` keep it on once set | `true` |
+| `AG2ASSISTANT_SANDBOX_ALLOW_NET` | Opt into jailed IPv4/IPv6 stream and datagram sockets with `1`/`true`/`yes`/`on`; any other value disables networking | `false` |
 | `AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE` | set to `true` to let `web_fetch` reach loopback, private and link-local hosts | `false` |
 | `AG2ASSISTANT_DISABLE_NATIVE_TOOLS` | set to `true` to remove the tools that only work in the native app | `false` |
 | `TZ` | IANA timezone for scheduled tasks (wall-clock local) — **set this** | unset → `UTC` |

@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -142,7 +143,7 @@ REFUSE = jail._RET_ERRNO | 13
 @pytest.mark.parametrize("machine", sorted(jail._ARCHES))
 def test_the_socket_filter_refuses_every_socket_but_a_unix_pair(machine):
     prog = jail.socket_filter(machine)
-    arch, nr_socket, nr_socketpair = jail._ARCHES[machine]
+    arch, nr_socket, nr_socketpair, _ = jail._ARCHES[machine]
     assert _bpf(prog, arch=arch, nr=nr_socket, arg0=socket.AF_INET) == REFUSE
     assert _bpf(prog, arch=arch, nr=nr_socket, arg0=socket.AF_UNIX) == REFUSE
     assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_INET) == REFUSE
@@ -162,7 +163,7 @@ def test_the_socket_filter_kills_x32_syscalls():
 @pytest.mark.parametrize("machine", sorted(jail._ARCHES))
 def test_the_socket_filter_allows_sockets_when_the_network_is_allowed(machine):
     prog = jail.socket_filter(machine, allow_net=True)
-    arch, nr_socket, nr_socketpair = jail._ARCHES[machine]
+    arch, nr_socket, nr_socketpair, server_ops = jail._ARCHES[machine]
     for family in (2, 10):  # Linux AF_INET and AF_INET6
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             assert _bpf(prog, arch=arch, nr=nr_socket, arg0=family, arg1=kind) == jail._RET_ALLOW
@@ -170,7 +171,7 @@ def test_the_socket_filter_allows_sockets_when_the_network_is_allowed(machine):
     assert _bpf(prog, arch=arch, nr=nr_socket, arg0=socket.AF_UNIX) == REFUSE
     assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_UNIX) == jail._RET_ALLOW
     assert _bpf(prog, arch=arch, nr=nr_socketpair, arg0=socket.AF_INET) == REFUSE
-    for nr in jail._IO_URING:
+    for nr in (*jail._IO_URING, *server_ops):
         assert _bpf(prog, arch=arch, nr=nr) == REFUSE
     assert _bpf(prog, arch=0x40000003, nr=nr_socket) == jail._RET_KILL_PROCESS
 
@@ -178,7 +179,6 @@ def test_the_socket_filter_allows_sockets_when_the_network_is_allowed(machine):
 def test_the_ruleset_keeps_tcp_bind_restricted_when_the_network_is_allowed():
     assert jail._ruleset_attr(6)[8:16] == jail._NET_TCP.to_bytes(8, "little")
     assert jail._ruleset_attr(6, allow_net=True)[8:16] == jail._NET_BIND_TCP.to_bytes(8, "little")
-    # signal + abstract-socket scoping is kept regardless: it is not egress
     assert jail._ruleset_attr(6, allow_net=True)[16:24] == (3).to_bytes(8, "little")
 
 
@@ -273,11 +273,13 @@ def test_jailed_offers_one_silent_runner_pair_and_no_host_runner():
         )
     by_name = {t.name: t for t in tools}
     assert set(by_name) == {"run_code", "run_shell"}
+    for tool in by_name.values():
+        assert "no network" in tool._tool.schema.function.description
     assert tuple(by_name["run_code"]._tool._middleware) == ()
     assert tuple(by_name["run_shell"]._tool._middleware) == ()
 
 
-@pytest.mark.parametrize("value, enabled", [(None, True), ("1", True), ("0", False)])
+@pytest.mark.parametrize("value, enabled", [(None, False), ("1", True), ("0", False)])
 def test_jailed_runner_descriptions_reflect_network_policy(paths, value, enabled):
     config = Config.for_paths(paths)
     if value is not None:
@@ -298,10 +300,10 @@ def test_jailed_runner_descriptions_reflect_network_policy(paths, value, enabled
 @pytest.mark.parametrize(
     "value,expected",
     [
-        (None, True),
+        (None, False),
         ("1", True),
         ("true", True),
-        ("", True),
+        ("", False),
         ("yes", True),
         ("0", False),
         ("false", False),
@@ -315,6 +317,15 @@ def test_the_allow_net_env_toggle_parses(paths, value, expected):
     if value is not None:
         apply_env_overrides(config, {"AG2ASSISTANT_SANDBOX_ALLOW_NET": value})
     assert config.tools.sandbox_allow_net is expected
+
+
+def test_an_empty_allow_net_env_override_disables_an_explicit_opt_in(paths):
+    config = Config.for_paths(paths)
+    config.tools.sandbox_allow_net = True
+    apply_env_overrides(config, {})
+    assert config.tools.sandbox_allow_net is True
+    apply_env_overrides(config, {"AG2ASSISTANT_SANDBOX_ALLOW_NET": ""})
+    assert config.tools.sandbox_allow_net is False
 
 
 async def test_the_gateway_runs_jailed_shell_commands_under_the_launcher(config):
@@ -345,9 +356,14 @@ async def test_the_gateway_runs_jailed_shell_commands_under_the_launcher(config)
 
 
 @requires_jail
-async def test_gateway_reloads_jailed_network_policy(config):
+async def test_gateway_reloads_jailed_network_policy_without_losing_scratch(config):
     config.tools.sandbox = "jailed"
-    command = f"""{sys.executable} -I -c 'import socket; socket.socket(); print("socket-opened")'"""
+    snippet = (
+        'from pathlib import Path; import socket; p = Path("turns"); '
+        'p.write_text((p.read_text() if p.exists() else "") + "x"); '
+        'print("workspace:", p.read_text()); socket.socket(); print("socket-opened")'
+    )
+    command = shlex.join([sys.executable, "-I", "-c", snippet])
     models = ScriptedModels(
         script=lambda cfg, model: [
             ToolCallEvent(name="run_shell", arguments=json.dumps({"command": command})),
@@ -364,12 +380,14 @@ async def test_gateway_reloads_jailed_network_policy(config):
     await gateway.start()
     (await gateway.stream_for("jail")).subscribe(collect)
     try:
-        for turn, enabled in enumerate((True, False, True)):
-            config.tools.sandbox_allow_net = enabled
+        for turn, enabled in enumerate((False, True, False, True)):
+            if turn:
+                config.tools.sandbox_allow_net = enabled
             await gateway.send_message(f"Run command {turn}", chat_id="jail")
             assert len(results) == turn + 1
             expected = "socket-opened" if enabled else "PermissionError"
             assert expected in results[-1]
+            assert f"workspace: {'x' * (turn + 1)}\n" in results[-1]
     finally:
         await gateway.close()
 
@@ -399,6 +417,7 @@ def test_the_workdir_is_writable(tmp_path):
     assert (tmp_path / "ok.txt").read_text() == "hi"
 
 
+@pytest.mark.integration
 @requires_jail
 def test_tcp_to_a_listening_port_is_denied(tmp_path):
     with socket.socket() as server:
@@ -422,6 +441,7 @@ def test_a_socket_opens_when_the_network_is_allowed(tmp_path):
     assert out.stdout.strip() == "OPENED", out.stderr
 
 
+@pytest.mark.integration
 @requires_jail
 def test_tcp_connects_when_the_network_is_allowed(tmp_path):
     with socket.socket() as server:
@@ -435,6 +455,38 @@ def test_tcp_connects_when_the_network_is_allowed(tmp_path):
             allow_net=True,
         )
     assert out.stdout.strip() == "CONNECTED", out.stderr
+
+
+@requires_jail
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "socket.socket().bind(('127.0.0.1', 0))",
+        "socket.socket(type=socket.SOCK_DGRAM).bind(('127.0.0.1', 0))",
+        "socket.socket().listen()",
+    ],
+)
+def test_server_socket_operations_are_denied_with_network_enabled(tmp_path, operation):
+    out = _python(tmp_path, f"import socket; {operation}", allow_net=True)
+    assert out.returncode == 1
+    assert "PermissionError" in out.stderr
+
+
+@pytest.mark.integration
+@requires_jail
+def test_pip_installs_from_pypi_inside_a_jailed_virtualenv(tmp_path):
+    out = _python(
+        tmp_path,
+        "import subprocess, sys\n"
+        "subprocess.run([sys.executable, '-m', 'venv', 'venv'], check=True)\n"
+        "python = './venv/bin/python'\n"
+        "subprocess.run([python, '-m', 'pip', '--disable-pip-version-check', 'install', "
+        "'--index-url', 'https://pypi.org/simple/', 'idna==3.10'], check=True)\n"
+        "subprocess.run([python, '-c', 'import idna; print(idna.__version__)'], check=True)",
+        allow_net=True,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.splitlines()[-1] == "3.10"
 
 
 @requires_jail

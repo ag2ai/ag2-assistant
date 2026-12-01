@@ -73,12 +73,13 @@ _RET_ERRNO = 0x00050000
 _RET_ALLOW = 0x7FFF0000
 _DATA_NR, _DATA_ARCH, _DATA_ARG0 = 0, 4, 16
 _AF_UNIX = 1
+_SOCKET_TYPE_MASK = 0xF
 _X32_BIT = 0x40000000
 
-# Per machine: (AUDIT_ARCH, socket, socketpair); io_uring_setup/enter/register are 425-427 on both.
+# Per machine: AUDIT_ARCH, socket, socketpair, and (bind, listen, accept, accept4).
 _ARCHES = {
-    "x86_64": (0xC000003E, 41, 53),
-    "aarch64": (0xC00000B7, 198, 199),
+    "x86_64": (0xC000003E, 41, 53, (49, 50, 43, 288)),
+    "aarch64": (0xC00000B7, 198, 199, (200, 201, 202, 242)),
 }
 _IO_URING = (425, 426, 427)
 
@@ -90,6 +91,7 @@ _DEFAULT_RO = (
     "/bin",
     "/sbin",
     "/etc/ld.so.cache",
+    "/etc/debian_version",
     "/etc/localtime",
     "/etc/passwd",
     "/etc/group",
@@ -205,10 +207,10 @@ def apply_landlock(workdir: Path, ro_paths: Sequence[Path], allow_net: bool = Fa
 
 
 def socket_filter(machine: str, allow_net: bool = False) -> list[tuple[int, int, int, int]]:
-    """Filter socket families and types, io_uring, and foreign syscall ABIs."""
+    """Filter sockets, deny server operations and io_uring, and kill foreign ABIs."""
     if machine not in _ARCHES:
         raise JailError(f"no socket filter for machine {machine!r}")
-    arch, nr_socket, nr_socketpair = _ARCHES[machine]
+    arch, nr_socket, nr_socketpair, server_ops = _ARCHES[machine]
     refuse = _RET_ERRNO | 13  # EACCES
     prog = [
         (_BPF_LD_W_ABS, 0, 0, _DATA_ARCH),
@@ -218,22 +220,22 @@ def socket_filter(machine: str, allow_net: bool = False) -> list[tuple[int, int,
     ]
     if machine == "x86_64":
         prog += [(_BPF_JGE_K, 0, 1, _X32_BIT), (_BPF_RET_K, 0, 0, _RET_KILL_PROCESS)]
-    for nr in _IO_URING:
+    for nr in (*_IO_URING, *server_ops):
         prog += [(_BPF_JEQ_K, 0, 1, nr), (_BPF_RET_K, 0, 0, refuse)]
     if allow_net:
-        prog += [
-            (_BPF_JEQ_K, 0, 10, nr_socket),
+        socket_checks = [
             (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
             (_BPF_JEQ_K, 2, 0, 2),  # AF_INET
             (_BPF_JEQ_K, 1, 0, 10),  # AF_INET6
             (_BPF_RET_K, 0, 0, refuse),
             (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0 + 8),
-            (_BPF_AND_K, 0, 0, 0xF),
+            (_BPF_AND_K, 0, 0, _SOCKET_TYPE_MASK),
             (_BPF_JEQ_K, 2, 0, 1),  # SOCK_STREAM
             (_BPF_JEQ_K, 1, 0, 2),  # SOCK_DGRAM
             (_BPF_RET_K, 0, 0, refuse),
             (_BPF_RET_K, 0, 0, _RET_ALLOW),
         ]
+        prog += [(_BPF_JEQ_K, 0, len(socket_checks), nr_socket), *socket_checks]
     else:
         prog += [(_BPF_JEQ_K, 0, 1, nr_socket), (_BPF_RET_K, 0, 0, refuse)]
     prog += [

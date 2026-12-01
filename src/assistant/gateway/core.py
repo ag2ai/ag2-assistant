@@ -50,6 +50,7 @@ from ag2.knowledge.constants import LOG_PREFIX
 from ag2.plugin import Plugin
 from ag2.stream import MemoryStream
 from ag2.tools import LocalEnvironment
+from ag2.tools.sandbox.local import LocalSandbox
 
 from assistant import onboarding, turn_summary
 from assistant import title as title_mod
@@ -158,6 +159,7 @@ _DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 
 _ISOLATED = frozenset({"docker", "jailed"})
+_JAILED_SCRATCH = "jailed-scratch"
 
 
 def _sandbox_key(config: Config) -> str:
@@ -1044,6 +1046,9 @@ class Gateway:
         await self._resources.reconcile(
             "sandbox", [_sandbox_key(config)] if config.tools.sandbox in _ISOLATED else []
         )
+        await self._resources.reconcile(
+            _JAILED_SCRATCH, [_JAILED_SCRATCH] if config.tools.sandbox == "jailed" else []
+        )
         configs = [config]
         store = LlmConfigStore(config.paths)
         for entry in store.list_configs():
@@ -1093,6 +1098,9 @@ class Gateway:
             ]
 
         def environment_factory(**kwargs):
+            if effective.tools.sandbox == "jailed" and self._environment_factory is None:
+                scratch = lease.acquire(_JAILED_SCRATCH, _JAILED_SCRATCH, LocalSandbox)
+                kwargs.update(path=scratch.host_workdir, cleanup=False)
             return lease.acquire(
                 "sandbox", sandbox_key, lambda: SharedEnvironment(sandbox_factory(**kwargs))
             )
