@@ -20,7 +20,7 @@ wheels = [
 
 [[package]]
 name = "ag2"
-version = "1.3.4"
+version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -29,9 +29,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/7a/626f556d10a78865021653fcdf31273245cfda0fd530d1237ae4e2fd6d0e/ag2-1.3.4.tar.gz", hash = "sha256:7a01cac2f814bbe19817ce861fae9fad191fe6a1e54f379ca342b34443d32df1", size = 1068262, upload-time = "2026-11-22T18:22:28.086Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e9/b3/729b37bfe12b50121999b643eededb41e83f48587903f3efa922e661071a/ag2-1.4.0.tar.gz", hash = "sha256:c90807bbab08bbb1d1f36402d3b6063e326f98777e61a59b2f481ede11790d67", size = 1075284, upload-time = "2026-11-29T16:42:35.663Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e4/dc/398d7ff6aa1b6177bd14387e9be8bae870d5a4640591baff977b960d80cf/ag2-1.3.4-py3-none-any.whl", hash = "sha256:84cba2556a2a8db424d0776818e0f3c67045ad9fc251553de86df1f7ca827491", size = 1355952, upload-time = "2026-11-22T18:22:26.372Z" },
+    { url = "https://files.pythonhosted.org/packages/88/89/9a6ca7d6b3f34e66c818b9c6940bf027d1bb820a1f65eba26be7e664d870/ag2-1.4.0-py3-none-any.whl", hash = "sha256:f3686ce0d3b9a34d2b3dc24ba679ad9e160bd4c717375f8db179a8736e5f21d7", size = 1364999, upload-time = "2026-11-29T16:42:33.934Z" },
 ]
 
 [package.optional-dependencies]
@@ -142,12 +142,12 @@ openai = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ag2", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=1.3.4" },
-    { name = "ag2", extras = ["ddgs", "acp", "ag-ui", "a2ui", "mcp"], specifier = ">=1.3.4" },
-    { name = "ag2", extras = ["gemini"], marker = "extra == 'gemini'", specifier = ">=1.3.4" },
-    { name = "ag2", extras = ["gemini", "openai"], marker = "extra == 'dev'", specifier = ">=1.3.4" },
-    { name = "ag2", extras = ["ollama"], marker = "extra == 'ollama'", specifier = ">=1.3.4" },
-    { name = "ag2", extras = ["openai"], marker = "extra == 'openai'", specifier = ">=1.3.4" },
+    { name = "ag2", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=1.4.0" },
+    { name = "ag2", extras = ["ddgs", "acp", "ag-ui", "a2ui", "mcp"], specifier = ">=1.4.0" },
+    { name = "ag2", extras = ["gemini"], marker = "extra == 'gemini'", specifier = ">=1.4.0" },
+    { name = "ag2", extras = ["gemini", "openai"], marker = "extra == 'dev'", specifier = ">=1.4.0" },
+    { name = "ag2", extras = ["ollama"], marker = "extra == 'ollama'", specifier = ">=1.4.0" },
+    { name = "ag2", extras = ["openai"], marker = "extra == 'openai'", specifier = ">=1.4.0" },
     { name = "ag2-assistant", extras = ["gemini", "openai", "anthropic", "ollama", "google", "docker"], marker = "extra == 'all'" },
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
     { name = "cron-descriptor", specifier = ">=1.4" },
@@ -184,15 +184,15 @@ provides-extras = ["dev", "gemini", "anthropic", "ollama", "openai", "google", "
 
 [[package]]
 name = "agent-client-protocol"
-version = "1.0.0"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "pydantic-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/14/e2/085f4857cb864c3a423d76e205f75e1da1643862fd452e5cec47c3078d79/agent_client_protocol-1.0.0.tar.gz", hash = "sha256:24914d9996aaeeb08931191382d0ca1028b83743e2797cc05ded39b3bb754425", size = 187237, upload-time = "2026-11-09T00:34:01.706Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1b/36/d3b373c96fbfe5dd76ad70b25826b2017cf5ffe61df2a19d85e5947c0d0c/agent_client_protocol-1.1.0.tar.gz", hash = "sha256:1ef6932a0d95aed6bed4fc9680ce78f3d552780b7fe4704722a177a1ea445040", size = 204148, upload-time = "2026-11-26T00:49:55.969Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/30/a1/7e29d00f01fede44ffdc84099552720727f8bfda942fea79a4f7d5ef1294/agent_client_protocol-1.0.0-py3-none-any.whl", hash = "sha256:179c14266997841438ee15245a2668d31b2c695c13bff87d01c36e016185ddd0", size = 128090, upload-time = "2026-11-09T00:34:00.324Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/d1/2566083a7bd351a19a68c767974167271c4cdb754443c3137fe14653deb2/agent_client_protocol-1.1.0-py3-none-any.whl", hash = "sha256:41c0860f28eee5dcc32c1e22d451008eb8280872dad5f938360a252021e52fd1", size = 134977, upload-time = "2026-11-26T00:49:54.504Z" },
 ]
 
 [[package]]
@@ -1050,13 +1050,13 @@ wheels = [
 
 [[package]]
 name = "google-genai"
-version = "2.34.0"
+version = "3.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "distro" },
     { name = "google-auth", extra = ["requests"] },
-    { name = "httpx" },
+    { name = "httpx2" },
     { name = "pydantic" },
     { name = "requests" },
     { name = "sniffio" },
@@ -1064,9 +1064,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/22/89/4621aee9cb183efa5b8a187f0e315c49fddcfb8cd7f238b4a3bf4946dcd0/google_genai-2.34.0.tar.gz", hash = "sha256:8e182cf3f73384167b96861cf0aef5102b5070f2db1ea11002879e913806ef37", size = 791853, upload-time = "2026-10-29T06:43:23.706Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0f/15/ecebc770eb7edec0e588498d6b872aff6091ce1af1a9c503bd70b5a1ea7a/google_genai-3.6.1.tar.gz", hash = "sha256:dfd4120a15ba5aff6a3de8a85d76e1d5d0af65c70a54c459b1c5e76f503e46e7", size = 885277, upload-time = "2026-11-18T22:18:48.819Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2e/42/c24db865d9231b1c672ea26242a4dcf340e200bb1a9823dce4aa9c4c07a4/google_genai-2.34.0-py3-none-any.whl", hash = "sha256:a4cb02aebc4c357f863d2938132f0e3f7967fc5e00b8a4078673f68aad340665", size = 1258155, upload-time = "2026-10-29T06:43:21.121Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/1a/576adc030b48c7491b33ab94b96521151ef5b956552c0057628ef39c69bb/google_genai-3.6.1-py3-none-any.whl", hash = "sha256:4b35064da644f61d7e5f6c0e9406bf63b945e7e96b4af18cadb3371cbc3acf74", size = 1472097, upload-time = "2026-11-18T22:18:46.803Z" },
 ]
 
 [[package]]

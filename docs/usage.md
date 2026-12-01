@@ -513,10 +513,16 @@ observers receive the event, and AG-UI carries it as a `CUSTOM` event named
 
 ### Switching LLM providers
 
-AG2 1.3 no longer sends Anthropic's `temperature`, `top_p`, or `top_k` settings.
-On upgrade, the CLI and gateway remove these settings from saved Global and
-Profile configs once, preserving other options. New Advanced options containing
-them are rejected; Anthropic still offers the output-token limit.
+AG2 1.4 defaults to Gemini's `v1` API. AG2 Assistant keeps `v1beta` as its default
+so existing preview models still work. To use the stable API for a Gemini Text
+model, set `{"api_version": "v1"}` in that model's **Advanced (JSON)** options.
+Image generation uses the selected model configuration's API version; Gemini
+voice uses `v1beta` for its preview endpoints.
+
+AG2 1.4 removes Anthropic's `temperature`, `top_p`, and `top_k` settings.
+On upgrade, the CLI and gateway remove them from saved Global and Profile configs,
+including any null values saved after the 1.3 migration. New Advanced options
+containing them are rejected; Anthropic still offers the output-token limit.
 Each file records its own completion; Profile configs are adopted when the profile
 loads, and configs that cannot be read or rewritten are retried on the next start.
 

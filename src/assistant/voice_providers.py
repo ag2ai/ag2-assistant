@@ -140,7 +140,7 @@ def _gemini_realtime(config: Config, voice: str, model: str, api_key: str = ""):
     from ag2.live import gemini  # local: SDK loads on first voice use
     from google.genai import Client  # local: lazy Gemini GenAI SDK
 
-    client = Client(api_key=_gemini_key(api_key, config))
+    client = Client(api_key=_gemini_key(api_key, config), http_options={"api_version": "v1beta"})
     return gemini.RealTimeConfig(
         model,
         output=gemini.AudioOutput(voice=voice, language_code="en-US"),
@@ -152,7 +152,7 @@ def _gemini_realtime(config: Config, voice: str, model: str, api_key: str = ""):
 async def _gemini_preview(config: Config, voice: str, text: str, api_key: str = "") -> bytes:
     from google.genai import Client, types  # local: lazy Gemini GenAI SDK
 
-    client = Client(api_key=_gemini_key(api_key, config))
+    client = Client(api_key=_gemini_key(api_key, config), http_options={"api_version": "v1beta"})
 
     def _call() -> bytes:
         resp = client.models.generate_content(

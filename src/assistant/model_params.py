@@ -75,7 +75,7 @@ def validate_anthropic_options(options: dict) -> None:
     extra = options.get("extra_body")
     for values in [options, extra] if isinstance(extra, dict) else [options]:
         for key in ("temperature", "top_p", "top_k"):
-            if values.get(key) is not None:
+            if key in values:
                 raise ValueError(
                     f"Anthropic no longer supports {key}; remove it from model options"
                 )

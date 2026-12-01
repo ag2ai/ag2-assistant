@@ -458,6 +458,14 @@ def test_model_config_gemini_and_aggregate_override(paths):
     assert mc2.streaming is True
 
 
+def test_gemini_model_config_preserves_beta_and_allows_explicit_v1(paths):
+    cfg = Config.for_paths(paths, llm=LLMConfig(provider="gemini", model="gemini-3.1-pro-preview"))
+    assert model_config(cfg).api_version == "v1beta"
+
+    cfg.llm.provider_options = {"gemini": {"api_version": "v1"}}
+    assert model_config(cfg).api_version == "v1"
+
+
 def test_model_config_respects_streaming_disabled(paths):
     cfg = Config.for_paths(
         paths, llm=LLMConfig(provider="gemini", model="gemini-3.6-flash", streaming=False)
