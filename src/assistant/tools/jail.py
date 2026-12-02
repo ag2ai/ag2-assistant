@@ -1,6 +1,7 @@
 """Landlock + seccomp + rlimit launcher: run a command confined, then kill what it left.
 
 Stdlib-only, so it also runs standalone: ``python -I jail.py --workdir DIR -- CMD``.
+
 """
 
 import argparse
@@ -53,7 +54,8 @@ _FILE_ONLY = sum(
 )
 _READ_EXEC = _FS_RIGHTS["read_file"][0] | _FS_RIGHTS["read_dir"][0] | _FS_RIGHTS["execute"][0]
 _READ_WRITE = _FS_RIGHTS["read_file"][0] | _FS_RIGHTS["write_file"][0]
-_NET_TCP = (1 << 0) | (1 << 1)  # bind + connect, ABI 4
+_NET_BIND_TCP = 1 << 0
+_NET_TCP = _NET_BIND_TCP | (1 << 1)  # bind + connect, ABI 4
 _SCOPE_ALL = (1 << 0) | (1 << 1)  # abstract unix sockets + signals, ABI 6
 
 #: The lowest ABI that also scopes signals; below it the jail refuses to run.
@@ -63,6 +65,7 @@ MIN_ABI = 6
 _BPF_LD_W_ABS = 0x20
 _BPF_JEQ_K = 0x15
 _BPF_JGE_K = 0x35
+_BPF_AND_K = 0x54
 _BPF_RET_K = 0x06
 _SECCOMP_MODE_FILTER = 2
 _RET_KILL_PROCESS = 0x80000000
@@ -70,12 +73,13 @@ _RET_ERRNO = 0x00050000
 _RET_ALLOW = 0x7FFF0000
 _DATA_NR, _DATA_ARCH, _DATA_ARG0 = 0, 4, 16
 _AF_UNIX = 1
+_SOCKET_TYPE_MASK = 0xF
 _X32_BIT = 0x40000000
 
-# Per machine: (AUDIT_ARCH, socket, socketpair); io_uring_setup/enter/register are 425-427 on both.
+# Per machine: AUDIT_ARCH, socket, socketpair, and (bind, listen, accept, accept4).
 _ARCHES = {
-    "x86_64": (0xC000003E, 41, 53),
-    "aarch64": (0xC00000B7, 198, 199),
+    "x86_64": (0xC000003E, 41, 53, (49, 50, 43, 288)),
+    "aarch64": (0xC00000B7, 198, 199, (200, 201, 202, 242)),
 }
 _IO_URING = (425, 426, 427)
 
@@ -87,6 +91,7 @@ _DEFAULT_RO = (
     "/bin",
     "/sbin",
     "/etc/ld.so.cache",
+    "/etc/debian_version",
     "/etc/localtime",
     "/etc/passwd",
     "/etc/group",
@@ -95,6 +100,7 @@ _DEFAULT_RO = (
     sys.base_prefix,
     sys.prefix,
 )
+_NETWORK_RO = ("/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs")
 _DEV_NODES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
 _ENV_ALLOW = frozenset({"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "PYTHONHASHSEED"})
 
@@ -139,9 +145,9 @@ def _workdir_access(abi: int) -> int:
     return _handled_fs(abi) & ~_FS_RIGHTS["ioctl_dev"][0]
 
 
-def _ruleset_attr(abi: int) -> bytes:
-    """``struct landlock_ruleset_attr``, cut to the size this ABI knows."""
-    net = _NET_TCP if abi >= 4 else 0
+def _ruleset_attr(abi: int, allow_net: bool = False) -> bytes:
+    """Pack the Landlock ruleset fields supported by this ABI."""
+    net = (_NET_BIND_TCP if allow_net else _NET_TCP) if abi >= 4 else 0
     scoped = _SCOPE_ALL if abi >= 6 else 0
     size = 24 if abi >= 6 else 16 if abi >= 4 else 8
     return struct.pack("<QQQ", _handled_fs(abi), net, scoped)[:size]
@@ -170,15 +176,13 @@ def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access: int) 
         os.close(fd)
 
 
-def apply_landlock(workdir: Path, ro_paths: Sequence[Path]) -> None:
-    """Restrict this process to ``workdir`` (rw) and ``ro_paths`` (read+exec), signals scoped.
-
-    Raises :class:`JailError` when the kernel cannot enforce that or any step fails."""
+def apply_landlock(workdir: Path, ro_paths: Sequence[Path], allow_net: bool = False) -> None:
+    """Restrict filesystem access, TCP operations, signals, and abstract Unix sockets."""
     abi = landlock_abi()
     if abi < MIN_ABI:
         raise JailError(f"Landlock ABI {abi} is too old (needs {MIN_ABI}, Linux 6.12)")
     libc = _libc()
-    attr = _ruleset_attr(abi)
+    attr = _ruleset_attr(abi, allow_net)
     buf = ctypes.create_string_buffer(attr, len(attr))
     ruleset_fd = libc.syscall(
         ctypes.c_long(_NR_CREATE_RULESET), buf, ctypes.c_size_t(len(attr)), ctypes.c_uint32(0)
@@ -202,13 +206,11 @@ def apply_landlock(workdir: Path, ro_paths: Sequence[Path]) -> None:
         os.close(ruleset_fd)
 
 
-def socket_filter(machine: str) -> list[tuple[int, int, int, int]]:
-    """BPF ``(code, jt, jf, k)`` that refuses socket(), io_uring and non-unix socketpair().
-
-    A foreign syscall ABI (x32, 32-bit compat) kills the process."""
+def socket_filter(machine: str, allow_net: bool = False) -> list[tuple[int, int, int, int]]:
+    """Filter sockets, deny server operations and io_uring, and kill foreign ABIs."""
     if machine not in _ARCHES:
         raise JailError(f"no socket filter for machine {machine!r}")
-    arch, nr_socket, nr_socketpair = _ARCHES[machine]
+    arch, nr_socket, nr_socketpair, server_ops = _ARCHES[machine]
     refuse = _RET_ERRNO | 13  # EACCES
     prog = [
         (_BPF_LD_W_ABS, 0, 0, _DATA_ARCH),
@@ -218,15 +220,31 @@ def socket_filter(machine: str) -> list[tuple[int, int, int, int]]:
     ]
     if machine == "x86_64":
         prog += [(_BPF_JGE_K, 0, 1, _X32_BIT), (_BPF_RET_K, 0, 0, _RET_KILL_PROCESS)]
-    for nr in (nr_socket, *_IO_URING):
+    for nr in (*_IO_URING, *server_ops):
         prog += [(_BPF_JEQ_K, 0, 1, nr), (_BPF_RET_K, 0, 0, refuse)]
+    if allow_net:
+        socket_checks = [
+            (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
+            (_BPF_JEQ_K, 2, 0, 2),  # AF_INET
+            (_BPF_JEQ_K, 1, 0, 10),  # AF_INET6
+            (_BPF_RET_K, 0, 0, refuse),
+            (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0 + 8),
+            (_BPF_AND_K, 0, 0, _SOCKET_TYPE_MASK),
+            (_BPF_JEQ_K, 2, 0, 1),  # SOCK_STREAM
+            (_BPF_JEQ_K, 1, 0, 2),  # SOCK_DGRAM
+            (_BPF_RET_K, 0, 0, refuse),
+            (_BPF_RET_K, 0, 0, _RET_ALLOW),
+        ]
+        prog += [(_BPF_JEQ_K, 0, len(socket_checks), nr_socket), *socket_checks]
+    else:
+        prog += [(_BPF_JEQ_K, 0, 1, nr_socket), (_BPF_RET_K, 0, 0, refuse)]
     prog += [
         (_BPF_JEQ_K, 0, 3, nr_socketpair),
         (_BPF_LD_W_ABS, 0, 0, _DATA_ARG0),
         (_BPF_JEQ_K, 1, 0, _AF_UNIX),
         (_BPF_RET_K, 0, 0, refuse),
-        (_BPF_RET_K, 0, 0, _RET_ALLOW),
     ]
+    prog += [(_BPF_RET_K, 0, 0, _RET_ALLOW)]
     return prog
 
 
@@ -243,9 +261,9 @@ class _SockFprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(_SockFilter))]
 
 
-def apply_socket_filter() -> None:
+def apply_socket_filter(allow_net: bool = False) -> None:
     """Install :func:`socket_filter` on this process; needs no_new_privs already set."""
-    prog = socket_filter(os.uname().machine)
+    prog = socket_filter(os.uname().machine, allow_net)
     filters = (_SockFilter * len(prog))(*(_SockFilter(*ins) for ins in prog))
     fprog = _SockFprog(len(prog), filters)
     if _libc().prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
@@ -301,6 +319,7 @@ def confine_and_exec(
     ro_paths: Sequence[Path],
     limits: JailLimits,
     env: Mapping[str, str],
+    allow_net: bool = False,
 ) -> int:
     """Confine this process and ``execve`` ``cmd``; returns only when it did not run.
 
@@ -309,8 +328,8 @@ def confine_and_exec(
         return 2
     try:
         apply_rlimits(limits)
-        apply_landlock(workdir, ro_paths)
-        apply_socket_filter()
+        apply_landlock(workdir, ro_paths, allow_net)
+        apply_socket_filter(allow_net)
         os.chdir(workdir)
     except (JailError, OSError) as e:
         sys.stderr.write(f"[jail] refusing to run unconfined: {e}\n")
@@ -393,6 +412,7 @@ def run_confined(
     ro_paths: Sequence[Path],
     limits: JailLimits,
     env: Mapping[str, str],
+    allow_net: bool = False,
 ) -> int:
     """Run ``cmd`` jailed under a keeper in its own session; nothing it starts outlives it."""
     if landlock_abi() < MIN_ABI:
@@ -408,7 +428,12 @@ def run_confined(
         code = _keep(
             launcher,
             lambda: confine_and_exec(
-                cmd, workdir=workdir, ro_paths=ro_paths, limits=limits, env=env
+                cmd,
+                workdir=workdir,
+                ro_paths=ro_paths,
+                limits=limits,
+                env=env,
+                allow_net=allow_net,
             ),
         )
         os._exit(code)
@@ -417,7 +442,13 @@ def run_confined(
 
 
 def build_argv(
-    launcher: Path, python: str, *, workdir: Path, cmd: Sequence[str], limits: JailLimits
+    launcher: Path,
+    python: str,
+    *,
+    workdir: Path,
+    cmd: Sequence[str],
+    limits: JailLimits,
+    allow_net: bool = False,
 ) -> list[str]:
     """The ``argv`` that runs ``cmd`` under this launcher."""
     return [
@@ -436,6 +467,7 @@ def build_argv(
         str(limits.as_mb),
         "--procs",
         str(limits.procs),
+        *(["--allow-net"] if allow_net else []),
         "--",
         *cmd,
     ]
@@ -450,6 +482,9 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--nofile", type=int, default=defaults.nofile)
     p.add_argument("--as-mb", type=int, default=defaults.as_mb)
     p.add_argument("--procs", type=int, default=defaults.procs)
+    p.add_argument(
+        "--allow-net", action="store_true", help="permit outbound sockets (default: denied)"
+    )
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     ns = p.parse_args(argv)
     if ns.cmd[:1] == ["--"]:
@@ -464,7 +499,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     return run_confined(
         ns.cmd,
         workdir=ns.workdir.resolve(),
-        ro_paths=[Path(p) for p in _DEFAULT_RO],
+        ro_paths=[Path(p) for p in (*_DEFAULT_RO, *(_NETWORK_RO if ns.allow_net else ()))],
         limits=JailLimits(
             cpu_sec=ns.cpu_sec,
             fsize_mb=ns.fsize_mb,
@@ -473,6 +508,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             procs=ns.procs,
         ),
         env=env,
+        allow_net=ns.allow_net,
     )
 
 
