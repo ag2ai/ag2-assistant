@@ -178,6 +178,8 @@ class ToolsConfig(BaseModel):
     # Let web_fetch reach loopback, private and link-local hosts
     # (env: AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE).
     web_fetch_allow_private: bool = False
+    # Allow jailed TCP and UDP egress (env: AG2ASSISTANT_SANDBOX_ALLOW_NET).
+    sandbox_allow_net: bool = False
 
 
 SharedMemory = Literal["read_write", "read", "off"]
@@ -419,6 +421,8 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.tools.disable_native = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := get("AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE"):
         cfg.tools.web_fetch_allow_private = v.strip().lower() not in {"0", "false", "no", "off"}
+    if (v := get("AG2ASSISTANT_SANDBOX_ALLOW_NET")) is not None:
+        cfg.tools.sandbox_allow_net = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := get("AG2ASSISTANT_AGGREGATE_EVERY_N"):
         try:
             cfg.memory.aggregate_every_n_turns = int(v)

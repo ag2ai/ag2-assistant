@@ -227,14 +227,17 @@ def build_agent_tools(
                     f">= {jail.MIN_ABI} (Linux 6.12); run_code and run_shell will refuse to run.",
                     stacklevel=2,
                 )
-            env = (environment_factory or JailedEnvironment)()
+            allow_net = config.tools.sandbox_allow_net if config is not None else False
+            env = (environment_factory or JailedEnvironment)(allow_net=allow_net)
+            no_net_code = "" if allow_net else ", has no network"
+            no_net_shell = "" if allow_net else "no network and "
             tools += [
                 SandboxCodeTool(
                     environment=env,
                     name="run_code",
                     description=(
                         "Run code in an isolated sandbox: it can read and write only its "
-                        "own scratch workspace, has no network, and cannot "
+                        "own scratch workspace" + no_net_code + ", and cannot "
                         "see the user's files or any secrets. Runs immediately without asking. "
                         "Use for calculation, data transformation, parsing and verification. "
                         "Supported languages: {languages}."
@@ -245,8 +248,9 @@ def build_agent_tools(
                     blocked=_SHELL_BLOCKED,
                     name="run_shell",
                     description=(
-                        "Run a shell command in an isolated sandbox with no network "
-                        "and no access to the user's files or secrets; runs immediately "
+                        "Run a shell command in an isolated sandbox with "
+                        + no_net_shell
+                        + "no access to the user's files or secrets; runs immediately "
                         "without asking."
                     ),
                 ),
