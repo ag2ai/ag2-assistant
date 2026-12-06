@@ -128,26 +128,28 @@ async def purge_history_for_chat(store: Any, chat_id: str) -> bool:
     return removed
 
 
-async def stored_room_context_marker(store: SerialStore, paths: Paths, chat_id: str) -> bool:
+async def stored_room_context_marker(
+    store: SerialStore, paths: Paths, chat_id: str, *, profile: str
+) -> bool:
     """Find the exclusion marker in the ACP replay log or its closed marker-only form."""
     if not chat_id.startswith("acp-"):
         return False
-    peer = PeerStore(paths).peer_for_chat(chat_id)
-    if peer is None or peer.platform != "acp":
-        return False
-    try:
-        stream_id = UUID(peer.chat_id)
-    except ValueError:
-        return False
-    raw = await store.read(_history_path(stream_id))
-    if not raw or _history_chat_id(raw) != chat_id:
-        return False
     marker_type = qualified_name(RoomContextSession())
-    for line in raw.splitlines():
-        if marker_type in line:
-            with contextlib.suppress(ValueError):
-                if json.loads(line).get("type") == marker_type:
-                    return True
+    for peer in PeerStore(paths).list_peers():
+        if peer.platform != "acp" or peer.profile != profile or chat_id not in peer.chats:
+            continue
+        try:
+            stream_id = UUID(peer.chat_id)
+        except ValueError:
+            continue
+        raw = await store.read(_history_path(stream_id))
+        if not raw or _history_chat_id(raw) != chat_id:
+            continue
+        for line in raw.splitlines():
+            if marker_type in line:
+                with contextlib.suppress(ValueError):
+                    if json.loads(line).get("type") == marker_type:
+                        return True
     return False
 
 

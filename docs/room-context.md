@@ -29,9 +29,11 @@ wraps the client returned by `Agent._prepare_turn` without replacing native reso
 An expired packet becomes an unavailable notice while the original question survives.
 Revalidation checks the held packet's binding and expiry; it does not query live
 policy or membership, or erase information already seen in an earlier attempt.
-For marked turns, OpenAI Responses requests use `store=false`, and the OpenAI
-Responses and Chat Completions SDK clients disable automatic retries so assistant
-retries revalidate the reference. Unmarked turns keep their existing settings.
+On a marked turn, OpenAI Responses requests use `store=false` for both the user
+request and any checkpoint calls. OpenAI Responses and Chat Completions SDK retries
+are disabled on that turn so assistant retries can revalidate the reference.
+Turns without a new room-context marker keep their existing provider settings,
+even in a Chat excluded from passive learning.
 The guarantees here concern the assistant's local transcript and passive profile
 extraction. `store=false` is not a guarantee of zero provider retention, and other
 clients or infrastructure may retry below the assistant's revalidation boundary.

@@ -54,6 +54,7 @@ from assistant.memory import (
     knowledge_plugin,
 )
 from assistant.middleware import LLMRetryMiddleware
+from assistant.peers import PeerStore
 from assistant.room_context import (
     CONTENT_META_KEY,
     PREPARED_META_KEY,
@@ -64,7 +65,7 @@ from assistant.room_context import (
     prepare_room_context,
 )
 from tests.support.apps import compacting_agent
-from tests.support.fakes import CheckpointTestConfig, text_block
+from tests.support.fakes import CheckpointTestConfig, checkpoint_json, text_block
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures/room-context-v1.json").read_text())
 NOW = 1730000100
@@ -350,6 +351,8 @@ async def test_acp_close_preserves_exclusion_after_gateway_projection_failure(
 
     profile = build_profile_store(cfg.data_dir / "profile.db")
     await profile.write(PROFILE_PATH, "Initial profile")
+    peers = PeerStore(paths)
+    peers.select_profile("channel", "older-peer", cfg.data_dir.name, platform="telegram")
     gateway = Gateway(config=cfg, model_factory=models, chat_log_factory=FailingProjectionLog)
     await gateway.start()
     try:
@@ -370,9 +373,11 @@ async def test_acp_close_preserves_exclusion_after_gateway_projection_failure(
             assert reply.stop_reason == "end_turn"
             chat_id = (await gateway.list_chats())[0]["chat_id"]
             assert (await gateway.transcript(chat_id))[-1]["text"] == "Derived answer"
+            peers.attach("channel", "older-peer", chat_id)
             fail_projection = not recover_on_close
             await served.sessions.close(session.session_id)
         assert not list(await storage().get_history(UUID(session.session_id)))
+        peers.attach("room-test", session.session_id, "acp-clean")
     finally:
         await gateway.close()
 
@@ -382,7 +387,7 @@ async def test_acp_close_preserves_exclusion_after_gateway_projection_failure(
         replay = await restarted.replay_events(chat_id)
         assert any(isinstance(event, RoomContextSession) for event in replay) == recover_on_close
         assert await restarted.send_message("Continue the room chat", chat_id) == "Gateway answer"
-        assert await restarted.send_message("Clean preference", "clean") == "Gateway answer"
+        assert await restarted.send_message("Clean preference", "acp-clean") == "Gateway answer"
         async with asyncio.timeout(5):
             while await profile.read(PROFILE_PATH) != "Initial profile\nClean preference":
                 await asyncio.sleep(0.01)
@@ -625,6 +630,27 @@ async def test_expired_context_is_removed_before_provider_attempt(compaction, in
     assert "room_context_binding" not in durable
 
 
+def openai_response(text):
+    return httpx2.Response(
+        200,
+        json={
+            "id": "resp-test",
+            "object": "response",
+            "model": "test-model",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg-test",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                }
+            ],
+        },
+    )
+
+
 @pytest.mark.parametrize("provider_api", ["responses", "completions"])
 @pytest.mark.parametrize("invocation_config", [False, True], ids=["constructor", "invocation"])
 async def test_marked_openai_attempts_revalidate_before_retry(provider_api, invocation_config):
@@ -647,24 +673,7 @@ async def test_marked_openai_attempts_revalidate_before_retry(provider_api, invo
         if len(requests) in (1, 3):
             return httpx2.Response(500, headers={"retry-after-ms": "1"}, json={"error": "retry"})
         if provider_api == "responses":
-            return httpx2.Response(
-                200,
-                json={
-                    "id": "resp-test",
-                    "object": "response",
-                    "model": "test-model",
-                    "status": "completed",
-                    "output": [
-                        {
-                            "id": "msg-test",
-                            "type": "message",
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [{"type": "output_text", "text": "done", "annotations": []}],
-                        }
-                    ],
-                },
-            )
+            return openai_response("done")
         return httpx2.Response(
             200,
             json={
@@ -714,6 +723,56 @@ async def test_marked_openai_attempts_revalidate_before_retry(provider_api, invo
         assert first["store"] is False and retried["store"] is False
         assert "reasoning.encrypted_content" in retried["include"]
         assert unmarked["store"] is True
+
+
+@pytest.mark.parametrize("invocation_config", [False, True], ids=["constructor", "invocation"])
+async def test_openai_responses_storage_is_restricted_for_marked_checkpoints(invocation_config):
+    task = fresh_task()
+    _, prepared = prepare_room_context(blocks(task))
+    derived_answer = "Details derived from an earlier room turn"
+    requests = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        checkpoint = payload.get("text", {}).get("format", {}).get("type") == "json_schema"
+        requests.append((checkpoint, payload))
+        return openai_response(checkpoint_json() if checkpoint else "done")
+
+    async def turn(agent, config, *, marked):
+        stream = MemoryStream()
+        first_reply = derived_answer if marked else "Earlier ordinary answer"
+        await stream.history.replace(
+            [
+                ModelRequest.ensure_request(["Earlier question"]),
+                ModelResponse(ModelMessage(first_reply)),
+                *[ModelRequest.ensure_request([f"history {i} " + "x" * 4000]) for i in range(8)],
+            ]
+        )
+        reply = await agent.ask(
+            task["task"] if marked else "Ordinary question",
+            stream=stream,
+            config=config if invocation_config else None,
+            variables={"acp.meta": {PREPARED_META_KEY: prepared}} if marked else None,
+        )
+        assert reply.body == "done"
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
+        provider = OpenAIResponsesConfig(
+            model="test-model", api_key="test", store=True, http_client=network
+        )
+        agent = compacting_agent(provider, build_compaction_config(max_tokens=4000))
+        await turn(agent, provider, marked=True)
+        marked = requests[:]
+        requests.clear()
+        await turn(agent, provider, marked=False)
+
+    for calls in (marked, requests):
+        assert len(calls) > 1 and calls[-1][0] is False
+        assert all(checkpoint for checkpoint, _ in calls[:-1])
+    assert any(derived_answer in str(payload["input"]) for _, payload in marked[:-1])
+    assert "blue fox" in str(marked[-1][1]["input"])
+    assert all(payload["store"] is False for _, payload in marked)
+    assert all(payload["store"] is True for _, payload in requests)
 
 
 @pytest.mark.parametrize("status", ["partial", "denied", "invalid"])

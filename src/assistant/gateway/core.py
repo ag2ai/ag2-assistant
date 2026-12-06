@@ -1826,7 +1826,7 @@ class Gateway:
         if any(isinstance(event, RoomContextSession) for event in events):
             return
         if self._event_store is not None and await stored_room_context_marker(
-            self._event_store, config.paths, chat_id
+            self._event_store, config.paths, chat_id, profile=config.data_dir.name
         ):
             return
         path = bookmark_path(chat_id)

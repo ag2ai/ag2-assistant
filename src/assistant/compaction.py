@@ -1028,8 +1028,7 @@ class CompactingAgent(Agent):
                 restricted = model.copy(max_retries=0)
             if restricted is not None:
                 client = await super()._prepare_turn(trigger, context, restricted)
-                context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model
-                return BudgetedClient(client, model)
+                return BudgetedClient(client, restricted)
 
         # AG2 1.4 has no post-assembly hook that sees the resolved invocation client.
         # Keep native resolution and wrap its result without replacing turn setup.
