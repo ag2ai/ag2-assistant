@@ -2,7 +2,7 @@
 
 import json
 import time
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from typing import Any, TypeGuard
 
 _BINDING = {
@@ -28,11 +28,6 @@ ROOM_CONTEXT_GUIDANCE = (
     "visibility, or switch identities for access. If current policy denies needed "
     "information, explain the limitation and ask for permitted context."
 )
-
-
-def effective_tier(value: Any) -> str:
-    tier = value.lower() if isinstance(value, str) else ""
-    return tier if tier in ("owner", "team") else "guest"
 
 
 def _text(value: Any, limit: int, *, empty: bool = False) -> bool:
@@ -73,7 +68,9 @@ def _bounded(value: Any, limit: int) -> bool:
         return False
 
 
-def validate_room_context(task: dict, *, agent_id: str = "", now: int | None = None) -> dict | None:
+def validate_room_context(
+    task: Mapping[str, object], *, agent_id: str | None = None, now: int | None = None
+) -> dict | None:
     """Return a detached v1 packet only when its reserved binding matches the task."""
     binding, packet = task.get("room_context_binding"), task.get("room_context")
     if not _shape(binding, _BINDING) or not _bounded(binding, 8192):
@@ -96,16 +93,17 @@ def validate_room_context(task: dict, *, agent_id: str = "", now: int | None = N
     ):
         if not _identifier(binding[key], limit):
             return None
-    anchor = task.get("source_message_id") or None
+    anchor, tier = task.get("source_message_id"), task.get("access_tier")
     if (
-        binding["task_id"] != task.get("id")
+        (anchor is not None and not _identifier(anchor, 1024))
+        or not isinstance(tier, str)
+        or tier not in ("owner", "team", "guest")
+        or binding["task_id"] != task.get("id")
         or binding["room_id"] != task.get("channel_id")
         or binding["anchor_event_id"] != anchor
-        or binding["access_tier"] != effective_tier(task.get("access_tier"))
-        or (agent_id and binding["agent_id"] != agent_id)
+        or binding["access_tier"] != tier
+        or (agent_id is not None and binding["agent_id"] != agent_id)
     ):
-        return None
-    if binding["anchor_event_id"] is not None and not _identifier(binding["anchor_event_id"], 1024):
         return None
     if binding["visibility"] not in ("all", "mentions"):
         return None

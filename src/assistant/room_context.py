@@ -1,12 +1,14 @@
 """Transient room reference data for ACP turns."""
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypedDict
 
+import httpx2
 from acp.schema import TextContentBlock
 from ag2.acp.executor import META_VARIABLE
+from ag2.config.client import LLMClient
 from ag2.events import BaseEvent, ModelRequest, TextInput
 from ag2.middleware import BaseMiddleware
 
@@ -21,11 +23,25 @@ TASK_META_KEY = "ag2/task"
 PREPARED_META_KEY = "assistant/transient-room-context"
 
 
+class RoomContextEnvelope(TypedDict):
+    id: str
+    channel_id: str
+    access_tier: str
+    source_message_id: str | None
+    room_context_binding: object
+    room_context: object
+
+
 @dataclass(frozen=True)
 class PreparedRoomContext:
-    task: dict | None = field(default=None, repr=False)
-    agent_id: str = ""
+    envelope: RoomContextEnvelope | None = field(default=None, repr=False)
+    agent_id: str | None = None
     clock: Callable[[], float] = field(default=time.time, repr=False)
+
+    def packet(self) -> dict | None:
+        if self.envelope is None:
+            return None
+        return validate_room_context(self.envelope, agent_id=self.agent_id, now=int(self.clock()))
 
 
 class RoomContextSession(BaseEvent):
@@ -38,6 +54,10 @@ class TransientRoomContextInput(ModelRequest):
     """Model-only reference data excluded from durable conversation history."""
 
     __transient__ = True
+
+
+class RoomContextReferenceInput(TransientRoomContextInput):
+    """Transient input carrying a reference packet rather than an unavailable notice."""
 
 
 def _meta(block: Any) -> dict:
@@ -70,18 +90,27 @@ def prepare_room_context(
         <= {"task_id", "room_id", "access_tier", "source_message_id", "agent_id"}
     ):
         return cleaned, prepared
-    task = {
-        "id": outer["task_id"],
-        "channel_id": outer["room_id"],
-        "access_tier": outer["access_tier"],
-        "source_message_id": outer["source_message_id"],
-        "room_context_binding": value["binding"],
-        "room_context": value["context"],
-    }
-    agent_id = outer.get("agent_id") or ""
-    if not validate_room_context(task, agent_id=agent_id, now=int(clock())):
+    task_id, room_id, tier = outer["task_id"], outer["room_id"], outer["access_tier"]
+    anchor, agent_id = outer["source_message_id"], outer.get("agent_id")
+    if (
+        not isinstance(task_id, str)
+        or not isinstance(room_id, str)
+        or not isinstance(tier, str)
+        or (anchor is not None and not isinstance(anchor, str))
+        or ("agent_id" in outer and not isinstance(agent_id, str))
+    ):
         return cleaned, prepared
-    return cleaned, PreparedRoomContext(task=task, agent_id=agent_id, clock=clock)
+    envelope = RoomContextEnvelope(
+        id=task_id,
+        channel_id=room_id,
+        access_tier=tier,
+        source_message_id=anchor,
+        room_context_binding=value["binding"],
+        room_context=value["context"],
+    )
+    if not validate_room_context(envelope, agent_id=agent_id, now=int(clock())):
+        return cleaned, prepared
+    return cleaned, PreparedRoomContext(envelope=envelope, agent_id=agent_id, clock=clock)
 
 
 def room_context_for(context) -> PreparedRoomContext | None:
@@ -90,25 +119,64 @@ def room_context_for(context) -> PreparedRoomContext | None:
     return prepared if isinstance(prepared, PreparedRoomContext) else None
 
 
-def refresh_room_context(
-    events: Sequence[BaseEvent], prepared: PreparedRoomContext
-) -> list[BaseEvent]:
-    """Replace transient references with a freshly validated view for one provider attempt."""
-    outgoing = [event for event in events if not isinstance(event, TransientRoomContextInput)]
-    packet = (
-        validate_room_context(prepared.task, agent_id=prepared.agent_id, now=int(prepared.clock()))
-        if prepared.task
-        else None
+def room_context_input(
+    prepared: PreparedRoomContext, *, supported: bool
+) -> TransientRoomContextInput:
+    """Make one model-only input from the current packet status."""
+    packet = prepared.packet() if supported else None
+    if packet is not None:
+        return RoomContextReferenceInput([TextInput(render_room_context(packet))])
+    return _unavailable_input(supported=supported)
+
+
+def _unavailable_input(*, supported: bool) -> TransientRoomContextInput:
+    reason = (
+        "optional packet did not validate for this turn"
+        if supported
+        else "the selected model does not support expiring reference data"
     )
-    text = (
-        render_room_context(packet)
-        if packet
-        else (
-            "AG2 Space room context unavailable: optional packet did not validate for this turn. "
-            + ROOM_CONTEXT_GUIDANCE
-        )
+    return TransientRoomContextInput(
+        [TextInput(f"AG2 Space room context unavailable: {reason}. {ROOM_CONTEXT_GUIDANCE}")]
     )
-    return [TransientRoomContextInput([TextInput(text)]), *outgoing]
+
+
+class _RoomContextExpired(Exception):
+    """A managed HTTP request was stopped before sending an expired room packet."""
+
+
+async def call_room_model(
+    create: Callable[[httpx2.AsyncClient], LLMClient],
+    make_http_client: Callable[[], httpx2.AsyncClient],
+    messages,
+    context,
+    **options,
+):
+    """Guard outgoing HTTP requests and replace a packet rejected before sending."""
+    prepared = room_context_for(context)
+    carry_packet = any(isinstance(event, RoomContextReferenceInput) for event in messages)
+    blocked = False
+
+    async def check_expiry(_request: httpx2.Request) -> None:
+        nonlocal blocked
+        if carry_packet and (prepared is None or prepared.packet() is None):
+            blocked = True
+            raise _RoomContextExpired()
+
+    async with make_http_client() as network:
+        network.follow_redirects = False
+        network.event_hooks["request"].append(check_expiry)
+        client = create(network)
+        try:
+            return await client(messages, context, **options)
+        except Exception:
+            if not blocked:
+                raise
+        carry_packet = False
+        messages = [
+            _unavailable_input(supported=True),
+            *(event for event in messages if not isinstance(event, TransientRoomContextInput)),
+        ]
+        return await client(messages, context, **options)
 
 
 class RoomContextMiddleware(BaseMiddleware):

@@ -16,6 +16,11 @@ per-profile token threshold becomes a full estimated input budget. The independe
 AG2 automatic trigger is disabled; profile aggregation still runs before the raw
 Turn history is materialized.
 
+AG2 1.4.0 does not expose a public hook with the resolved invocation client and
+its assembled input and schema options. The adapter uses `Agent._prepare_turn`
+to wrap that client without replacing native turn setup. Ordinary non-compacting
+turns return the native client; marked turns and compacting turns use the adapter.
+
 Replace covered history with a versioned, locally validated conversation checkpoint
 and recent replayable events. Keep the latest user request and required Skill
 instructions intact. Carry needed Skill/resource references and task results in the

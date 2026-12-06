@@ -76,6 +76,11 @@ def async_client(handler: Handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
+def async_sdk_client(handler: Callable[[httpx2.Request], httpx2.Response]) -> httpx2.AsyncClient:
+    """An httpx2 client for provider SDKs over a scripted transport."""
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+
 def json_responder(payload: Mapping, status_code: int = 200) -> Handler:
     """Answer every request with the same JSON body and status."""
 

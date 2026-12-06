@@ -14,7 +14,7 @@ from ag2 import Agent, tool
 from ag2.acp import ACPAgent, SessionConfig
 from ag2.acp.testing import connect, duplex_acp_config
 from ag2.assembly import AssemblerMiddleware
-from ag2.config import OpenAICompletionsConfig, OpenAIResponsesConfig
+from ag2.config import AnthropicConfig, GeminiConfig, OpenAICompletionsConfig, OpenAIResponsesConfig
 from ag2.config.gemini.mappers import convert_messages as gemini_messages
 from ag2.config.openai.mappers import convert_messages, events_to_responses_input
 from ag2.events import (
@@ -25,19 +25,21 @@ from ag2.events import (
     TextInput,
     render_for_prompt,
 )
-from ag2.knowledge import MemoryKnowledgeStore
+from ag2.knowledge import MemoryKnowledgeStore, SqliteKnowledgeStore
 from ag2.middleware import HaltCheckMiddleware, Middleware
 from ag2.policies import AlertPolicy, ConversationPolicy
 from ag2.stream import MemoryStream
 from fast_depends.pydantic import PydanticSerializer
+from openai import APIStatusError
 from pydantic import BaseModel
 
-from assistant.acp.chats import ChatBackedStorage, ChatTrackingACPAgent
+from assistant.acp.chats import ChatBackedStorage, ChatTrackingACPAgent, stored_room_context_marker
 from assistant.acp.room_context_validation import validate_room_context
 from assistant.agent import _build_middleware, create_agent
 from assistant.compaction import (
     CHECKPOINT_SCHEMA,
     CompactingAgent,
+    CompactionLimits,
     CompactionSession,
     ContextBudgetError,
     load_checkpoint,
@@ -64,8 +66,10 @@ from assistant.room_context import (
     TransientRoomContextInput,
     prepare_room_context,
 )
+from assistant.storage import SerialStore
 from tests.support.apps import compacting_agent
 from tests.support.fakes import CheckpointTestConfig, checkpoint_json, text_block
+from tests.support.http import async_sdk_client
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures/room-context-v1.json").read_text())
 NOW = 1730000100
@@ -187,7 +191,6 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
         session = await client.new_session(cwd=".")
         result = await client.prompt(session_id=session.session_id, prompt=blocks(task))
         assert result.stop_reason == "end_turn"
-        # A later reply may still derive from room-specific assistant output.
         await client.prompt(session_id=session.session_id, prompt=[text_block("continue")])
     inputs = config.requests[0][0]
     text = model_text(inputs)
@@ -377,6 +380,8 @@ async def test_acp_close_preserves_exclusion_after_gateway_projection_failure(
             fail_projection = not recover_on_close
             await served.sessions.close(session.session_id)
         assert not list(await storage().get_history(UUID(session.session_id)))
+        reader = SerialStore(SqliteKnowledgeStore(cfg.data_dir / "chats.db"))
+        assert await stored_room_context_marker(reader, paths, chat_id, profile=cfg.data_dir.name)
         peers.attach("room-test", session.session_id, "acp-clean")
     finally:
         await gateway.close()
@@ -394,30 +399,141 @@ async def test_acp_close_preserves_exclusion_after_gateway_projection_failure(
         extracted = [model_text(events) for events, _prompt, _opts in aggregate.requests]
         assert extracted and all("Clean preference" in text for text in extracted)
         assert all("Continue the room chat" not in text for text in extracted)
+        assert await restarted.delete_chat(chat_id)
+        assert not await stored_room_context_marker(
+            reader, paths, chat_id, profile=cfg.data_dir.name
+        )
     finally:
         await restarted.close()
         profile.close()
 
 
-async def test_invalid_or_payload_only_acp_context_never_replaces_the_actual_ask(paths):
+async def test_legacy_marker_survives_an_in_flight_acp_replay_rewrite(paths):
+    cfg = Config.for_paths(paths)
+    profile = cfg.data_dir.name
+    db = cfg.data_dir / "chats.db"
+    rewriting, resume = asyncio.Event(), asyncio.Event()
+    pause = False
+
+    class PausedReplayStore(SerialStore):
+        async def write(self, path, content):
+            if pause:
+                rewriting.set()
+                await resume.wait()
+            await super().write(path, content)
+
+        async def append(self, path, content):
+            if pause:
+                rewriting.set()
+                await resume.wait()
+            return await super().append(path, content)
+
+    backing = ChatBackedStorage(
+        paths=paths,
+        data_dir=cfg.data_dir,
+        profile=profile,
+        store=PausedReplayStore(SqliteKnowledgeStore(db)),
+    )
+    served = ChatTrackingACPAgent(
+        CompactingAgent(
+            "test",
+            config=CheckpointTestConfig("answer"),
+            middleware=[Middleware(RoomContextMiddleware)],
+        ),
+        sessions=SessionConfig(storage=backing, retain_history=True),
+        chat_storage=backing,
+        connection_id="test",
+    )
+    async with connect(served) as (client, _recorder):
+        session = await client.new_session(cwd=".")
+        await client.prompt(session_id=session.session_id, prompt=blocks(fresh_task()))
+        stream_id = UUID(session.session_id)
+        chat_id = PeerStore(paths).list_peers()[0].chat
+        assert chat_id is not None
+        reader = SerialStore(SqliteKnowledgeStore(db))
+        assert await stored_room_context_marker(reader, paths, chat_id, profile=profile)
+        replacement = [
+            event
+            for event in await backing.get_history(stream_id)
+            if isinstance(event, ModelRequest)
+        ]
+        pause = True
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(backing.set_history(stream_id, replacement))
+            try:
+                await rewriting.wait()
+                assert await stored_room_context_marker(reader, paths, chat_id, profile=profile)
+            finally:
+                resume.set()
+        assert await stored_room_context_marker(reader, paths, chat_id, profile=profile)
+
+
+async def test_payload_only_acp_context_starts_no_turn(paths):
     config = CheckpointTestConfig("ok")
     agent = CompactingAgent("test", config=config, middleware=[Middleware(RoomContextMiddleware)])
     storage = ChatBackedStorage(paths=paths, data_dir=paths.root / "data", profile="test")
     served = ChatTrackingACPAgent(
         agent, sessions=SessionConfig(storage=storage), chat_storage=storage, connection_id="test"
     )
-    task = fresh_task()
-    task["room_context"]["room_id"] = "!wrong"
     async with connect(served) as (client, recorder):
-        empty_session = await client.new_session(cwd=".")
-        await client.prompt(session_id=empty_session.session_id, prompt=[blocks(task)[1]])
-        assert not recorder.updates_for(empty_session.session_id)
-        assert not list(await storage.get_history(UUID(empty_session.session_id)))
+        session = await client.new_session(cwd=".")
+        await client.prompt(session_id=session.session_id, prompt=[blocks(fresh_task())[1]])
+        assert not recorder.updates_for(session.session_id)
+        assert not list(await storage.get_history(UUID(session.session_id)))
+    assert not config.requests
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["binding", "expired", "unicode", "oversized-unicode", "tier", "uppercase", "anchor", "agent"],
+)
+async def test_room_context_validation_over_acp_and_durable_replay(paths, case):
+    config = CheckpointTestConfig("ok")
+    agent = CompactingAgent("test", config=config, middleware=[Middleware(RoomContextMiddleware)])
+
+    def storage():
+        return ChatBackedStorage(paths=paths, data_dir=paths.root / "data", profile="test")
+
+    backing = storage()
+    served = ChatTrackingACPAgent(
+        agent,
+        sessions=SessionConfig(storage=backing, retain_history=True),
+        chat_storage=backing,
+        connection_id="test",
+    )
+    task = fresh_task(NOW if case == "expired" else None)
+    packet, binding = task["room_context"], task["room_context_binding"]
+    if case == "binding":
+        packet["room_id"] = "!wrong"
+    elif case == "unicode":
+        packet["messages"][0]["body"] = "🦊" * 2048
+    elif case == "oversized-unicode":
+        packet["readme"]["text"] = "🦊" * 8192
+    elif case == "uppercase":
+        task["access_tier"] = "OWNER"
+    elif case == "tier":
+        packet["access_tier"] = binding["access_tier"] = "guest"
+        task["access_tier"] = {}
+    elif case == "anchor":
+        packet["anchor_event_id"] = binding["anchor_event_id"] = None
+        task["source_message_id"] = False
+    elif case == "agent":
+        task["agent_mxid"] = False
+
+    async with connect(served) as (client, _recorder):
         session = await client.new_session(cwd=".")
         await client.prompt(session_id=session.session_id, prompt=blocks(task))
+
     text = model_text(config.requests[0][0])
-    assert GOLDEN["task"] in text and "unavailable" in text
+    assert task["task"] in text
+    assert ("🦊" * 2048 in text) == (case == "unicode")
+    assert ("unavailable" in text) == (case != "unicode")
     assert "blue fox" not in text
+    replay = list(await storage().get_history(UUID(session.session_id)))
+    assert [model_text([event]) for event in replay if isinstance(event, ModelRequest)] == [
+        task["task"]
+    ]
+    assert any(isinstance(event, RoomContextSession) for event in replay)
 
 
 @pytest.mark.parametrize("kind", ["image", "resource"])
@@ -572,7 +688,7 @@ async def test_expired_context_is_removed_before_provider_attempt(compaction, in
     for value in (task["room_context"], task["room_context_binding"]):
         value["expires_at"] = expiry
     _cleaned, prepared = prepare_room_context(blocks(task), clock=lambda: now)
-    assert prepared is not None and prepared.task is not None
+    assert prepared is not None and prepared.envelope is not None
     seen = []
 
     async def expire(_delay=0):
@@ -628,6 +744,70 @@ async def test_expired_context_is_removed_before_provider_attempt(compaction, in
     durable = "\n".join(json.dumps(event.to_dict()) for event in await stream.history.get_events())
     assert "Launch target: Friday" not in durable
     assert "room_context_binding" not in durable
+
+
+@pytest.mark.parametrize(
+    "case", ["expired", "expired-with-oversized-summary", "expired-needs-summary", "still-valid"]
+)
+async def test_checkpoint_activation_uses_current_full_budget(case):
+    expires_during_compaction = case != "still-valid"
+    needs_summary = case == "expired-needs-summary"
+    old_count, old_size = (2, 4800) if needs_summary else (8, 1000)
+    now = NOW
+    task = fresh_task(now)
+    task["room_context"]["readme"]["text"] = "x" * 8000
+    for value in (task["room_context"], task["room_context_binding"]):
+        value["expires_at"] = now + 1
+    _, prepared = prepare_room_context(blocks(task), clock=lambda: now)
+    assert prepared is not None and prepared.envelope is not None
+    stream = MemoryStream()
+    await stream.history.replace(
+        [
+            event
+            for i in range(old_count)
+            for event in (
+                ModelRequest.ensure_request([f"old {i}: " + "x" * old_size]),
+                ModelResponse(ModelMessage("ok")),
+            )
+        ]
+    )
+
+    async def before_call(_messages, _context, options):
+        nonlocal now
+        if expires_during_compaction and options.get("response_schema") is CHECKPOINT_SCHEMA:
+            now += 1
+
+    long_summary = case in ("expired-with-oversized-summary", "expired-needs-summary")
+    summary = checkpoint_json(goal="x" * 1800) if long_summary else None
+    config = CheckpointTestConfig("done", before_call=before_call, checkpoint=summary)
+    knowledge = build_compaction_config(
+        max_tokens=3000, limits=CompactionLimits(max_tokens=3000, max_calls=3)
+    )
+    agent = compacting_agent(config, knowledge)
+    ask = "ask: " + "a" * (1800 if expires_during_compaction else 4000)
+    metadata = {"acp.meta": {PREPARED_META_KEY: prepared}}
+    if expires_during_compaction:
+        reply = await agent.ask(ask, stream=stream, variables=metadata)
+        assert reply.body == "done"
+        messages, prompt, options = config.requests[-1]
+        text = model_text(messages)
+        assert now > NOW and ask in text and "unavailable" in text and "blue fox" not in text
+        assert options.get("response_schema") is not CHECKPOINT_SCHEMA
+        assert request_tokens(messages, prompt, options["tools"]) <= 3000
+        record = await load_checkpoint(knowledge.store, stream.id)
+        assert (record is not None) == needs_summary
+        if needs_summary:
+            assert (
+                sum(o.get("response_schema") is CHECKPOINT_SCHEMA for _, _, o in config.requests)
+                == 3
+            )
+    else:
+        with pytest.raises(ContextBudgetError):
+            await agent.ask(ask, stream=stream, variables=metadata)
+        assert await load_checkpoint(knowledge.store, stream.id) is None
+        assert all(
+            options.get("response_schema") is CHECKPOINT_SCHEMA for _, _, options in config.requests
+        )
 
 
 def openai_response(text):
@@ -691,7 +871,7 @@ async def test_marked_openai_attempts_revalidate_before_retry(provider_api, invo
             },
         )
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
+    async with async_sdk_client(respond) as network:
         config_type = (
             OpenAIResponsesConfig if provider_api == "responses" else OpenAICompletionsConfig
         )
@@ -725,6 +905,178 @@ async def test_marked_openai_attempts_revalidate_before_retry(provider_api, invo
         assert unmarked["store"] is True
 
 
+@pytest.mark.parametrize("provider_api", ["gemini", "openai"])
+async def test_managed_sdk_blocked_expiry_retries_only_the_clean_request(provider_api):
+    now = NOW
+    requests = []
+    task = fresh_task(now)
+    for value in (task["room_context"], task["room_context_binding"]):
+        value["expires_at"] = now + 1
+    _, prepared = prepare_room_context(blocks(task), clock=lambda: now)
+
+    async def expire(_request):
+        nonlocal now
+        now = NOW + 1
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if provider_api == "openai":
+            return openai_response("done")
+        return httpx2.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "done"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
+        )
+
+    class DelayedHttpAgent(CompactingAgent):
+        def _make_room_http_client(self):
+            network = async_sdk_client(respond)
+            network.event_hooks["request"].append(expire)
+            return network
+
+    model_type = GeminiConfig if provider_api == "gemini" else OpenAIResponsesConfig
+    model = model_type(model="test-model", api_key="test")
+    reply = await DelayedHttpAgent("test", config=model).ask(
+        task["task"], variables={"acp.meta": {PREPARED_META_KEY: prepared}}
+    )
+    assert reply.body == "done"
+    [sent] = requests
+    text = json.dumps(sent)
+    assert now > NOW and task["task"] in text and "unavailable" in text and "blue fox" not in text
+
+
+@pytest.mark.parametrize("managed", [True, False])
+async def test_openai_does_not_redirect_a_room_packet(managed):
+    task = fresh_task()
+    _, prepared = prepare_room_context(blocks(task))
+    sent = []
+
+    def respond(request):
+        sent.append(request)
+        if request.url.path == "/redirect":
+            return openai_response("done")
+        return httpx2.Response(307, headers={"location": "/redirect"})
+
+    def redirecting_client():
+        network = async_sdk_client(respond)
+        network.follow_redirects = True
+        return network
+
+    class RedirectAgent(CompactingAgent):
+        def _make_room_http_client(self):
+            return redirecting_client()
+
+    metadata = {"acp.meta": {PREPARED_META_KEY: prepared}}
+    if managed:
+        model = OpenAIResponsesConfig(model="test-model", api_key="test")
+        with pytest.raises(APIStatusError) as refused:
+            await RedirectAgent("test", config=model).ask(task["task"], variables=metadata)
+        assert refused.value.status_code == 307
+        [request] = sent
+        assert request.url.path.endswith("/responses") and b"blue fox" in request.content
+    else:
+        async with redirecting_client() as network:
+            model = OpenAIResponsesConfig(model="test-model", api_key="test", http_client=network)
+            reply = await RedirectAgent("test", config=model).ask(task["task"], variables=metadata)
+        assert reply.body == "done"
+        assert len(sent) == 2 and sent[-1].url.path == "/redirect"
+        assert all(
+            b"unavailable" in request.content and b"blue fox" not in request.content
+            for request in sent
+        )
+
+
+@pytest.mark.parametrize("marked", [False, True])
+async def test_gemini_only_disables_automatic_continuation_for_marked_turns(marked):
+    now = NOW
+    requests = []
+    task = fresh_task(now)
+    for value in (task["room_context"], task["room_context_binding"]):
+        value["expires_at"] = now + 1
+    _, prepared = prepare_room_context(blocks(task), clock=lambda: now)
+
+    def respond(request):
+        nonlocal now
+        requests.append(json.loads(request.content))
+        first = len(requests) == 1
+        candidate = {
+            "content": {"role": "model", "parts": [{"text": "first" if first else "second"}]},
+            "finishReason": "CONTINUATION" if first else "STOP",
+        }
+        if first:
+            candidate["continuationToken"] = "YQ=="
+            now += 1
+        return httpx2.Response(200, json={"candidates": [candidate]})
+
+    class ManagedGeminiAgent(CompactingAgent):
+        def _make_room_http_client(self):
+            return async_sdk_client(respond)
+
+    async with async_sdk_client(respond) as network:
+        model = GeminiConfig(
+            model="gemini-test",
+            api_key="test",
+            automatic_continuation=True,
+            http_client=None if marked else network,
+        )
+        reply = await ManagedGeminiAgent("test", config=model).ask(
+            task["task"], variables={"acp.meta": {PREPARED_META_KEY: prepared}} if marked else None
+        )
+    assert len(requests) == (1 if marked else 2)
+    assert ("blue fox" in str(requests[0])) == marked
+    assert reply.body == ("first" if marked else "firstsecond")
+
+
+@pytest.mark.skipif(not isinstance(AnthropicConfig, type), reason="Anthropic extra not installed")
+@pytest.mark.parametrize("repeat", ["retry", "continuation"])
+async def test_anthropic_does_not_send_room_context_below_revalidation_boundary(repeat):
+    now = NOW
+    task = fresh_task(now)
+    for value in (task["room_context"], task["room_context_binding"]):
+        value["expires_at"] = now + 1
+    _, prepared = prepare_room_context(blocks(task), clock=lambda: now)
+    requests = []
+
+    def respond(request):
+        nonlocal now
+        requests.append(json.loads(request.content))
+        first = len(requests) == 1
+        if first:
+            now += 1
+            if repeat == "retry":
+                return httpx2.Response(500, headers={"retry-after": "0.01"}, json={"type": "error"})
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msg-test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-test",
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "pause_turn" if first else "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 2, "output_tokens": 2},
+            },
+        )
+
+    async with async_sdk_client(respond) as network:
+        model = AnthropicConfig(model="claude-test", api_key="test", http_client=network)
+        reply = await CompactingAgent("test", config=model).ask(
+            task["task"], variables={"acp.meta": {PREPARED_META_KEY: prepared}}
+        )
+    assert reply.body == "done"
+    assert len(requests) == 2
+    for request in requests:
+        text = str(request["messages"])
+        assert task["task"] in text and "unavailable" in text and "blue fox" not in text
+
+
 @pytest.mark.parametrize("invocation_config", [False, True], ids=["constructor", "invocation"])
 async def test_openai_responses_storage_is_restricted_for_marked_checkpoints(invocation_config):
     task = fresh_task()
@@ -756,7 +1108,7 @@ async def test_openai_responses_storage_is_restricted_for_marked_checkpoints(inv
         )
         assert reply.body == "done"
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
+    async with async_sdk_client(respond) as network:
         provider = OpenAIResponsesConfig(
             model="test-model", api_key="test", store=True, http_client=network
         )
@@ -818,7 +1170,7 @@ async def test_native_non_compacting_provider_drops_expiry_after_delayed_assembl
     for value in (task["room_context"], task["room_context_binding"]):
         value["expires_at"] = expiry
     _cleaned, prepared = prepare_room_context(blocks(task), clock=lambda: now)
-    assert prepared is not None and prepared.task is not None
+    assert prepared is not None and prepared.envelope is not None
 
     class DelayedAssembly:
         name = "delayed-test-assembly"
@@ -893,7 +1245,7 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             assert context.dependencies[Answer] is Answer
             return [*prompts, context.variables["legacy_marker"]], events
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
+    async with async_sdk_client(respond) as network:
         provider = OpenAICompletionsConfig(
             model="test-model", api_key="test", http_client=network, max_retries=0, streaming=False
         )

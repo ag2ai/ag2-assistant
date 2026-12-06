@@ -11,8 +11,11 @@ string of at most 256 Unicode code points. Other unknown room fields are rejecte
 The native ACP listener removes all marked blocks before creating the ordinary user
 request. It checks exact binding consistency, known agent identity, policy-compatible
 message selection, expiry, JSON-safe timestamps, valid Unicode, section limits and
-serialized UTF-8 size (32 KiB context, 8 KiB binding). Unknown versions/fields and
-malformed packets become an unavailable notice while the real request survives.
+serialized UTF-8 size (32 KiB context, 8 KiB binding). The independent metadata
+must use string IDs and an `owner`, `team`, or `guest` tier. Only the source
+message ID may be `null`; omit `agent_id` when it is unknown. Unknown
+versions/fields and malformed packets become an unavailable notice while the
+real request survives.
 The request may be non-text: ACP-mappable attachments and resource references retain
 AG2's normal semantics. A prompt with no usable request after stripping marked data
 causes no model turn. The binding is a consistency check, not authorization; the client
@@ -32,11 +35,20 @@ policy or membership, or erase information already seen in an earlier attempt.
 On a marked turn, OpenAI Responses requests use `store=false` for both the user
 request and any checkpoint calls. OpenAI Responses and Chat Completions SDK retries
 are disabled on that turn so assistant retries can revalidate the reference.
-Turns without a new room-context marker keep their existing provider settings,
-even in a Chat excluded from passive learning.
-The guarantees here concern the assistant's local transcript and passive profile
-extraction. `store=false` is not a guarantee of zero provider retention, and other
-clients or infrastructure may retry below the assistant's revalidation boundary.
+Marked Gemini calls disable automatic continuations. For marked OpenAI and Gemini
+calls, Assistant-owned HTTP clients check expiry before sending and do not follow
+redirects; configure the final provider URL. If expiry blocks a send, the adapter
+resubmits only the ordinary request and unavailable notice. Caller-supplied HTTP
+clients keep their settings and their own transport behavior; a client configured
+to follow redirects receives no packet. The assistant does not control retries
+in external clients or infrastructure.
+
+Anthropic, Vertex AI, and Ollama receive the ordinary request and an unavailable
+notice, not the packet. Their native clients can continue a turn, await credential
+refresh, or follow redirects outside the assistant's check. Vertex's native
+credential and mTLS transport stays intact. Turns without a new room-context
+marker keep their existing provider settings, even in a Chat excluded from
+passive learning. `store=false` is not a guarantee of zero provider retention.
 The reference never becomes a persisted ModelRequest, task instruction, or global
 memory instruction. Compaction budgets it alongside protected inputs but does not
 include it in checkpoint sources, summaries, or the latest saved request.
@@ -62,10 +74,11 @@ profile aggregation skips that entire conversation, including model/tool output 
 later turns that may derive from room reference data. Existing compaction retains
 the marker as telemetry, and ACP storage projects it onto the Gateway's durable Event
 log, including when a previously marked ACP session resumes. Gateway also checks the
-owned ACP log if the marker is absent from the Chat's current log. Closing an ACP
-session removes its replay history; if projection still cannot be confirmed, only
-its Chat association and content-free exclusion marker remain in the ACP log. The
-closed session cannot be loaded again. An already-deleted legacy log cannot establish
+owned ACP log if the marker is absent from the Chat's current log. Replacing
+ACP replay history atomically preserves the marker. Closing a marked ACP session
+removes its replay history but retains the Chat association and content-free marker
+so aggregation can find it even during the handoff to the Chat Event log. The closed
+session cannot be loaded again, and deleting the Chat removes the marker. An already-deleted legacy log cannot establish
 exclusion, and the marker does not undo earlier learning. Ordinary unmarked
 conversations keep their profile behavior. The exclusion is session-wide because
 later turns may reuse a room-derived answer even without a new packet.
