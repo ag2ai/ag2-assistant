@@ -12,6 +12,8 @@ a task was spawned from a chat, a deliverable was produced, a task was scheduled
 and the durable-inquiry lifecycle.
 """
 
+from typing import Literal
+
 from ag2.events import BaseEvent, Field
 
 # AG2 exports `Field` as a descriptor class, so every field declaration below reads
@@ -20,6 +22,20 @@ from ag2.events import BaseEvent, Field
 
 class AssistantEvent(BaseEvent):
     """Marker base for AG2 Assistant app-level events (no fields of its own)."""
+
+
+class InterimMessage(AssistantEvent):
+    """A model message that ended before its response did — a durable copy of AG2's
+    transient ``ModelMessage``.
+
+    A response can say several messages (an ACP agent's turn, say) but its
+    ``ModelResponse`` carries only the last, so without this replay would lose the
+    rest. Display only: it never drives history management.
+    """
+
+    __conversational__ = False
+
+    content: str = Field(kw_only=False)
 
 
 class TaskCreated(AssistantEvent):
@@ -67,6 +83,10 @@ class ImageGenerated(AssistantEvent):
     media_type: str = "image/png"
 
 
+A2UI_WIRE_VERSION: Literal["1.0"] = "1.0"
+"""The ``version`` A2UI v1.0 messages carry: the protocol is named ``v1.0``, its wire drops the ``v``."""
+
+
 class A2UISurface(AssistantEvent):
     """A declarative A2UI surface for the web client to render inline.
 
@@ -77,7 +97,7 @@ class A2UISurface(AssistantEvent):
 
     surface_id: str = Field(kw_only=False)
     catalog_id: str = "https://ag2.ai/assistant/a2ui/catalog.json"
-    version: str = "v1.0"
+    version: str = A2UI_WIRE_VERSION
     component: dict = Field(default_factory=dict)
     data: dict = Field(default_factory=dict)
     title: str = ""
@@ -230,6 +250,7 @@ class TurnStarted(AssistantEvent):
 
     chat_id: str = Field(kw_only=False)
     turn_id: str = ""
+    request_id: str = ""
 
 
 class TurnCompleted(AssistantEvent):
@@ -237,6 +258,17 @@ class TurnCompleted(AssistantEvent):
 
     chat_id: str = Field(kw_only=False)
     turn_id: str = ""
+
+
+class TurnSummarized(AssistantEvent):
+    """A finished Turn's short title and outcome; ``parent_turn_id`` is the first Turn of
+    the work it continues, or None."""
+
+    chat_id: str = Field(kw_only=False)
+    turn_id: str = ""
+    title: str = ""
+    outcome: str = ""
+    parent_turn_id: str | None = None
 
 
 class ChatSeen(AssistantEvent):

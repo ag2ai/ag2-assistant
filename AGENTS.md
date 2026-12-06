@@ -21,33 +21,32 @@ tick a checklist box once it is actually true.
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"     # add ",google" for the Gmail/Calendar/Drive extra
-pre-commit install          # run the lint/format/safety hooks on every commit
+pip install -e ".[dev]"     # dev carries gemini+openai; add ",google" for Gmail/Calendar/Drive
+prek install                # run the lint/format/safety hooks on every commit
 ```
 
 ## Checks (run these before you push)
 
-These are the same checks CI runs. They are advisory: the repository has no rulesets, so
-a red pull request is reported by the `CI status` check rather than blocked by it. (Classic
-branch protection needs admin to read, so it has not been ruled out. To enforce this,
-require the single `CI status` check — it stays one name as the test matrix grows.)
+The `main` branch requires the aggregate `CI status` check. A failed, cancelled, or
+skipped prerequisite blocks the merge, including for Dependabot PRs.
 
 ```bash
 ruff check .                       # lint
 ruff format .                      # auto-format (use --check to verify only)
 mypy                               # typecheck src/assistant (target is configured; pass no path)
+ty check                           # second typecheck over the same target
+pyrefly check                      # third typecheck over the same target
 pytest -m "not integration" -q     # unit tests — no API key needed
 npm --prefix web run check         # typecheck the SPA (svelte-check, strict)
 npm --prefix web test              # SPA unit tests (node:test over web/src/**/*.test.ts)
 npm --prefix web run build         # rebuild the SPA bundle if you touched web/
 ```
 
-CI runs the unit tests on every Python version `pyproject.toml` promises — 3.12, 3.13 and
-3.14 — so a change that only works on the newest one fails there even though it passed for
-you. To reproduce a specific leg:
+The project targets Python 3.14 only (`requires-python = ">=3.14"`), and CI runs the unit
+tests on 3.14. To reproduce the CI run with that interpreter:
 
 ```bash
-UV_PYTHON=3.12 uv run pytest -m "not integration" -q
+UV_PYTHON=3.14 uv run pytest -m "not integration" -q
 ```
 
 Coverage is reported, never enforced. To see the number CI reports:

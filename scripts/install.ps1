@@ -3,17 +3,17 @@
 #   powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/ag2ai/ag2-assistant/main/scripts/install.ps1 | iex"
 #
 # Installs uv first if it isn't present (uv also downloads a compatible Python,
-# so no system Python 3.12 is required). Re-running the script upgrades an
+# so no system Python 3.14 is required). Re-running the script upgrades an
 # existing install to the latest commit on the ref.
 #
 # Environment overrides:
 #   AG2_ASSISTANT_REF     git branch or tag to install (default: main)
-#   AG2_ASSISTANT_EXTRAS  optional extras, e.g. "google" (default: none)
+#   AG2_ASSISTANT_EXTRAS  extras, e.g. "gemini,google" or "all" (default: gemini)
 #   AG2_ASSISTANT_REPO    git URL to install from, e.g. a fork (default: the ag2ai repo)
 $ErrorActionPreference = "Stop"
 
 $Ref = if ($env:AG2_ASSISTANT_REF) { $env:AG2_ASSISTANT_REF } else { "main" }
-$Extras = if ($env:AG2_ASSISTANT_EXTRAS) { "[$($env:AG2_ASSISTANT_EXTRAS)]" } else { "" }
+$Extras = if ($env:AG2_ASSISTANT_EXTRAS) { "[$($env:AG2_ASSISTANT_EXTRAS)]" } else { "[gemini]" }
 $Repo = if ($env:AG2_ASSISTANT_REPO) { $env:AG2_ASSISTANT_REPO } else { "https://github.com/ag2ai/ag2-assistant.git" }
 $Spec = "ag2-assistant$Extras @ git+$Repo@$Ref"
 
@@ -31,7 +31,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host "Installing ag2-assistant ($Ref) ..."
-uv tool install --force --python ">=3.12" $Spec
+uv tool install --force --python ">=3.14" $Spec
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""

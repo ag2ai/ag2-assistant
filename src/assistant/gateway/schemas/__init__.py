@@ -114,6 +114,7 @@ from .settings import (
     ProfileSettingsResponse,
     ProviderKeyOut,
     ReplyTimeoutSavedResponse,
+    SharedMemorySavedResponse,
     VoiceCatalogResponse,
     VoiceOut,
     VoiceSelectedResponse,
@@ -133,6 +134,8 @@ from .skill import (
     SkillSearchResultsResponse,
 )
 from .system import (
+    ActivityHoldOut,
+    ActivityResponse,
     CatalogModelOut,
     CodexLoginUrlResponse,
     CodexStatusResponse,
@@ -180,6 +183,7 @@ __all__ = [
     "FeedResponse",
     "AssistantModelOut",
     "CompactionSavedResponse",
+    "SharedMemorySavedResponse",
     "CatalogModelOut",
     "ChatListResponse",
     "ChatRowOut",
@@ -228,6 +232,8 @@ __all__ = [
     "HealthChannelOut",
     "HealthCheckOut",
     "HealthMcpServerOut",
+    "ActivityHoldOut",
+    "ActivityResponse",
     "HealthResponse",
     "HealthStateOut",
     "HitlPendingResponse",

@@ -55,6 +55,12 @@ thin renderer that maps event `type` → Svelte component. Custom
 `ag2assistant.events.*` classes round-trip because deserialization resolves the class
 by its fully-qualified name.
 
+A host can watch this stream with `ProfileManager(stream_observers=[...])`. Each is an async
+`(profile_id, chat_id, event)` told every event on every Chat's stream, inside and outside turns.
+Chat ids are per profile, so two profiles can share one. An observer that raises is logged and doesn't affect the turn or the other observers. An observer runs while
+the event is being published, so one that calls back into the Gateway, such as `answer_inquiry`,
+must do so in its own task or it deadlocks.
+
 ---
 
 ## 3. Process & deployment topology
@@ -82,8 +88,8 @@ tokens are present, and serves the FastAPI app from `create_app()`
 is future work — the agent composes onto a Hub without changing the client API.
 
 **Security posture:** the gateway is single-user and local-first. The only access
-control is an **origin guard** on `/api/*` plus a per-socket origin check on the
-WebSocket routes (close code 1008). There are no auth headers; a remote deployment
+control is an **origin guard** on `/api/*` and every state-changing request, plus a
+per-socket origin check on the WebSocket routes (close code 1008). There are no auth headers; a remote deployment
 must sit behind its own auth proxy. See §12.
 
 ---
@@ -105,6 +111,10 @@ memory, voice, HITL, and the persistent stores hanging off the event-stream spin
 - **Chats & streams.** `stream_for(chat_id)` returns the live per-chat
   `Stream`, hydrating it from disk on first use (`_get_stream`), repairing broken
   compaction with `sanitize_history()` before resume.
+- **Sidebar status.** Saved chats without a live stream keep only their activity
+  projection and a content fingerprint. Listing chats replays the same persisted
+  events, including archived events, without retaining every chat's full stream.
+  Opening a chat still hydrates its complete resumable context independently.
 - **Turns.** `send_message()` resolves the stream, injects surface context, builds a
   per-turn permission manager + HITL hook (`_ask_kwargs`), runs `agent.ask(...)`,
   subscribes to the stream to tally usage and forward events, then persists events +
@@ -126,6 +136,22 @@ memory, voice, HITL, and the persistent stores hanging off the event-stream spin
 
 No background loop lives here; the only long-running loop is the scheduler (§5.5).
 
+A host embedding the assistant passes `ProfileManager(plugins=[...])`. These are AG2 `Plugin`s
+added to every turn of every profile, on chat, task runs and the ACP listener. A plugin can carry
+tools, prompt text, middleware, observers and dependencies, so host-specific behaviour stays in
+the host.
+
+AG-UI clients send a unique `runId` with each new `POST /api/p/{pid}/chats/{id}/agui`
+request. Its owned `assistant.events.TurnStarted` custom event carries that value as
+`value.request_id`, alongside the server's stable `value.turn_id`. Clients match the
+request id before binding the turn id for follow streams or event-history recovery;
+chat events and frame boundaries alone do not establish request ownership. The
+client's message id is not reused as the server's message or turn id.
+
+A resumed exchange has its own frame `runId` and keeps the original Turn's request
+correlation. Non-AG-UI turns and historical records without a request id use an empty
+string, which means unknown ownership. Request ids never enter the model's input.
+
 ### 5.2 Universal agent — `src/assistant/agent.py`
 
 One shared `ag2` `Agent`, built by `create_agent()` (`agent.py:320`).
@@ -135,6 +161,10 @@ are assembled by `turn_prompt()` (chat) and `universal_turn_prompt()` (gateway/t
 — adds the capability map + surface description), both appending live
 `environment_context()` (date/time/location). Tools, memory policies, observers, and
 the HITL hook are attached at construction. See §6 for the full agent inventory.
+
+`Gateway.record_in_chat(chat_id, text)` adds a message to a Chat with no model call: an agent
+message on the stream and in the display transcript, so the next turn reads it. It waits for a
+running turn on that Chat, so it can't be called from inside one.
 
 ### 5.3 Tools & capabilities — `src/assistant/tools/`
 
@@ -151,7 +181,7 @@ rebuilds the tool schemas before each Turn, so settings changes apply to the nex
 | ---------------- | ---------------------------- | ------------------------------------------------- |
 | Web search       | `tools/__init__.py`          | native AG2 `DuckDuckSearchTool`                    |
 | Shell / code     | `tools/__init__.py`, `docker_sandbox.py` | host or Docker sandbox; approval-gated |
-| Web fetch        | `tools/web_fetch.py`         | function-tool fallback (native WF conflicts on Gemini) |
+| Web fetch        | `tools/web_fetch.py`         | function-tool fallback (native WF conflicts on Gemini); public addresses only |
 | Read file        | `tools/files.py`             | permission-gated host-path reader                 |
 | Image generation | `tools/image_gen.py`         | provider-aware (Gemini native / OpenAI Responses) |
 | Google           | `tools/google.py`            | Gmail/Calendar/Drive when signed in               |
@@ -214,6 +244,29 @@ subtask tree, deliverable, or intake step — a run is one agent turn.
   (`Gateway.cancel_turn`), keeping whatever it already produced on the stream.
   `delete_task()` stops and deletes every run and its chat stream —
   irreversible.
+
+A host that owns timed scheduling can pass `ProfileManager(local_timed_tasks=False)`.
+The default is `True`; the same option is available on `build_gateway` and `TaskService`.
+It applies to every profile, including profiles created or restored later. Disabled
+services reject timed task creation, schedule edits to `once`/`cron`, and resuming an
+existing timed task. They start no scheduler, accept no scheduled run dispatch, and
+publish no scheduled sleep holds, including unknown holds for failed profile boots.
+Manual tasks and Run now remain available and keep their normal work holds.
+
+Existing timed records remain unchanged in storage, but inert. Read responses mark their
+schedule as disabled and omit the next-run timestamp; health reports the scheduler as
+`disabled by host`. The web scheduling controls remain visible, and rejected Enable
+actions display the error instead of silently reverting. The host owns their
+migration or disposition before rollout; enabling the option again makes those schedules
+eligible to run. This option neither registers an external scheduler nor falls back to
+one. `start(scheduler=False)` retains its separate worker-only meaning: skip polling
+while continuing to accept timed tasks and report scheduled holds.
+
+A host can take over delivery with `ProfileManager(task_outcome=...)`, an async
+`(profile_id, task, text, *, failed, run_id) -> bool`. It's tried first: True means delivered,
+False falls through to the default path above. If it raises, nothing else delivers the outcome,
+so a host that half-delivered doesn't post twice, and the run's `delivery_error` records why.
+Assistant doesn't retry; a host that does can use `run_id` to recognise an outcome it has seen.
 
 ### 5.6 HITL (human-in-the-loop) — `src/assistant/hitl/*`
 
@@ -325,6 +378,11 @@ Every model-backed call in the backend. Two model tiers: **main**
 (`config.llm.model`) for quality-sensitive work, **cheap/aggregate**
 (`cheap_model(config)` / `config.llm.aggregate_model`) for background/bulk.
 
+AG2 1.3's `KnowledgePlugin` registers memory and compaction. Explicit
+`AssemblerMiddleware` injects working memory and observer alerts before
+`ConversationPolicy` filters the transcript; `HaltCheckMiddleware` stops FATAL turns.
+OpenAI configurations explicitly select Responses or Chat Completions.
+
 | # | Agent / call            | File                         | Tier  | Trigger                              | Structured output            |
 | - | ----------------------- | ---------------------------- | ----- | ------------------------------------ | ---------------------------- |
 | 1 | **Universal agent**     | `agent.py:320` (`create_agent`) | main  | every user turn (`agent.ask`) — also every task **run**, on the run's stream | — (conversational) |
@@ -333,7 +391,7 @@ Every model-backed call in the backend. Two model tiers: **main**
 | 4 | **Run summarizer**      | `tasks/summary.py`           | cheap | after a task run completes            | `RunSummary{summary}`        |
 | 5 | **Voice LiveAgent**     | `voice.py`                   | realtime | voice session; delegates via `ask_assistant` | — |
 | 6 | **Image generation**    | `tools/image_gen.py`         | provider | `generate_image` tool call          | — (emits `ImageGenerated`)   |
-| 7 | **Memory aggregator**   | `memory.py` (AG2 `WorkingMemoryAggregate`) | aggregate | every N turns / on end | — (markdown profile) |
+| 7 | **Memory aggregator**   | `memory.py` (`ProfileUpdate`, in the background; AG2 `WorkingMemoryAggregate` for ACP and one-shot runs) | aggregate | every N turns / on end | — (markdown profile) |
 | 8 | **CLI single-shot**     | `agent.py` (`ask`)           | main  | `ag2-assistant agent "…"`             | —                            |
 | 9 | **History compaction**  | `compaction.py` (`CheckpointCompact`) | main | estimated full input exceeds the per-profile budget before a model call; uses the current Turn's resolved model configuration | versioned task checkpoint + recent replayable events |
 
@@ -362,6 +420,7 @@ WebSockets: `/api/stream` (event spine) and `/api/voice` (audio).
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
 | GET  | `/api/health` | gateway status |
+| GET  | `/api/activity` | open holds (work, scheduled, human) for a sleep/wake host |
 | GET  | `/api/chats` | list resumable chats (newest first) |
 | GET  | `/api/chats/{chat_id}` | display transcript for a chat |
 | POST | `/api/message` | send a message, blocking → `{reply, chat_id}` |
@@ -589,10 +648,16 @@ folders. A run's own output lives in its chat transcript, not the workspace.
 
 ## 12. Security model
 
-- **Origin guard** on every `/api/*` request and a per-socket origin check on both
-  WebSockets — the only access control. Same-origin browser traffic and non-browser
-  callers pass; cross-origin browser traffic is rejected (HTTP) / closed 1008 (WS).
-  Allowlist via `AG2ASSISTANT_ALLOWED_ORIGINS`.
+- **Origin guard** on every `/api/*` request, every state-changing request elsewhere
+  (e.g. `POST /hitl/{id}/answer`, also on the standalone `HitlServer`), and a per-socket
+  origin check on both WebSockets — the only access control. Same-origin browser traffic
+  and non-browser callers pass; cross-origin browser traffic is rejected (HTTP) / closed
+  1008 (WS). Allowlist via `AG2ASSISTANT_ALLOWED_ORIGINS`. Shared helpers live in
+  `assistant/web_security.py`.
+- **Content-Security-Policy** on every server-rendered page: the SPA index allows only
+  its own scripts, the three.js CDN, blob worklets and its inline importmap (by hash);
+  HITL pages allow only a per-response nonce; the OAuth callback page allows no script.
+  Values reflected into these pages are escaped.
 - **Single-user, local-first.** No auth headers; a remote deployment must front the
   gateway with its own auth.
 - **Filesystem sandboxing.** Workspace reads/writes go through `workspace.resolve()`

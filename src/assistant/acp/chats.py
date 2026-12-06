@@ -34,14 +34,16 @@ from urllib.parse import quote
 from uuid import UUID
 
 from acp.schema import PromptResponse
-from ag2.acp.agent import ACPAgent, _ConnectionScope
+from ag2.acp.agent import _ConnectionScope
 from ag2.acp.sessions import UnknownSessionError
 from ag2.context import ConversationContext
 from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput, UnknownEvent
 from ag2.events._serialization import import_event_class, qualified_name
 from ag2.knowledge import SqliteKnowledgeStore
 
+from assistant.acp.auth import AssistantACPAgent, NegotiatedAuthScope
 from assistant.acp.outbound import Outbound, destination_of, wants_delivery
+from assistant.activity import Activity
 from assistant.paths import Paths
 from assistant.peers import PeerStore
 from assistant.room_context import PREPARED_META_KEY, prepare_room_context
@@ -102,7 +104,7 @@ def _history_chat_id(raw: str) -> str | None:
             continue
         try:
             chat_id = json.loads(line)["chat"]
-        except (ValueError, KeyError):
+        except ValueError, KeyError:
             continue
     return chat_id
 
@@ -491,7 +493,7 @@ class _CorrelatingSessionStore:
         return getattr(self._inner, name)
 
 
-class ChatTrackingACPAgent(ACPAgent):
+class ChatTrackingACPAgent(AssistantACPAgent):
     """``ACPAgent`` whose sessions persist as Chats via a ``ChatBackedStorage``.
 
     Overrides ``bind`` to swap each connection's fresh ``SessionStore`` for one
@@ -505,12 +507,15 @@ class ChatTrackingACPAgent(ACPAgent):
         chat_storage: ChatBackedStorage,
         connection_id: str,
         outbound: Outbound | None = None,
+        activity: Activity | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._chat_storage = chat_storage
         self._connection_id = connection_id
         self.outbound = outbound
+        # Each prompt is work from admission to the delivered answer (see _LinkedScope).
+        self.activity = activity or Activity()
 
     def bind(self, client: "acp.Client | None") -> "_ConnectionScope":
         # Upstream's bind, over a scope that also reports the Client handle to the
@@ -519,7 +524,7 @@ class ChatTrackingACPAgent(ACPAgent):
         self._scope = scope
         real_store = scope._sessions  # noqa: SLF001 — kept for the close-session registry
         # A duck-typed wrapper, not a SessionStore subclass — mypy can't see the match.
-        scope._sessions = _CorrelatingSessionStore(  # type: ignore[assignment]  # noqa: SLF001
+        scope._sessions = _CorrelatingSessionStore(  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # noqa: SLF001
             real_store,
             lambda stream_id, session_id, meta=None: self._chat_storage.note_session(
                 stream_id,
@@ -533,21 +538,10 @@ class ChatTrackingACPAgent(ACPAgent):
         return scope
 
 
-class _LinkedScope(_ConnectionScope):
+class _LinkedScope(NegotiatedAuthScope):
     """Attach declared ACP receivers during initialization and detach them on close."""
 
     __slots__ = ()
-
-    async def prompt(self, session_id: str, prompt: list, **kwargs: Any) -> Any:
-        cleaned, prepared = prepare_room_context(prompt)
-        kwargs.pop(PREPARED_META_KEY, None)
-        if prepared is not None:
-            if not any(getattr(block, "text", "").strip() for block in cleaned):
-                self._require_session_scope()
-                await self._get_session(session_id)
-                return PromptResponse(stop_reason="end_turn")
-            kwargs[PREPARED_META_KEY] = prepared
-        return await super().prompt(session_id=session_id, prompt=cleaned, **kwargs)
 
     async def initialize(
         self,
@@ -564,6 +558,22 @@ class _LinkedScope(_ConnectionScope):
         if outbound is not None and self._client is not None and wants_delivery(dict(kwargs)):
             outbound.attach(self._client)
         return response
+
+    async def prompt(self, session_id: str, prompt: Any, **kwargs: Any) -> Any:
+        # The agent's own turn holds work through its middleware scope, but the
+        # answer is delivered to the client after that scope ends; hold the whole
+        # request so a host never sees idle while the reply is still on its way.
+        activity: Activity = getattr(self._owner, "activity", None) or Activity()
+        with activity.track("acp_prompt"):
+            cleaned, prepared = prepare_room_context(prompt)
+            kwargs.pop(PREPARED_META_KEY, None)
+            if prepared is not None:
+                if not any(getattr(block, "text", "").strip() for block in cleaned):
+                    self._require_session_scope()
+                    await self._get_session(session_id)
+                    return PromptResponse(stop_reason="end_turn")
+                kwargs[PREPARED_META_KEY] = prepared
+            return await super().prompt(session_id, cleaned, **kwargs)
 
     async def aclose(self) -> None:
         outbound = getattr(self._owner, "outbound", None)

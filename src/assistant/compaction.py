@@ -4,9 +4,10 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, field, is_dataclass
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from ag2 import Agent, tool
@@ -55,6 +56,33 @@ def event_ref(event: BaseEvent) -> str:
 def checkpoint_root(stream_id: object) -> str:
     key = hashlib.sha256(str(stream_id).encode()).hexdigest()
     return f"/compaction/{key}/"
+
+
+class RetainedSkillRequest(ModelRequest):
+    """Skill text the guard adds to one request; it has no send time of its own."""
+
+
+def _sent_at(event: ModelRequest) -> str:
+    sent = datetime.fromtimestamp(event.created_at, timezone.utc)
+    return f"{sent:%a} {sent.day} {sent:%b %Y %H:%M} UTC"
+
+
+def stamp_requests(events: Sequence[BaseEvent]) -> list[BaseEvent]:
+    """Copy of `events` with `[Sent: ...]` on each user message whose minute differs
+    from the previous one's, derived only from `created_at` so every request matches."""
+    stamped: list[BaseEvent] = []
+    previous = ""
+    for event in events:
+        if isinstance(event, ModelRequest) and not isinstance(
+            event, (RetainedSkillRequest, TransientRoomContextInput)
+        ):
+            sent = _sent_at(event)
+            if sent != previous:
+                request = copy(event)
+                request.parts = [*event.parts, TextInput(content=f"[Sent: {sent}]")]
+                event, previous = request, sent
+        stamped.append(event)
+    return stamped
 
 
 class SkillTextLoaded(BaseEvent):
@@ -187,6 +215,13 @@ def request_tokens(
     )
 
 
+def stamped_tokens(
+    events: Sequence[BaseEvent], prompt: Sequence[str], tools=(), response_schema=None
+) -> int:
+    """Estimate full input as the provider receives it, with send-time stamps."""
+    return request_tokens(stamp_requests(events), prompt, tools, response_schema)
+
+
 def _replayable_cut(events: Sequence[BaseEvent], target: int) -> int:
     """Find a nonempty replayable tail around the requested conversational event count."""
     for requested in range(max(0, len(events) - max(1, target)), 0, -1):
@@ -265,7 +300,7 @@ async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent])
     keys = {event_ref(event) for event in current}
     if event_ref(summary) in keys:
         return current
-    source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]
+    source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
     unique = {event_ref(event): event for event in [*source, *current]}
     return sorted(unique.values(), key=lambda event: event.created_at)
 
@@ -283,6 +318,13 @@ class CompactionSession:
     required_skills: set[str] = field(default_factory=set)
     excerpt_sources: set[str] = field(default_factory=set)
     excerpts: dict[str, tuple[int, ToolResultEvent]] = field(default_factory=dict)
+    # Applied to the guarded events just before the provider call, never to checkpoint sources.
+    trim: Callable[[Sequence[BaseEvent]], list[BaseEvent]] | None = None
+
+
+def _tool_results(events: list[BaseEvent]) -> list[ToolResultEvent]:
+    """The tool results among ``events``; projecting a result always yields a result."""
+    return [event for event in events if isinstance(event, ToolResultEvent)]
 
 
 class CheckpointCompact:
@@ -385,7 +427,7 @@ class CheckpointCompact:
         for event in events:
             if isinstance(event, ToolResultsEvent):
                 group = copy(event)
-                group.results = self.deduplicate(event.results, session)
+                group.results = _tool_results(self.deduplicate(event.results, session))
                 projected.append(group)
             elif isinstance(event, ToolResultEvent):
                 key = session.loads.get(event.parent_id)
@@ -429,7 +471,7 @@ class CheckpointCompact:
             ):
                 continue
             protected.append(
-                ModelRequest.ensure_request(
+                RetainedSkillRequest.ensure_request(
                     [
                         f'<retained_skill name="{name}" resource="SKILL.md">\n'
                         f"{loaded.text}\n</retained_skill>"
@@ -444,8 +486,10 @@ class CheckpointCompact:
         for event in events:
             if isinstance(event, ToolResultsEvent):
                 group = copy(event)
-                group.results = await self.excerpt(
-                    event.results, session, context, available, cached_only=cached_only
+                group.results = _tool_results(
+                    await self.excerpt(
+                        event.results, session, context, available, cached_only=cached_only
+                    )
                 )
                 projected.append(group)
                 continue
@@ -516,7 +560,7 @@ class CheckpointCompact:
         available = budget - fixed
         projected = await self.excerpt(source, session, context, available, cached_only=True)
         if (
-            request_tokens([*protected, *projected], context.prompt, tools, response_schema)
+            stamped_tokens([*protected, *projected], context.prompt, tools, response_schema)
             <= budget
         ):
             return [*protected, *projected]
@@ -527,7 +571,7 @@ class CheckpointCompact:
                 raise ContextBudgetError("Instructions and tool schemas exceed the input budget")
             reduced = await self.excerpt(source, session, context, available)
             if (
-                request_tokens([*protected, *reduced], context.prompt, tools, response_schema)
+                stamped_tokens([*protected, *reduced], context.prompt, tools, response_schema)
                 <= budget
             ):
                 return [*protected, *reduced]
@@ -551,7 +595,7 @@ class CheckpointCompact:
             )
             protected = [*transient, *self.skill_events(reduced, session)]
             if (
-                request_tokens([*protected, *reduced], context.prompt, tools, response_schema)
+                stamped_tokens([*protected, *reduced], context.prompt, tools, response_schema)
                 > budget
             ):
                 raise ContextBudgetError(
@@ -635,7 +679,7 @@ class CheckpointCompact:
             candidate = [summary, *tail]
             protected = self.skill_events(candidate, session, set(data.needed_skills))
             if (
-                request_tokens([*protected, *candidate], context.prompt, tools, response_schema)
+                stamped_tokens([*protected, *candidate], context.prompt, tools, response_schema)
                 <= self.limits.max_tokens
             ):
                 break
@@ -693,7 +737,7 @@ class CheckpointCompact:
             skills=manifests,
             evidence_refs=sorted(references),
         )
-        await EventLogWriter(session.store).persist(source_log, raw)  # type: ignore[arg-type]
+        await EventLogWriter(session.store).persist(source_log, raw)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         root = checkpoint_root(context.stream.id)
         await session.store.write(root + f"checkpoints/{revision}.json", record.model_dump_json())
         await session.store.write(root + "active.json", record.model_dump_json())
@@ -874,9 +918,11 @@ class CheckpointCompact:
 
 
 class CheckpointMiddleware(BaseMiddleware):
-    def __init__(self, event, context, *, strategy: CheckpointCompact, actor: str, store) -> None:
+    def __init__(
+        self, event, context, *, strategy: CheckpointCompact, actor: str, store, trim=None
+    ) -> None:
         super().__init__(event, context)
-        self.strategy, self.actor, self.store = strategy, actor, store
+        self.strategy, self.actor, self.store, self.trim = strategy, actor, store, trim
 
     async def on_turn(self, call_next, event, context):
         model = context.dependencies.get(MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY)
@@ -884,7 +930,11 @@ class CheckpointMiddleware(BaseMiddleware):
             context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model.config
         store = self.strategy.store or self.store
         session = CompactionSession(
-            self.strategy, store, self.actor, record=await load_checkpoint(store, context.stream.id)
+            self.strategy,
+            store,
+            self.actor,
+            record=await load_checkpoint(store, context.stream.id),
+            trim=self.trim,
         )
         session.excerpt_sources = {
             entry.removesuffix(".txt")
@@ -940,7 +990,12 @@ class BudgetedClient:
                 tools=options["tools"],
                 response_schema=options.get("response_schema"),
             )
-        return await self.client(refresh_room_context(messages, context), context, **options)
+            if session.trim is not None:
+                messages = session.trim(messages)
+        messages = refresh_room_context(messages, context)
+        if session is not None:
+            messages = stamp_requests(messages)
+        return await self.client(messages, context, **options)
 
 
 class CompactingAgent(Agent):

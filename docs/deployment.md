@@ -43,7 +43,7 @@ Open <http://localhost:8800/> and complete onboarding. See the main
 
 Install the CLI globally in its own isolated environment without cloning. The install
 script is the easiest path — it installs uv first if needed (and uv downloads a compatible
-Python, so no system Python 3.12 is required):
+Python, so no system Python 3.14 is required):
 
 ```bash
 # macOS / Linux
@@ -71,7 +71,7 @@ uv tool install "git+https://github.com/ag2ai/ag2-assistant.git"
 pipx install "git+https://github.com/ag2ai/ag2-assistant.git"
 ```
 
-Add extras like Google integration with `"git+https://github.com/ag2ai/ag2-assistant.git#egg=ag2-assistant[google]"`.
+Pick the extras you need, e.g. `"git+https://github.com/ag2ai/ag2-assistant.git#egg=ag2-assistant[gemini,google]"` (model provider libraries are extras: `gemini`, `openai`, `anthropic`, `ollama`, or `all`).
 
 ---
 
@@ -167,6 +167,50 @@ isolation), mount the host Docker socket and switch the sandbox to `docker` — 
 commented block in `docker-compose.yml`. Note the trade-off: mounting `/var/run/docker.sock`
 grants the container control of the host Docker daemon. Enable it only if you accept that.
 
+### Jailed sandbox
+
+Where there is no Docker daemon (a Kubernetes pod, for one), `AG2ASSISTANT_SANDBOX=jailed`
+confines model-run code with Linux [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
+and a seccomp filter instead. It needs no privileges, but it needs Linux 6.12 or newer (Landlock
+ABI 6) on x86-64 or arm64; on an older kernel, or off Linux, `run_code` and `run_shell` refuse
+to run rather than run unconfined. Any `AG2ASSISTANT_SANDBOX` value other than `local`, `docker`
+or `jailed` offers no code or shell tool at all.
+
+| Confines | How |
+|----------|-----|
+| Files | read+write only in the sandbox's scratch directory, read+exec on the runtime (`/usr`, `/lib`, the Python prefix, a few `/etc` files); everything else, `/proc` and secret mounts included, is denied |
+| Network | Off by default: only Unix `socketpair()` works. Opting in allows IPv4/IPv6 stream and datagram clients. Unix `socket()`, raw sockets, explicit binds, listening, accepting connections and io_uring remain denied. |
+| Processes | jailed code cannot signal or ptrace the assistant; every process a command starts, background and `setsid` ones included, is killed when the command ends or times out |
+| Environment | only `PATH`, locale, `TZ`, `TERM` and `PYTHONHASHSEED` are passed on |
+| Resources | CPU time, file size, open files and address space (4 GiB) are capped, and a command may start at most 128 more tasks than its user already runs |
+
+To opt in, set `AG2ASSISTANT_SANDBOX_ALLOW_NET=true` or set `tools.sandbox_allow_net: true`
+in `config.yaml`. The environment variable takes precedence when present; `false` or an
+empty value disables networking even if the file enables it. Existing jailed installs
+stay offline unless they opt in.
+
+When enabled, commands can reach localhost, including the assistant gateway and other
+services in the same pod. Enable this only where those services have an independent access
+boundary. A Kubernetes NetworkPolicy can limit traffic leaving the pod, but not loopback
+traffic within it. Datagram clients can receive packets on their automatically assigned
+ports; use network policy if you need to restrict packet sources or destinations.
+
+To install Python packages from inside the standard container with networking enabled,
+create a virtual environment in scratch rather than modifying the assistant's environment:
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install idna
+```
+
+Changes in `config.yaml` apply to new turns without clearing scratch. A turn already in
+progress retains the policy it started with. To change the environment override, restart
+the process with the updated environment.
+
+What it does not confine: skill scripts, which run on the host as they do with `local`.
+Scratch files persist across calls and chats until the profile stops using the jailed sandbox
+or the gateway shuts down.
+
 ### Coding agents from Docker (ACP host bridge)
 
 The assistant can hand real coding tasks to a locally installed CLI coding agent
@@ -238,10 +282,14 @@ Notes:
 |---------|---------|-------------------|
 | `AG2ASSISTANT_DATA_DIR` | install root: secrets, profiles, config, memory | `/data` |
 | `AG2ASSISTANT_WORKSPACE` | the agent's readable/writable file space | `/workspace` |
-| `AG2ASSISTANT_SANDBOX` | `local` (in-container) or `docker` (sibling containers) | `local` |
+| `AG2ASSISTANT_SANDBOX` | `local` (in-container), `docker` (sibling containers) or `jailed` (Landlock, see [below](#jailed-sandbox)) | `local` |
+| `AG2ASSISTANT_SANDBOX_ALLOW_NET` | Opt into jailed IPv4/IPv6 stream and datagram sockets with `1`/`true`/`yes`/`on`; any other value disables networking | `false` |
+| `AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE` | set to `true` to let `web_fetch` reach loopback, private and link-local hosts | `false` |
+| `AG2ASSISTANT_DISABLE_NATIVE_TOOLS` | set to `true` to remove the tools that only work in the native app | `false` |
 | `TZ` | IANA timezone for scheduled tasks (wall-clock local) — **set this** | unset → `UTC` |
 | `AG2ASSISTANT_ACP_BRIDGE` | `host:port` of the ACP host bridge; unset = spawn coding agents locally | — |
 | `AG2ASSISTANT_ACP_BRIDGE_TOKEN` | shared secret for the bridge (must match `acp-bridge --token`) | — |
+| `AG2ASSISTANT_ACTIVITY_FILE` | mirror of `GET /api/activity` for a host that sleeps idle installs (see [usage](usage.md#activity)) | — |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | provider keys | — |
 
 See `.env.example` for the full list.
@@ -255,7 +303,7 @@ Publishing a GitHub release (created from a `vX.Y.Z` tag) uploads the sdist + wh
 ag2-classic's `python-package.yml`). From the first release onwards:
 
 ```bash
-uv tool install ag2-assistant        # or: pipx install ag2-assistant / pip install ag2-assistant
+uv tool install "ag2-assistant[gemini]"   # or: pipx install / pip install; pick [openai], [anthropic], [ollama] or [all]
 ```
 
 Release flow: pushing the tag publishes the Docker image; publishing the GitHub release from

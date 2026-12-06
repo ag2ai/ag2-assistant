@@ -44,7 +44,7 @@ from secrets import token_hex
 
 from assistant.builtin_tools import clean_options, find_builtin
 from assistant.config import apply_provider_defaults, read_global_config, update_global_section
-from assistant.model_params import clean_params, usable_params
+from assistant.model_params import clean_params, usable_params, validate_anthropic_options
 from assistant.paths import Paths
 from assistant.secrets import SecretStore
 
@@ -145,8 +145,12 @@ def cli_login_present(
 # below, not a global to be rewritten: a caller (a test, or a future install with its
 # own extras) passes its own map instead of patching this one.
 PROVIDER_EXTRA = {
+    "gemini": ("google.genai", "gemini"),
     "anthropic": ("anthropic", "anthropic"),
     "ollama": ("ollama", "ollama"),
+    "openai": ("openai", "openai"),
+    "openai_responses": ("openai", "openai"),
+    "openai_subscription": ("openai", "openai"),
 }
 
 
@@ -175,6 +179,22 @@ def deps_status(ctype: str, *, extras: Mapping[str, tuple[str, str]] = PROVIDER_
         "extra": extra,
         "install": f'pip install "ag2-assistant[{extra}]"',
     }
+
+
+class ProviderLibraryMissing(RuntimeError):
+    """The configured provider's client library is not installed."""
+
+
+def require_provider_library(
+    ctype: str, *, extras: Mapping[str, tuple[str, str]] = PROVIDER_EXTRA
+) -> None:
+    """Raise ProviderLibraryMissing, naming the extra to install, when ``ctype`` needs
+    a library this install lacks."""
+    status = deps_status(ctype, extras=extras)
+    if not status["ok"]:
+        raise ProviderLibraryMissing(
+            f"the {ctype} provider library is not installed; run {status['install']}"
+        )
 
 
 _SECTION = "llm_configs"
@@ -231,6 +251,8 @@ def _clean_entry(raw: dict) -> dict:
     options = raw.get("options") or {}
     if not isinstance(options, dict):
         raise ValueError("options must be a JSON object")
+    if ctype == "anthropic":
+        validate_anthropic_options(options)
     # Subscription mode has no endpoint fields — the base_url and bearer token both
     # come from codex_auth. Force them empty so a stale/typo'd value can't ride along.
     # Advanced options are stripped too: the ChatGPT backend rejects every sampling

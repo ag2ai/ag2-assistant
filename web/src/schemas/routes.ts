@@ -56,6 +56,7 @@ import {
   ProfileSettings,
   ReplyTimeoutSaved,
   CompactionSaved,
+  SharedMemorySaved,
   PreviewBrowserSaved,
   VoiceCatalog,
   VoiceSelected,
@@ -80,6 +81,7 @@ import {
   TaskList,
 } from './task.ts'
 import {
+  Activity,
   CodexLoginUrl,
   CodexStatus,
   CodingAgents,
@@ -101,6 +103,7 @@ export const ROUTES: Record<string, z.ZodTypeAny> = {
   'GET /api/p/{pid}/screens/view': Screen,
   'PATCH /api/p/{pid}/screens/title': ScreenRow,
   'GET /api/health': Health,
+  'GET /api/activity': Activity,
   'GET /api/usage': UsageRollup,
   'GET /api/status': StatusList,
   'GET /api/p/{pid}/health': ProfileHealth,
@@ -283,6 +286,7 @@ export const ROUTES: Record<string, z.ZodTypeAny> = {
   'POST /api/p/{pid}/settings/live-override': LiveOverrideSaved,
   'POST /api/p/{pid}/settings/reply-timeout': ReplyTimeoutSaved,
   'POST /api/p/{pid}/settings/compaction': CompactionSaved,
+  'POST /api/p/{pid}/settings/shared-memory': SharedMemorySaved,
   'POST /api/p/{pid}/settings/preview-browser': PreviewBrowserSaved,
   'POST /api/p/{pid}/settings/voice_provider': Ok,
   'GET /api/p/{pid}/voice/voices': VoiceCatalog,

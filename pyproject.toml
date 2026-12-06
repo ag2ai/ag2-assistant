@@ -4,23 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ag2-assistant"
-version = "0.6.1"  # single source of truth (mirrors ag2's own pyproject); assistant.version reads it back from installed metadata
+version = "0.7.3"  # single source of truth (mirrors ag2's own pyproject); assistant.version reads it back from installed metadata
 description = "AG2 Assistant — a personal AI assistant powered by AG2's framework"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     # Dev installs, CI and the Docker image all resolve this through uv.lock, so they
     # run the same AG2 the published wheel asks for. ddgs powers the native
-    # DuckDuckSearchTool, openai the OpenAI voice provider.
-    "ag2[gemini,ddgs,openai,acp,ag-ui]>=1.1.2",
+    # DuckDuckSearchTool; mcp powers the MCP server toolkit; a2ui backs Cards. Model
+    # provider libraries are extras (see below).
+    "ag2[ddgs,acp,ag-ui,a2ui,mcp]>=1.4.0",
     "typer>=0.15.0",
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
     "pyyaml>=6.0",
-    # ag2's acp extra requires mcp 2.x; the cap holds at the next major.
-    "mcp>=2.2.0,<3",
     # httpx + beautifulsoup4 power the custom web_fetch fallback (non-Anthropic providers)
     "httpx>=0.28.0",
     "beautifulsoup4>=4.12.0",
@@ -42,16 +41,24 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.0",
-    "ruff>=0.15.18,<0.17",  # pinned line; matches .pre-commit-config.yaml + the CI lint gate
-    "mypy>=2.3,<2.4",
+    "ruff>=0.15.18,<0.18",  # pinned line; matches .pre-commit-config.yaml + the CI lint gate
+    "mypy>=2.3,<2.5",
+    # Each release of a pre-1.0 checker can add checks, so ty is pinned to one patch.
+    "ty>=0.0.97,<0.0.110",
+    "pyrefly>=1.4,<1.6",
     "types-PyYAML>=6.0",
-    "pre-commit>=4.0.0",
+    "prek>=0.5.11",
     "types-jsonschema>=4.26.0.20260518",
+    # The unit suite and mypy exercise the Gemini and OpenAI paths, so a dev install carries both.
+    "ag2[gemini,openai]>=1.4.0",
 ]
-# Provider client libraries not in the base install.
-# Opt-in: `pip install "ag2-assistant[ollama]"`.
-anthropic = ["ag2[anthropic]>=1.1.2"]
-ollama = ["ag2[ollama]>=1.1.2"]
+# Model provider libraries, none in the base install. Opt-in per provider
+# (`pip install "ag2-assistant[gemini]"`) or all at once (`ag2-assistant[all]`).
+gemini = ["ag2[gemini]>=1.4.0"]
+anthropic = ["ag2[anthropic]>=1.4.0"]
+ollama = ["ag2[ollama]>=1.4.0"]
+# OpenAI API / ChatGPT-subscription model configs, OpenAI voice and transcription.
+openai = ["ag2[openai]>=1.4.0"]
 # Google integration (Gmail / Calendar / Drive). Opt-in: `pip install ag2-assistant[google]`.
 google = [
     "google-api-python-client>=2.0",
@@ -60,6 +67,11 @@ google = [
     # drive_read PDF text extraction (binary Drive files are never decoded raw)
     "pypdf>=5.0",
 ]
+# The Docker code sandbox (`--sandbox docker`).
+docker = ["docker>=6.0.0,<8"]
+# Every provider library, the Google integration and the Docker sandbox — what the
+# Docker image carries.
+all = ["ag2-assistant[gemini,openai,anthropic,ollama,google,docker]"]
 
 [project.scripts]
 ag2-assistant = "assistant.cli:app"
@@ -77,7 +89,7 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
@@ -89,7 +101,7 @@ quote-style = "double"
 [tool.mypy]
 # `files` is configured rather than passed on the command line so a bare `mypy`
 # means the same thing in a terminal, in the pre-commit hook and in CI.
-python_version = "3.12"
+python_version = "3.14"
 mypy_path = "src"
 files = ["src/assistant"]
 plugins = ["pydantic.mypy"]
@@ -105,6 +117,26 @@ check_untyped_defs = true
 module = ["cron_descriptor.*", "googleapiclient.*", "google_auth_oauthlib.*"]
 ignore_missing_imports = true
 
+# Provider extras; their import sites are lazy, so an install without them still typechecks.
+[[tool.mypy.overrides]]
+module = ["openai", "openai.*", "google.genai", "google.genai.*"]
+ignore_missing_imports = true
+
+[tool.ty.environment]
+# Same target and source root as mypy; the interpreter is the project's .venv.
+python-version = "3.14"
+root = ["src"]
+
+[tool.ty.src]
+include = ["src/assistant"]
+
+[tool.pyrefly]
+project-includes = ["src/assistant"]
+search-path = ["src"]
+python-version = "3.14"
+# The same three untyped libraries mypy names in its overrides.
+ignore-missing-imports = ["cron_descriptor.*", "googleapiclient.*", "google_auth_oauthlib.*"]
+
 [tool.codespell]
 # The generated SPA bundle and lockfiles are machine-written — never spell-check them.
 skip = "*.lock,*package-lock.json,src/assistant/gateway/static/app/*,.venv,node_modules"
@@ -118,7 +150,13 @@ ignore-words-list = "ans,hsi,thur,unparseable,pre-empt,pre-selects,protext,padd,
 where = ["src"]
 
 [tool.setuptools.package-data]
-"assistant" = ["skills/*/SKILL.md", "cards/bundled/*.card.yaml", "cards/*.md"]
+"assistant" = [
+    "skills/*/SKILL.md",
+    "cards/bundled/*.card.yaml",
+    "cards/*.md",
+    "channels/widget/*.js",
+    "channels/widget/*.css",
+]
 "assistant.gateway" = [
     "static/*.html",
     "static/*.svg",

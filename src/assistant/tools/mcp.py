@@ -139,6 +139,7 @@ class _PersistentSession:
                 await self.aclose()
                 if attempt == 2:
                     raise
+        raise AssertionError("unreachable: the second attempt returns or raises")
 
     async def list_tools(self, resolved):
         session = await self._session(resolved)
@@ -156,7 +157,7 @@ class _PersistentSession:
             close.set()
         try:
             await asyncio.wait_for(task, 10)
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError, asyncio.CancelledError:
             task.cancel()
 
 

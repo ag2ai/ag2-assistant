@@ -16,7 +16,7 @@ FROM python:3.14-slim AS builder
 # uv (fast resolver/installer) — copied from its official image. Pinned: an
 # unpinned `:latest` would silently change the resolver between builds, which
 # defeats the point of installing from a committed lockfile.
-COPY --from=ghcr.io/astral-sh/uv:0.11.28 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /uvx /bin/
 
 # uv.lock pins `ag2` to a git ref (see [tool.uv.sources]), and uv shells out to
 # the git executable to fetch it — the slim base ships without one.
@@ -38,16 +38,17 @@ COPY . .
 # Reproducible install from the committed uv.lock: exact pinned versions, no
 # re-resolution. --no-editable installs the project as a wheel (nothing depends on
 # the /app source at runtime). Every optional extra is baked in: google adds
-# Gmail/Calendar/Drive, anthropic/ollama add the provider client libraries. Those
-# two are opt-in for pip installs, but NOT here — the runtime is non-root with a
+# Gmail/Calendar/Drive, gemini/openai/anthropic/ollama add the provider client
+# libraries. Those are opt-in for pip installs, but NOT here — the runtime is non-root with a
 # pip-less venv, so a user who hits "needs the anthropic extra" inside the
-# container has no way to fix it short of rebuilding. They cost 3 packages with
-# no transitive fan-out (anthropic, ollama, fix-busted-json — every other dep is
-# already pulled in), which is cheaper than the dead end. Channels
+# container has no way to fix it short of rebuilding. They cost a handful of
+# packages with no transitive fan-out (google-genai, openai, anthropic, ollama,
+# fix-busted-json — every other dep is already pulled in), which is cheaper than
+# the dead end. Channels
 # (Telegram/Discord/Slack) and
 # voice are already in the base deps. `uv sync` creates /opt/venv with no
 # pip/setuptools — minimal from the start.
-RUN uv sync --frozen --no-editable --extra google --extra anthropic --extra ollama
+RUN uv sync --frozen --no-editable --extra all
 
 # Slim the venv (~280MB saved) — all removals verified safe by booting the image:
 #   1. Vertex AI / Google Cloud SDK: ag2[gemini] declares google-cloud-aiplatform

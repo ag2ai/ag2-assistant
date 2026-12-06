@@ -227,6 +227,35 @@ def test_env_overrides_the_file_across_sections(paths):
     assert cfg.memory.aggregate_every_n_turns == 7
 
 
+def test_chat_titles_default_on_and_turn_off_by_file_or_env(paths):
+    assert resolve_config({}, paths).gateway.chat_titles is True
+    for off in ("0", "false", "No", "OFF"):
+        assert resolve_config({"AG2ASSISTANT_CHAT_TITLES": off}, paths).gateway.chat_titles is False
+    write_yaml(paths.config_yaml, {"gateway": {"chat_titles": False}})
+    assert resolve_config({}, paths).gateway.chat_titles is False
+    assert resolve_config({"AG2ASSISTANT_CHAT_TITLES": "1"}, paths).gateway.chat_titles is True
+
+
+def test_disable_native_tools_comes_from_file_or_env(paths):
+    assert resolve_config({}, paths).tools.disable_native is False
+    env_on = {"AG2ASSISTANT_DISABLE_NATIVE_TOOLS": " True "}
+    assert resolve_config(env_on, paths).tools.disable_native is True
+    write_yaml(paths.config_yaml, {"tools": {"disable_native": True}})
+    assert resolve_config({}, paths).tools.disable_native is True
+    env_off = {"AG2ASSISTANT_DISABLE_NATIVE_TOOLS": " False "}
+    assert resolve_config(env_off, paths).tools.disable_native is False
+
+
+def test_web_fetch_allow_private_comes_from_file_or_env(paths):
+    assert resolve_config({}, paths).tools.web_fetch_allow_private is False
+    env_on = {"AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE": " True "}
+    assert resolve_config(env_on, paths).tools.web_fetch_allow_private is True
+    write_yaml(paths.config_yaml, {"tools": {"web_fetch_allow_private": True}})
+    assert resolve_config({}, paths).tools.web_fetch_allow_private is True
+    env_off = {"AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE": " False "}
+    assert resolve_config(env_off, paths).tools.web_fetch_allow_private is False
+
+
 def test_malformed_config_yaml_reads_as_empty(paths):
     paths.config_yaml.parent.mkdir(parents=True, exist_ok=True)
     paths.config_yaml.write_text("{{{ not yaml")
@@ -427,6 +456,14 @@ def test_model_config_gemini_and_aggregate_override(paths):
     assert type(mc2).__name__ == "GeminiConfig"
     assert mc2.model == "gemini-2.5-flash"
     assert mc2.streaming is True
+
+
+def test_gemini_model_config_preserves_beta_and_allows_explicit_v1(paths):
+    cfg = Config.for_paths(paths, llm=LLMConfig(provider="gemini", model="gemini-3.1-pro-preview"))
+    assert model_config(cfg).api_version == "v1beta"
+
+    cfg.llm.provider_options = {"gemini": {"api_version": "v1"}}
+    assert model_config(cfg).api_version == "v1"
 
 
 def test_model_config_respects_streaming_disabled(paths):

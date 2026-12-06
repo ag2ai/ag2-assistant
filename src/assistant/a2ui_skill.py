@@ -8,8 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from ag2.a2ui import A2UIMessageEvent
 from ag2.a2ui._types import CreateSurfaceMessage, ServerToClientMessage, UpdateComponentsMessage
+from ag2.a2ui.events import A2UIMessageEvent
 from ag2.context import ConversationContext
 from ag2.tools.skills import MemoryRuntime, MemorySkill
 from ag2.tools.skills.skill_types import Resource, Script, Skill, SkillMetadata
@@ -17,6 +17,7 @@ from ag2.tools.skills.skill_types import Resource, Script, Skill, SkillMetadata
 from assistant.a2ui import CATALOG_ID, CardCatalog, HeldCardCatalog
 from assistant.cards import Card, expand_card_messages, generation_contract
 from assistant.config import Config
+from assistant.events import A2UI_WIRE_VERSION
 from assistant.skills import SkillStateStore
 from assistant.state_store import ORIGIN_BUNDLED
 
@@ -147,10 +148,10 @@ def _card_messages(card: Card, fields: dict[str, Any]) -> list[ServerToClientMes
     root = {**fields, "id": "root", "component": card.name}
     return [
         CreateSurfaceMessage(
-            version="v1.0", createSurface={"surfaceId": surface, "catalogId": CATALOG_ID}
+            version=A2UI_WIRE_VERSION, createSurface={"surfaceId": surface, "catalogId": CATALOG_ID}
         ),
         UpdateComponentsMessage(
-            version="v1.0", updateComponents={"surfaceId": surface, "components": [root]}
+            version=A2UI_WIRE_VERSION, updateComponents={"surfaceId": surface, "components": [root]}
         ),
     ]
 
@@ -188,7 +189,7 @@ def _fields_from(args: dict[str, Any] | Sequence[str] | None) -> dict[str, Any] 
     if len(items) == 1:
         try:
             value = json.loads(items[0])
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None
         return value if isinstance(value, dict) else None
     fields: dict[str, Any] = {}
@@ -197,7 +198,7 @@ def _fields_from(args: dict[str, Any] | Sequence[str] | None) -> dict[str, Any] 
             return None
         try:
             fields[key[2:]] = json.loads(raw)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             fields[key[2:]] = raw
     return fields
 

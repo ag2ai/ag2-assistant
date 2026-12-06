@@ -91,6 +91,13 @@ def test_gemini_image_agent_requests_image_modality(paths):
     cfg = agent.config
     assert "IMAGE" in (cfg.response_modalities or [])
     assert "image" in cfg.model  # an image model, e.g. gemini-3.1-flash-lite-image
+    assert cfg.api_version == "v1beta"
+
+
+def test_gemini_image_agent_respects_explicit_api_version(paths):
+    cfg = _cfg("gemini", paths)
+    cfg.llm.provider_options = {"gemini": {"api_version": "v1"}}
+    assert _image_agent(cfg).config.api_version == "v1"
 
 
 def test_build_image_tool_is_named_generate_image(paths, tmp_path):

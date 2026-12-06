@@ -16,34 +16,43 @@ stream, never crossing histories.
 import asyncio
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+import weakref
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
+from typing import Any
 from urllib.parse import quote
 
 from ag2 import Agent
-from ag2.a2ui import A2UIMessageEvent
+from ag2.a2ui.events import A2UIMessageEvent
 from ag2.agent import AgentRun
 from ag2.context import ConversationContext
 from ag2.events import (
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
+    ModelMessage,
     ModelMessageChunk,
     ModelRequest,
     ModelResponse,
+    Usage,
     UsageEvent,
 )
+from ag2.events.conditions import TypeCondition
 from ag2.knowledge import SqliteKnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.plugin import Plugin
 from ag2.stream import MemoryStream
 from ag2.tools import LocalEnvironment
+from ag2.tools.sandbox.local import LocalSandbox
 
-from assistant import onboarding
+from assistant import onboarding, turn_summary
 from assistant import title as title_mod
 from assistant.a2ui import (
     CardCatalog,
@@ -51,6 +60,7 @@ from assistant.a2ui import (
     tolerant_a2ui_middleware,
 )
 from assistant.a2ui_skill import a2ui_available
+from assistant.activity import Activity, ActivityMiddleware
 from assistant.agent import (
     ACP_PROVIDERS,
     BEHAVIOR_GUIDANCE,
@@ -69,18 +79,36 @@ from assistant.card_instances import CardInstances
 from assistant.card_sources.service import CardSources
 from assistant.codex_auth import CodexAuth, CodexAuthError
 from assistant.coding.detect import parse_bridge
+from assistant.compaction import event_ref
 from assistant.config import Config, load_config
-from assistant.events import ChatSeen, TurnCancelled, TurnCompleted, TurnFailed, TurnStarted
+from assistant.events import (
+    A2UISurface,
+    A2UISurfaceDataUpdated,
+    CardSourceUpdated,
+    ChatSeen,
+    InterimMessage,
+    TurnCancelled,
+    TurnCompleted,
+    TurnFailed,
+    TurnStarted,
+    TurnSummarized,
+)
 from assistant.folders import FolderStore
 from assistant.gateway.chat_activity import ChatActivity
 from assistant.gateway.history import ChatEventLog
-from assistant.gateway.repair import repair_stream_history, wait_reply
+from assistant.gateway.repair import MAX_HITL_PAUSE, repair_stream_history, wait_reply
 from assistant.gateway.tasks_service import TaskService
-from assistant.gateway.wire import is_binary_event
+from assistant.gateway.wire import as_drawn, is_binary_event
 from assistant.hitl import Asker, build_hitl_hook
 from assistant.integrations.google_auth import GoogleAuth
 from assistant.llm_configs import LlmConfigStore
-from assistant.memory import build_profile_store
+from assistant.memory import (
+    ProfileUpdate,
+    bookmark_path,
+    build_profile_prompt,
+    build_profile_store,
+    unread_events,
+)
 from assistant.observability import (
     capture_failure,
     log_suppressed,
@@ -100,12 +128,24 @@ from assistant.self_tools import build_self_tools
 from assistant.settings import profile_settings
 from assistant.storage import SerialStore, new_id
 from assistant.system_tools import build_system_tools
-from assistant.tools import build_agent_tools, docker_environment
+from assistant.tools import build_agent_tools, isolated_environment
 from assistant.tools.mcp import build_mcp_tools
 from assistant.usage import UsageLedger
 from assistant.voice import build_voice_agent
 
 _TRANSCRIPT_PREFIX = "/transcript/"
+_NATIVE_ONLY_TOOLS = {
+    "ask_user",
+    "answer_question",
+    "list_open_questions",
+    "describe_settings",
+    "describe_integrations",
+    "list_coding_agents",
+    "install_skill",
+    "remove_skill",
+    "search_skills",
+    "list_folders",
+}
 
 logger = logging.getLogger("ag2assistant.gateway")
 
@@ -116,6 +156,18 @@ _MENTIONS_STREAM_CAP = 2000
 _MENTIONS_RESULT_CAP = 50
 # An event-log segment file is ``{stream_id}.jsonl`` or ``{stream_id}.dropped-N.jsonl``.
 _DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
+
+
+_ISOLATED = frozenset({"docker", "jailed"})
+_JAILED_SCRATCH = "jailed-scratch"
+
+
+def _sandbox_key(config: Config) -> str:
+    """The lease key of the isolated code backend `config` asks for."""
+    tools = config.tools
+    if tools.sandbox == "jailed":
+        return fingerprint([tools.sandbox, tools.sandbox_allow_net])
+    return fingerprint([tools.sandbox, tools.docker_image, tools.docker_network])
 
 
 def _log_stream_id(entry: str) -> str:
@@ -151,6 +203,14 @@ def _conversation_events() -> tuple:
 
 _CONVERSATION_EVENTS = _conversation_events()
 
+# What a finished turn says when the model returned no text.
+EMPTY_TURN_REPLY = "No answer came back for that message. Please try again."
+_NO_EARLIER_MESSAGES = "(This chat has no earlier messages.)"
+
+
+class EmptyTurn(Exception):
+    """A turn finished with no text; its message is what the user is told."""
+
 
 def _failure_text(exc: BaseException) -> str:
     """A short, user-facing reason a turn ended in an error.
@@ -171,15 +231,42 @@ def is_internal_stream(chat_id: str) -> bool:
     return chat_id.startswith("task-run:") or chat_id.startswith("task:")
 
 
+def _log_digest(raw: str | None) -> str | None:
+    """The sha256 of a chat's raw log text, or None when it has no log."""
+    return None if raw is None else hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _drop_chat_state(
+    chat_id: str,
+    streams: weakref.WeakValueDictionary,
+    activity: dict[str, ChatActivity],
+    synced: dict[str, str | None],
+) -> None:
+    """Forget a freed stream's activity and digest unless a newer stream replaced it."""
+    if chat_id not in streams:
+        activity.pop(chat_id, None)
+        synced.pop(chat_id, None)
+
+
 @dataclass
 class _ActiveTurn:
-    """A Chat-lock holder preparing or running a Turn, with its cancellation reason.
-    The task drives preparation until the AG2 run's result task takes over."""
+    """A Chat-lock holder through preparation, execution and persistence."""
 
     run: AgentRun | None
     task: "asyncio.Task"
+    invocation: "asyncio.Task"
     cancelled: bool = False
     reason: str = "Stopped"
+
+
+SUMMARY_QUEUE_MAX = 10
+
+
+@dataclass
+class _PendingSummary:
+    turn_id: str
+    text: str
+    reply: str
 
 
 @dataclass
@@ -205,11 +292,17 @@ class Gateway:
         config_factory: Callable[[], Config] | None = None,
         agent_factory: Callable | None = None,
         title_factory: Callable | None = None,
+        turn_summary_factory: Callable | None = None,
+        stream_observers: tuple[Callable, ...] = (),
         model_factory: Callable | None = None,
         environment_factory: Callable | None = None,
         history_factory: Callable | None = None,
+        chat_log_factory: Callable[[SerialStore], ChatEventLog] | None = None,
         subscription_auth: CodexAuth | None = None,
         google: GoogleAuth | None = None,
+        plugins: Iterable[Plugin] = (),
+        activity: Activity | None = None,
+        voice_factory: Callable | None = None,
     ) -> None:
         self._config = config or load_config()
         self._memory = memory
@@ -221,12 +314,18 @@ class Gateway:
         # caller (or a test) decides what an agent is; both default to production.
         self._agent_factory = agent_factory or create_agent
         self._model_factory = model_factory
-        self._environment_factory = environment_factory or docker_environment
+        self._environment_factory = environment_factory
+        self._plugins = tuple(plugins)
         self._history_factory = history_factory or (lambda path: SqliteKnowledgeStore(str(path)))
+        self._chat_log_factory = chat_log_factory or ChatEventLog
         self._subscription_auth = subscription_auth or CodexAuth(self._config.paths)
         self._google = google or GoogleAuth(self._config.paths)
         self._resources = ProfileResources()
         self._title_factory = title_factory or title_mod.default_titler
+        self._turn_summary_factory = turn_summary_factory or turn_summary.default_turn_summarizer
+        # chat_id -> Turns waiting for a summary, and the one task working through them
+        self._summary_queues: dict[str, deque[_PendingSummary]] = {}
+        self._summary_workers: dict[str, asyncio.Task] = {}
         # Profile runtimes re-read registry settings at the actual Turn boundary.
         self._config_factory = config_factory or (lambda: self._config)
         # This profile's Cards and the A2UI runtime over them; both re-read from
@@ -245,13 +344,22 @@ class Gateway:
         # async (chat_id, user_text, reply, origin=…) -> None, called once a turn
         # completes: the router pushes it to the Peer Attached to that chat.
         self._mirror: Callable | None = None
-        # chat_id -> live Stream; plus the log text each one was last read from or written as
-        self._streams: dict[str, MemoryStream] = {}
+        # chat_id -> Stream while anything holds it; _warm keeps the most recent chats alive
+        self._streams: weakref.WeakValueDictionary[str, MemoryStream] = (
+            weakref.WeakValueDictionary()
+        )
+        self._warm: OrderedDict[str, MemoryStream] = OrderedDict()
         self._chat_activity: dict[str, ChatActivity] = {}
-        self._stream_locks: dict[str, asyncio.Lock] = {}
+        self._stream_observers = stream_observers
+        # chat_id -> sha256 of the log text the stream or activity was last read from or written as
         self._synced: dict[str, str | None] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
-        self._log_locks: dict[str, asyncio.Lock] = {}
+        self._stream_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._log_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self.card_drafts = CardDrafts(self._config_factory, self._draft_history, self._commit_draft)
         self.card_instances = CardInstances(
             self._config_factory, self._draft_history, self._commit_draft
@@ -262,7 +370,11 @@ class Gateway:
         # chat_id -> streamed chunks of the model message still being written
         self._streaming: dict[str, list[ModelMessageChunk]] = {}
         self._invocations: set[asyncio.Task] = set()
+        self._activity = activity or Activity()
+        self._voice_factory = voice_factory or build_voice_agent
         self._background: set[asyncio.Task] = set()
+        self._memory_lock = asyncio.Lock()
+        self._memory_updating: set[str] = set()
         self._closing = False
         # Per-profile daily token/cost tally for the activity HUD.
         self._usage = UsageLedger(
@@ -307,16 +419,49 @@ class Gateway:
         """This profile's Card catalog, over its three Card directories."""
         return self._catalog
 
+    def drawn(self, surface: A2UISurface) -> A2UISurface:
+        """`surface` as a client is sent it: any Card instance drawn as primitives."""
+        return as_drawn(surface, self._catalog, self.card_sources)
+
+    async def chat_surfaces(self, chat_id: str) -> dict[str, A2UISurface]:
+        """Each A2UI surface `chat_id`'s history holds, by id, drawn over its latest data."""
+        latest: dict[str, A2UISurface] = {}
+        for event in await self.replay_events(chat_id):
+            if (
+                isinstance(event, A2UISurface)
+                and not event.component
+                and event.surface_id in latest
+            ):
+                latest[event.surface_id].data = copy.deepcopy(event.data)
+            elif isinstance(event, A2UISurface):
+                latest[event.surface_id] = copy.copy(event)
+            elif isinstance(event, A2UISurfaceDataUpdated) and event.surface_id in latest:
+                latest[event.surface_id].data = copy.deepcopy(event.data)
+            elif (
+                isinstance(event, CardSourceUpdated)
+                and not event.path
+                and event.surface_id in latest
+                and event.status in {"updated", "configured"}
+            ):
+                latest[event.surface_id].data = copy.deepcopy(event.data)
+        return {surface_id: self.drawn(surface) for surface_id, surface in latest.items()}
+
     @property
-    def folders(self):
+    def folders(self) -> FolderStore | None:
         """This install's Folder/Grant store (the same instance the turn-level
         ``PermissionManager`` resolves against) — so the ``@``-picker's search can
         honor exactly the access the agent's own reads would (ADR 0006/0012)."""
         return self._folders
 
     @property
-    def permissions(self):
+    def permissions(self) -> PermissionStore | None:
         """Install-wide PermissionStore — task routes/service read task-scoped rules."""
+        return self._permissions
+
+    def require_permissions(self) -> PermissionStore:
+        """The install-wide PermissionStore, set between ``start()`` and ``close()``."""
+        if self._permissions is None:
+            raise RuntimeError("Gateway not started")
         return self._permissions
 
     def usage_today(self) -> dict:
@@ -341,6 +486,7 @@ class Gateway:
                         return self._acp_generation.agent
                     config, _, extra, runtime = await self._prepare_turn(lease, "acp-listener")
                     middleware = _build_middleware(config)
+                    middleware.append(ActivityMiddleware(self._activity))
                     if runtime is not None:
                         middleware.extend(runtime.middleware_factories())
                     agent = self._agent_factory(
@@ -348,7 +494,7 @@ class Gateway:
                         memory=self._memory,
                         platform=self._platform,
                         knowledge_store=self._knowledge_store,
-                        compact=self._memory,
+                        compact=True,
                         invocation_only=True,
                         extra_tools=extra["tools"],
                         extra_plugins=[*extra["plugins"], Plugin(middleware=middleware)],
@@ -411,6 +557,11 @@ class Gateway:
             return lease.acquire("model", self._model_key(cfg, model), lambda: factory(cfg, model))
         return factory(cfg, model)
 
+    def _owned_model(self, cfg: Config, lease: ResourceLease, model: str | None = None):
+        if cfg.llm.auth_mode == "subscription":
+            return RefreshingModelConfig(cfg, self._model_factory or model_config, model)
+        return self._held_model(cfg, lease, model)
+
     def _constructor_key(self, cfg: Config) -> str:
         background = self._model_key(cfg, cheap_model(cfg)) if self._memory else None
         return fingerprint(
@@ -434,11 +585,8 @@ class Gateway:
                 compact=True,
                 compaction_store=self._event_store,
                 invocation_only=True,
-                model_factory=lambda config, model=None: (
-                    RefreshingModelConfig(config, self._model_factory or model_config, model)
-                    if config.llm.auth_mode == "subscription"
-                    else self._held_model(config, held, model)
-                ),
+                aggregate_in_turn=False,
+                model_factory=lambda config, model=None: self._owned_model(config, held, model),
             )
         except BaseException:
             await held.aclose()
@@ -537,7 +685,7 @@ class Gateway:
                     ),
                 ).value
             )
-            self._writer = ChatEventLog(self._event_store)
+            self._writer = self._chat_log_factory(self._event_store)
 
     async def refresh(self) -> None:
         """Refresh runtime configuration and retire obsolete owned resources."""
@@ -577,17 +725,36 @@ class Gateway:
         current = list(await stream.history.get_events())
         if self._writer is None:
             return current
-        return await self._writer.replay(chat_id, current, self._chat_archive())  # type: ignore[arg-type]
+        return await self._writer.replay(chat_id, current, self._chat_archive())  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
     def streaming_chunks(self, chat_id: str) -> list[ModelMessageChunk]:
         """The chunks of the model message being written now, which the log never keeps."""
         return list(self._streaming.get(chat_id, ()))
 
+    @property
+    def activity(self) -> Activity:
+        """The install's activity registry this gateway reports into."""
+        return self._activity
+
+    def track(self, detail: str):
+        """Hold ``work`` on the install's activity for a block the gateway does not
+        drive itself, such as a voice call."""
+        return self._activity.track(detail)
+
     def is_running(self, chat_id: str = "default") -> bool:
-        """Whether a turn is in flight on this chat — what a message sent now would be
-        fed into rather than starting a second one."""
+        """Whether a Turn still holds this Chat, including its persistence and cleanup."""
         active = self._active.get(chat_id)
-        return active is not None and not active.task.done()
+        return active is not None and not active.invocation.done()
+
+    def can_accept_turn(self, chat_id: str = "default") -> bool:
+        """Whether a new Turn can be accepted without interrupting preparation or model work."""
+        active = self._active.get(chat_id)
+        return active is None or active.task.done()
+
+    def can_feed_message(self, chat_id: str = "default") -> bool:
+        """Whether the current model run can still accept another message."""
+        active = self._active.get(chat_id)
+        return active is not None and active.run is not None and not active.task.done()
 
     async def feed_message(self, text: str, chat_id: str = "default", attachments=None) -> bool:
         """Feed a message into the turn already running on this chat.
@@ -654,61 +821,144 @@ class Gateway:
     async def _get_stream(self, chat_id: str):
         """Hydrate one stream and its activity projection without concurrent replacements."""
         async with self._stream_locks.setdefault(chat_id, asyncio.Lock()):
-            return await self._hydrate_stream(chat_id)
+            stream = await self._hydrate_stream(chat_id)
+        self._keep_warm(chat_id, stream)
+        return stream
+
+    def _keep_warm(self, chat_id: str, stream: MemoryStream) -> None:
+        """Hold the chat's stream among the `chat_cache_size` most recently used ones;
+        task-run streams are never held, and without a log every stream is."""
+        if self._writer is None:
+            self._warm[chat_id] = stream
+            return
+        if is_internal_stream(chat_id):
+            return
+        self._warm[chat_id] = stream
+        self._warm.move_to_end(chat_id)
+        while len(self._warm) > self._config.gateway.chat_cache_size:
+            self._warm.popitem(last=False)
 
     async def _hydrate_stream(self, chat_id: str):
-        """Return the chat's live Stream, re-read from disk whenever no turn is running
-        here and its log differs from what this process last read or wrote."""
+        """Return the chat's live Stream, re-read from disk when it is new, or when no turn
+        is running here and its log differs from what this process last read or wrote."""
         # AG2 declares ``StreamId = uuid.UUID`` and only interpolates it into a log path;
         # our ids are strings that name those files, so the ignores below have no fix here.
         stream = self._streams.get(chat_id)
+        fresh = stream is None
         if stream is None:
-            stream = MemoryStream(id=chat_id)  # type: ignore[arg-type]
+            stream = MemoryStream(id=chat_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             # Retain compaction lifecycle events for reconnects and persisted replay.
             stream.subscribe(
                 stream.history.storage.save_event,
-                condition=CompactionStarted | CompactionCompleted | CompactionFailed,
+                condition=TypeCondition(CompactionStarted) | CompactionCompleted | CompactionFailed,
             )
             self._streams[chat_id] = stream
-            self._chat_activity[chat_id] = ChatActivity()
+            # Keep the sidebar projection until the log loads; forget its fingerprint to force one.
+            self._chat_activity.setdefault(chat_id, ChatActivity())
+            self._synced.pop(chat_id, None)
+            if is_internal_stream(chat_id):
+                weakref.finalize(
+                    stream,
+                    _drop_chat_state,
+                    chat_id,
+                    self._streams,
+                    self._chat_activity,
+                    self._synced,
+                )
 
             async def observe(event):
                 self._chat_activity[chat_id].observe(event)
 
             stream.subscribe(observe)
 
+            # The message a ModelMessage just closed. It is interim once anything
+            # but its ModelResponse follows; the response itself carries only the last.
+            closed: list[ModelMessage] = []
+
+            async def keep_interim() -> None:
+                if closed:
+                    event = InterimMessage(closed.pop().content)
+                    await stream.history.append(event, ConversationContext(stream=stream))
+
             async def collect_chunks(event):
                 if isinstance(event, ModelMessageChunk):
+                    await keep_interim()
                     self._streaming.setdefault(chat_id, []).append(event)
+                    return
+                # The chunks so far belong to a message that has now ended.
+                self._streaming.pop(chat_id, None)
+                if isinstance(event, ModelMessage):
+                    await keep_interim()
+                    closed.append(event)
                 else:
-                    self._streaming.pop(chat_id, None)
+                    closed.clear()
 
-            stream.subscribe(collect_chunks, condition=ModelMessageChunk | ModelResponse)
+            stream.subscribe(
+                collect_chunks,
+                condition=TypeCondition(ModelMessageChunk) | ModelMessage | ModelResponse,
+            )
+
+            async def tell_observers(event):
+                for stream_observer in self._stream_observers:
+                    try:
+                        await stream_observer(chat_id, event)
+                    except Exception as exc:
+                        log_suppressed("stream observer", exc, chat_id=chat_id)
+
+            if self._stream_observers:
+                stream.subscribe(tell_observers)
         if self._writer is not None and chat_id not in self._active:
-            raw = None
+            digest = None
             try:
-                raw = await self._read_log(chat_id)
-                if chat_id not in self._synced or self._synced[chat_id] != raw:
-                    events = await self._writer.load_current(chat_id)  # type: ignore[arg-type]
+                digest = await self._log_fingerprint(chat_id)
+                if fresh or chat_id not in self._synced or self._synced[chat_id] != digest:
+                    events = await self._writer.load_current(chat_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
                     await stream.history.replace(events)
-                    activity = ChatActivity()
-                    for event in await self._writer.replay(
-                        chat_id,  # type: ignore[arg-type]
-                        events,
-                        self._chat_archive(),
-                    ):
-                        activity.observe(event)
-                    self._chat_activity[chat_id] = activity
+                    self._chat_activity[chat_id] = await self._replay_activity(chat_id, events)
+                self._synced[chat_id] = digest
             except Exception as exc:
                 log_suppressed("chat stream hydrate", exc, chat_id=chat_id)
                 # A corrupt log keeps whatever the stream already holds.
-            self._synced[chat_id] = raw
         return stream
+
+    async def _replay_activity(self, chat_id: str, events: list) -> ChatActivity:
+        """Rebuild a chat's activity projection from its persisted events."""
+        assert self._writer is not None
+        activity = ChatActivity()
+        for event in await self._writer.replay(
+            chat_id,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            events,
+            self._chat_archive(),
+        ):
+            activity.observe(event)
+        return activity
 
     async def chat_status(self, chat_id: str) -> dict:
         """The stream's current activity and unread outcome for a sidebar row."""
-        await self.stream_for(chat_id)
-        return self._chat_activity[chat_id].snapshot(running=self.is_running(chat_id))
+        activity = await self._current_activity(chat_id)
+        return activity.snapshot(running=self.is_running(chat_id))
+
+    async def _current_activity(self, chat_id: str) -> ChatActivity:
+        """The chat's activity, re-synced from its log without loading a stream that
+        is not already live; task-run activity read this way is not kept."""
+        async with self._stream_locks.setdefault(chat_id, asyncio.Lock()):
+            if self._writer is None or chat_id in self._streams:
+                await self._hydrate_stream(chat_id)
+                return self._chat_activity[chat_id]
+            cached = self._chat_activity.get(chat_id)
+            try:
+                digest = await self._log_fingerprint(chat_id)
+                if cached is not None and self._synced.get(chat_id) == digest:
+                    return cached
+                events = await self._writer.load_current(chat_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                activity = await self._replay_activity(chat_id, events)
+            except Exception as exc:
+                log_suppressed("chat activity hydrate", exc, chat_id=chat_id)
+                return cached or ChatActivity()
+            if not is_internal_stream(chat_id):
+                self._chat_activity[chat_id] = activity
+                self._synced[chat_id] = digest
+            return activity
 
     async def mark_chat_seen(self, chat_id: str, turn_id: str) -> dict | None:
         """Acknowledge only the requested Turn's completed or failed outcome."""
@@ -729,8 +979,12 @@ class Gateway:
         """Write the stream's events as the chat's log and remember the stored text."""
         assert self._writer is not None
         async with self._log_locks.setdefault(chat_id, asyncio.Lock()):
-            await self._writer.persist(chat_id, list(await stream.history.get_events()))  # type: ignore[arg-type]
-            self._synced[chat_id] = await self._read_log(chat_id)
+            await self._writer.persist(chat_id, list(await stream.history.get_events()))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            self._synced[chat_id] = await self._log_fingerprint(chat_id)
+
+    async def _log_fingerprint(self, chat_id: str) -> str | None:
+        """The sha256 of the chat's stored log, hashed in a worker thread."""
+        return await asyncio.to_thread(_log_digest, await self._read_log(chat_id))
 
     async def _draft_history(self, context: ConversationContext) -> list:
         return await self.replay_events(str(context.stream.id))
@@ -750,7 +1004,7 @@ class Gateway:
         if writer is None:
             raise OSError("Drafts require durable Chat persistence")
         chat_id = str(context.stream.id)
-        stream = self._streams[chat_id]
+        stream = context.stream
 
         async def commit():
             async with self._log_locks.setdefault(chat_id, asyncio.Lock()):
@@ -764,7 +1018,7 @@ class Gateway:
                         await stream.history.replace([*current, event])
                     log_suppressed("draft event delivery", exc, chat_id=chat_id)
                 try:
-                    self._synced[chat_id] = await self._read_log(chat_id)
+                    self._synced[chat_id] = await self._log_fingerprint(chat_id)
                 except Exception as exc:
                     self._synced.pop(chat_id, None)
                     log_suppressed("draft log synchronization", exc, chat_id=chat_id)
@@ -789,9 +1043,11 @@ class Gateway:
         await self._resources.reconcile(
             "mcp", [fingerprint(server) for server in servers if server.get("enabled", True)]
         )
-        docker_key = fingerprint([config.tools.docker_image, config.tools.docker_network])
         await self._resources.reconcile(
-            "docker", [docker_key] if config.tools.sandbox == "docker" else []
+            "sandbox", [_sandbox_key(config)] if config.tools.sandbox in _ISOLATED else []
+        )
+        await self._resources.reconcile(
+            _JAILED_SCRATCH, [_JAILED_SCRATCH] if config.tools.sandbox == "jailed" else []
         )
         configs = [config]
         store = LlmConfigStore(config.paths)
@@ -831,7 +1087,8 @@ class Gateway:
         agent = await self._select_agent(profile_config, lease)
         task_id = task_id or await self._task_for_stream(chat_id)
         extra = self._ask_kwargs(asker, chat_id, task_id or "", config=effective)
-        docker_key = fingerprint([effective.tools.docker_image, effective.tools.docker_network])
+        sandbox_key = _sandbox_key(effective)
+        sandbox_factory = self._environment_factory or isolated_environment(effective.tools.sandbox)
 
         def mcp_factory(servers):
             return [
@@ -841,8 +1098,11 @@ class Gateway:
             ]
 
         def environment_factory(**kwargs):
+            if effective.tools.sandbox == "jailed" and self._environment_factory is None:
+                scratch = lease.acquire(_JAILED_SCRATCH, _JAILED_SCRATCH, LocalSandbox)
+                kwargs.update(path=scratch.host_workdir, cleanup=False)
             return lease.acquire(
-                "docker", docker_key, lambda: SharedEnvironment(self._environment_factory(**kwargs))
+                "sandbox", sandbox_key, lambda: SharedEnvironment(sandbox_factory(**kwargs))
             )
 
         def local_environment_factory():
@@ -866,11 +1126,14 @@ class Gateway:
         tools.extend(self._system_tools(effective))
         skill_runtime = build_skills_runtime(effective)
         tools.extend(build_skills_install_tools(effective, build_skills_runtime(effective)))
+        if effective.tools.disable_native:
+            tools = [tool for tool in tools if tool.name not in _NATIVE_ONLY_TOOLS]
         held_cards = self._catalog.hold()
         plugins = [
             build_skills_plugin(
                 effective, skill_runtime, catalog=held_cards, snapshot=True, drafts=self.card_drafts
-            )
+            ),
+            *self._plugins,
         ]
         guidance = [
             effective.agent.system_prompt,
@@ -881,6 +1144,8 @@ class Gateway:
                     tool.name in {"gmail_search", "calendar_list_events", "drive_search"}
                     for tool in tools
                 ),
+                open_questions=not effective.tools.disable_native,
+                local_timed_tasks=self._tasks is None or self._tasks.local_timed_tasks,
             ),
         ]
         if BEHAVIOR_GUIDANCE in agent.system_prompt:
@@ -907,6 +1172,8 @@ class Gateway:
         origin: str = "",
         attachment_names: tuple[str, ...] = (),
         chat_model: str = "",
+        on_text=None,
+        request_id: str = "",
     ) -> str:
         """Run a message with Profile shutdown and invocation scope ownership."""
         if self._closing:
@@ -915,19 +1182,24 @@ class Gateway:
         if task is not None:
             self._invocations.add(task)
         try:
-            return await self._send_message(
-                text,
-                chat_id,
-                asker,
-                attachments,
-                surface,
-                on_event,
-                llm_config_id,
-                task_id,
-                origin,
-                attachment_names,
-                chat_model,
-            )
+            with self._activity.track("turn"):
+                reply = await self._send_message(
+                    text,
+                    chat_id,
+                    asker,
+                    attachments,
+                    surface,
+                    on_event,
+                    llm_config_id,
+                    task_id,
+                    origin,
+                    attachment_names,
+                    chat_model,
+                    on_text,
+                    request_id,
+                )
+                self._schedule_memory_update(chat_id)
+            return reply
         finally:
             if task is not None:
                 self._invocations.discard(task)
@@ -945,6 +1217,8 @@ class Gateway:
         origin: str = "",
         attachment_names: tuple[str, ...] = (),
         chat_model: str = "",
+        on_text=None,
+        request_id: str = "",
     ) -> str:
         """Send a user message to the universal agent and return its reply.
 
@@ -971,11 +1245,14 @@ class Gateway:
         own turn back (ADR 0020). `attachment_names` are what those attachments are
         called, so the mirror can name a file instead of carrying it. `chat_model` becomes
         the override of the Chat this message creates, and is ignored on one that exists.
+        `on_text` is an optional async callback given the turn's streamed `ModelMessageChunk`
+        and `ModelResponse` events, so a channel can show the reply as it is written.
         """
         if self._agent is None:
             raise RuntimeError("Gateway not started")
 
         await self._maybe_onboard(asker)
+        forwarded = on_event is not None or on_text is not None
         msg = [text, *(attachments or [])]
 
         async with self._chat_lock(chat_id):
@@ -993,15 +1270,25 @@ class Gateway:
             async with self._resources.lease() as lease:
                 invocation = asyncio.current_task()
                 assert invocation is not None
-                active = _ActiveTurn(None, invocation)
+                active = _ActiveTurn(None, invocation, invocation)
                 self._active[chat_id] = active
                 a2ui_handle = None
                 effective = self._config
                 usage_handle = self._watch_usage(stream)
                 hitl_pending = getattr(asker, "has_pending", None)
+                human_watch = None
+                if hitl_pending is not None:
+                    human_watch = self._activity.human_watch(
+                        hitl_pending,
+                        lambda: getattr(asker, "pending_until", None),
+                        fallback_s=MAX_HITL_PAUSE,
+                    )
+                    hitl_pending = human_watch
                 try:
                     turn_id = new_id("turn")
-                    await self.emit_event(chat_id, TurnStarted(chat_id, turn_id=turn_id))
+                    await self.emit_event(
+                        chat_id, TurnStarted(chat_id, turn_id=turn_id, request_id=request_id)
+                    )
                     async with self._preparation_lock:
                         effective, agent, extra, a2ui_runtime = await self._prepare_turn(
                             lease, chat_id, llm_config_id, chat_model, asker, task_id, surface
@@ -1031,7 +1318,7 @@ class Gateway:
                     ) as run:
                         turn = asyncio.ensure_future(run.result())
                         active.run, active.task = run, turn
-                        if on_event is None:
+                        if not forwarded:
                             reply = await wait_reply(
                                 turn,
                                 timeout=effective.gateway.reply_timeout_s,
@@ -1044,6 +1331,12 @@ class Gateway:
                                 on_event,
                                 hitl_pending=hitl_pending,
                                 timeout=effective.gateway.reply_timeout_s,
+                                on_text=on_text,
+                                settle=(
+                                    partial(self._emit_a2ui_surfaces, stream, a2ui_handle)
+                                    if a2ui_handle is not None
+                                    else None
+                                ),
                             )
                 except asyncio.CancelledError:
                     if active.cancelled:
@@ -1072,13 +1365,32 @@ class Gateway:
                     await self._persist_turn(chat_id, stream, text, "")
                     raise
                 else:
-                    if a2ui_handle is not None:
+                    if a2ui_handle is not None and not forwarded:
                         await self._emit_a2ui_surfaces(stream, a2ui_handle)
+                    if reply.body is None:
+                        response = reply.response
+                        logger.warning(
+                            "turn ended with no text: chat=%s model=%s finish=%s id=%s usage=%s",
+                            chat_id,
+                            response.model,
+                            response.finish_reason,
+                            response.response_id,
+                            response.usage,
+                        )
+                        await self.emit_event(chat_id, TurnFailed(chat_id, error=EMPTY_TURN_REPLY))
+                        await self._persist_turn(chat_id, stream, text, EMPTY_TURN_REPLY)
+                        await self._mirror_turn(
+                            chat_id, text, EMPTY_TURN_REPLY, origin, attachment_names
+                        )
+                        raise EmptyTurn(EMPTY_TURN_REPLY)
                     await self.emit_event(chat_id, TurnCompleted(chat_id, turn_id=turn_id))
+                    self._queue_turn_summary(chat_id, turn_id, text, reply.body)
                     await self._persist_turn(chat_id, stream, text, reply.body)
                     await self._mirror_turn(chat_id, text, reply.body, origin, attachment_names)
                     return reply.body
                 finally:
+                    if human_watch is not None:
+                        human_watch.close()
                     self._active.pop(chat_id, None)
                     self._streaming.pop(chat_id, None)
                     if a2ui_handle is not None:
@@ -1086,6 +1398,75 @@ class Gateway:
                     self._record_usage(
                         stream, usage_handle, effective.llm.model
                     )  # always tally, even on error
+
+    def _queue_turn_summary(self, chat_id: str, turn_id: str, text: str, reply: str) -> None:
+        """Queue a finished Turn for summarising; each Chat's queue runs oldest first and
+        keeps at most SUMMARY_QUEUE_MAX Turns, dropping the oldest."""
+        if not self._config.gateway.turn_summaries or chat_id.startswith("task-run:"):
+            return
+        queue = self._summary_queues.setdefault(chat_id, deque())
+        if len(queue) >= SUMMARY_QUEUE_MAX:
+            dropped = queue.popleft()
+            logger.warning("turn summary dropped: chat=%s turn=%s", chat_id, dropped.turn_id)
+        queue.append(_PendingSummary(turn_id, text, reply))
+        if chat_id not in self._summary_workers:
+            self._summary_workers[chat_id] = self.background_task(self._summarize_turns(chat_id))
+
+    def background_task(self, coro) -> "asyncio.Task":
+        """Run ``coro`` as a task that holds ``work`` from now until it is done, including
+        a cancellation that lands before its first step: post-turn work, and any job a
+        route starts on the user's behalf (feedback learning)."""
+        release = self._activity.acquire("background")
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        task.add_done_callback(lambda _task: release())
+        return task
+
+    async def _summarize_turns(self, chat_id: str) -> None:
+        """Summarise this Chat's queued Turns one at a time until the queue is empty."""
+        queue = self._summary_queues[chat_id]
+        try:
+            while queue:
+                await self._summarize_turn(chat_id, queue.popleft())
+        finally:
+            self._summary_workers.pop(chat_id, None)
+            if not queue:
+                self._summary_queues.pop(chat_id, None)
+
+    async def _summarize_turn(self, chat_id: str, pending: "_PendingSummary") -> None:
+        """Emit one Turn's TurnSummarized, offering the Chat's last summaries as parents;
+        a failure or timeout emits nothing."""
+        config = self._config
+        response = None
+        try:
+            stream = await self.stream_for(chat_id)
+            events = await stream.history.get_events()
+            recent = [e for e in events if isinstance(e, TurnSummarized)][-turn_summary.RECENT :]
+            event, response = await asyncio.wait_for(
+                turn_summary.summarize_turn(
+                    config,
+                    chat_id,
+                    pending.turn_id,
+                    pending.text,
+                    pending.reply,
+                    recent,
+                    agent_factory=self._turn_summary_factory,
+                ),
+                config.gateway.turn_summary_timeout_s,
+            )
+        except Exception as exc:
+            log_suppressed("turn summary", exc, chat_id=chat_id)
+            return
+        finally:
+            if (usage := getattr(response, "usage", None)) is not None:
+                with contextlib.suppress(Exception):
+                    self._usage.record_usage(
+                        getattr(response, "model", None) or cheap_model(config) or config.llm.model,
+                        usage,
+                    )
+        if event is not None:
+            await self.emit_event(chat_id, event)
 
     def _watch_usage(self, stream):
         """Subscribe to this turn's UsageEvents; returns (sub_id, collected list).
@@ -1105,11 +1486,8 @@ class Gateway:
             stream.unsubscribe(sub_id)
         if not collected:
             return
-        prompt = sum(u.prompt_tokens or 0 for u in collected)
-        completion = sum(u.completion_tokens or 0 for u in collected)
-        total = sum(u.total_tokens or 0 for u in collected)
         with contextlib.suppress(Exception):
-            self._usage.record(model, prompt, completion, total or None)
+            self._usage.record_usage(model, sum(collected, Usage()))
 
     def _watch_a2ui(self, stream):
         collected: list = []
@@ -1136,8 +1514,11 @@ class Gateway:
             except Exception as exc:
                 log_suppressed("a2ui durable surface emit", exc, surface_id=surface.surface_id)
 
-    async def _forwarding_events(self, stream, turn, on_event, hitl_pending=None, timeout=None):
-        """Await a driving turn, forwarding the agent's structured events to `on_event`.
+    async def _forwarding_events(
+        self, stream, turn, on_event, hitl_pending=None, timeout=None, on_text=None, settle=None
+    ):
+        """Await a driving turn, forwarding the agent's structured events to `on_event`;
+        `settle` runs after the turn ends and before forwarding stops.
 
         Uses AG2's stream subscription — the same event mechanism observers and the
         StreamBridge are built on, scoped to *this chat's* stream so it can't
@@ -1149,6 +1530,13 @@ class Gateway:
         """
 
         async def report(event):  # event injected positionally by the stream
+            if on_text is not None and isinstance(event, (ModelMessageChunk, ModelResponse)):
+                try:
+                    await on_text(event)
+                except Exception as exc:
+                    log_suppressed("text stream forward", exc)
+            if on_event is None:
+                return
             if isinstance(event, _CONVERSATION_EVENTS) or is_binary_event(event):
                 return  # transcript/audio are the voice channel's own to render
             try:
@@ -1158,11 +1546,14 @@ class Gateway:
 
         sub_id = stream.subscribe(report)
         try:
-            return await wait_reply(
+            reply = await wait_reply(
                 turn,
                 timeout=timeout or self._config.gateway.reply_timeout_s,
                 hitl_pending=hitl_pending,
             )
+            if settle is not None:
+                await settle()
+            return reply
         finally:
             stream.unsubscribe(sub_id)
 
@@ -1188,10 +1579,11 @@ class Gateway:
         agent with a short recent-conversation snapshot for immediate grounding."""
         if self._tasks is None:
             raise RuntimeError("Voice needs the task service")
+        tasks = self._tasks
 
         task_context = ""
         if task_id:
-            node = await self._tasks.get_task(task_id)
+            node = await tasks.get_task(task_id)
             if node:
                 task_context = (
                     "You are currently on a task's page. When the user says "
@@ -1222,7 +1614,7 @@ class Gateway:
 
         async def delegate(request: str) -> str:
             if task_id:
-                node = await self._tasks.get_task(task_id)  # fresh each call
+                node = await tasks.get_task(task_id)  # fresh each call
                 snap = _task_summary(node) if node else f"(task {task_id})"
                 return await _send_capturing(
                     request,
@@ -1246,10 +1638,10 @@ class Gateway:
             async with self._preparation_lock:
                 _, _, contributions, _ = await self._prepare_turn(lease, origin_chat or "voice")
             assistant_tools = [tool.name for tool in contributions["tools"] if tool.name]
-        return build_voice_agent(
+        return self._voice_factory(
             self._config,
             profile_settings(self._config.data_dir, voice_provider=self._config.voice_provider),
-            self._tasks,
+            tasks,
             delegate,
             voice=voice,
             task_context=task_context,
@@ -1297,6 +1689,30 @@ class Gateway:
     def _transcript_path(self, chat_id: str) -> str:
         return f"{_TRANSCRIPT_PREFIX}{quote(chat_id, safe='')}.json"
 
+    async def record_in_chat(self, chat_id: str, text: str) -> None:
+        """Add ``text`` to a Chat as the agent's message, with no model call. Waits for a
+        running turn, so never call it from inside a turn of the same Chat."""
+        async with self._chat_lock(chat_id), self.event_transaction() as emit:
+            stream = await self.stream_for(chat_id)
+            if not any(isinstance(e, ModelRequest) for e in await stream.history.get_events()):
+                await emit(chat_id, ModelRequest.ensure_request([_NO_EARLIER_MESSAGES]))
+            await emit(chat_id, ModelResponse(ModelMessage(text)))
+            try:
+                await self._append_recorded_message(chat_id, text)
+            except Exception as exc:
+                log_suppressed("recorded message transcript", exc, chat_id=chat_id)
+
+    async def _append_recorded_message(self, chat_id: str, text: str) -> None:
+        if self._writer is None or self._event_store is None:
+            return
+        path = self._transcript_path(chat_id)
+        doc: dict = {"chat_id": chat_id, "messages": [], "title": None}
+        if await self._event_store.exists(path):
+            doc = json.loads(await self._event_store.read(path) or "")
+        doc["messages"] = [*doc.get("messages", []), {"role": "agent", "text": text}]
+        doc["updated"] = datetime.now().astimezone().isoformat()
+        await self._event_store.write(path, json.dumps(doc))
+
     async def _ensure_transcript_stub(self, chat_id, user_text, chat_model: str = "") -> None:
         """Write a minimal transcript doc as soon as a user message is accepted, so
         the chat is listable *during* the turn (not only after it completes).
@@ -1332,7 +1748,7 @@ class Gateway:
         if store is None:
             return
         path = self._transcript_path(chat_id)
-        doc = {"chat_id": chat_id, "messages": [], "updated": ""}
+        doc: dict[str, Any] = {"chat_id": chat_id, "messages": [], "updated": ""}
         if await store.exists(path):
             try:
                 doc = json.loads(await store.read(path) or "")
@@ -1356,10 +1772,65 @@ class Gateway:
         await store.write(path, json.dumps(doc))
         # After the FIRST complete exchange, name the chat once (async, non-blocking —
         # like ChatGPT/Claude). A single revision: only when there's no title yet.
-        if len(doc["messages"]) == 2 and not doc.get("title"):
-            task = asyncio.create_task(self._title_chat(chat_id, user_text, reply_text))
-            self._background.add(task)
-            task.add_done_callback(self._background.discard)
+        titled = self._config.gateway.chat_titles
+        if titled and len(doc["messages"]) == 2 and not doc.get("title"):
+            self.background_task(self._title_chat(chat_id, user_text, reply_text))
+
+    def _schedule_memory_update(self, chat_id: str) -> None:
+        """Start the profile update for a finished turn; a chat has one at a time."""
+        if not self._memory or chat_id in self._memory_updating:
+            return
+        self._memory_updating.add(chat_id)
+        self.background_task(self._update_memory(chat_id))
+
+    async def _update_memory(self, chat_id: str) -> None:
+        """Merge the chat into the profile on every Nth turn, one chat at a time, without
+        ever failing a turn."""
+        try:
+            config = self._config
+            every_n = config.memory.aggregate_every_n_turns
+            stream = await self.stream_for(chat_id)
+            events = await stream.history.get_events()
+            turns = sum(isinstance(event, ModelRequest) for event in events)
+            if every_n <= 0 or turns == 0 or turns % every_n:
+                return
+            async with self._memory_lock:
+                await asyncio.wait_for(
+                    self._merge_profile(config, chat_id, stream),
+                    config.memory.aggregate_timeout_s,
+                )
+        except Exception as exc:
+            log_suppressed("memory update", exc, chat_id=chat_id)
+        finally:
+            self._memory_updating.discard(chat_id)
+
+    async def _merge_profile(self, config: Config, chat_id: str, stream) -> None:
+        """Merge the chat's finished, unread events, moving its bookmark only once the
+        profile is saved."""
+        store = self._knowledge_store
+        assert store is not None
+        path = bookmark_path(chat_id)
+        bookmark = await store.read(path)
+        unread, start = unread_events(
+            await stream.history.get_events(), bookmark, config.memory.aggregate_every_n_turns
+        )
+        if not unread:
+            return
+        if start and start != bookmark:
+            await store.write(path, start)
+        async with self._resources.lease() as lease:
+            model = self._owned_model(config, lease, cheap_model(config))
+            update = ProfileUpdate(
+                model,
+                build_profile_prompt(self._platform),
+                config.memory.aggregate_tool_result_chars,
+            )
+            try:
+                if await update.run(unread, store, config.data_dir / "profile.db"):
+                    await store.write(path, event_ref(unread[-1]))
+            finally:
+                for response in update.responses:
+                    self._usage.record_usage(response.model or model.model, response.usage)
 
     async def _title_chat(self, chat_id, user_text, reply_text) -> None:
         """Generate and persist a one-shot chat title (best-effort, never overwrite)."""
@@ -1404,8 +1875,12 @@ class Gateway:
             return {}
 
     async def transcript(self, chat_id: str) -> list[dict]:
-        """The display transcript (role/text turns) for a chat."""
-        return (await self._read_chat_doc(chat_id, "transcript read")).get("messages", [])
+        """The display transcript (role/text turns) for a chat; a reply saved as null
+        reads as the empty-turn text."""
+        messages = (await self._read_chat_doc(chat_id, "transcript read")).get("messages", [])
+        return [
+            m if m.get("text") is not None else {**m, "text": EMPTY_TURN_REPLY} for m in messages
+        ]
 
     async def list_chats(self) -> list[dict]:
         """List persisted chats (id, last update, preview), newest first."""
@@ -1588,9 +2063,10 @@ class Gateway:
                 removed = True
             if self._writer is not None:
                 removed = (
-                    await self._writer.delete(chat_id, self._chat_archive()) or removed  # type: ignore[arg-type]
+                    await self._writer.delete(chat_id, self._chat_archive()) or removed  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
                 )
             self._streams.pop(chat_id, None)
+            self._warm.pop(chat_id, None)
             self._chat_activity.pop(chat_id, None)
             self._synced.pop(chat_id, None)
             self._stream_locks.pop(chat_id, None)
@@ -1750,6 +2226,7 @@ class Gateway:
                 await self._acp_generation.aclose()
                 self._acp_generation = None
         self._streams.clear()
+        self._warm.clear()
         self._chat_activity.clear()
         self._stream_locks.clear()
         self._locks.clear()
@@ -1765,15 +2242,26 @@ def build_gateway(
     persist: bool = True,
     config_factory: Callable[[], Config] | None = None,
     agent_factory: Callable | None = None,
+    stream_observers: tuple[Callable, ...] = (),
     title_factory: Callable | None = None,
     summary_factory: Callable | None = None,
+    turn_summary_factory: Callable | None = None,
     model_factory: Callable | None = None,
     environment_factory: Callable | None = None,
+    plugins: Iterable[Plugin] = (),
+    activity: Activity | None = None,
+    voice_factory: Callable | None = None,
+    local_timed_tasks: bool = True,
 ) -> "tuple[Gateway, TaskService]":
     """Build a Gateway and TaskService sharing a Profile configuration resolver."""
     config = config or load_config()
+    activity = activity or Activity()
     tasks = TaskService(
-        config=config, config_factory=config_factory, summary_factory=summary_factory
+        config=config,
+        config_factory=config_factory,
+        summary_factory=summary_factory,
+        activity=activity,
+        local_timed_tasks=local_timed_tasks,
     )
     gateway = Gateway(
         config=config,
@@ -1784,7 +2272,12 @@ def build_gateway(
         config_factory=config_factory,
         agent_factory=agent_factory,
         title_factory=title_factory,
+        turn_summary_factory=turn_summary_factory,
+        stream_observers=stream_observers,
         model_factory=model_factory,
         environment_factory=environment_factory,
+        plugins=plugins,
+        activity=activity,
+        voice_factory=voice_factory,
     )
     return gateway, tasks

@@ -16,13 +16,15 @@ import contextlib
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ag2 import Agent
 
+from assistant.activity import Activity, iso_utc
 from assistant.config import Config, load_config
 from assistant.connections import ConnectionStore
 from assistant.hitl import NullAsker
+from assistant.system_tools import CHAT_ORIGIN
 from assistant.tasks.model import (
     RECALL_ALL,
     RECALL_NONE,
@@ -40,8 +42,9 @@ from assistant.tasks.summary import default_summarizer, suggest_task_meta, summa
 if TYPE_CHECKING:
     # Annotation-only imports: the runtime ones are lazy, inside the methods that use them.
     from assistant.gateway.core import Gateway
+    from assistant.hitl import InquiryStore
     from assistant.scheduler_lock import SchedulerLock
-    from assistant.tasks import Scheduler
+    from assistant.tasks import Scheduler, TaskStore
 
 # Chars of prior-run index a surface carries before the oldest entries are dropped.
 # ~125 summaries: six months of a weekday task.
@@ -136,6 +139,31 @@ def _task_folder_lines(folders, profile: str, task_id: str) -> list[str]:
     return lines
 
 
+def chat_outcome_message(name: str, result: str, *, failed: bool = False) -> str:
+    """The turn a finished (or failed) task hands the chat it was created in."""
+    if failed:
+        return (
+            f'The task "{name}" you created in this chat did not finish:\n\n'
+            f"{result}\n\n"
+            "Tell the user, briefly, and say what you will do about it (retry, a "
+            "different approach, or ask them). Nothing has been sent to them yet: "
+            "your reply is what they will see."
+        )
+    return (
+        f'The task "{name}" you created in this chat has finished. Its result:\n\n'
+        f"{result}\n\n"
+        "Pass the result on to the user here, briefly. Nothing has been sent to them "
+        "yet: your reply is what they will see."
+    )
+
+
+def _failure_text(exc: BaseException) -> str:
+    """Why a run did not finish, as the origin should hear it: the error's own words,
+    or its type when it has none."""
+    text = str(exc).strip()
+    return text[:600] if text else type(exc).__name__
+
+
 def _run_view(r: Run) -> dict:
     return {
         "id": r.id,
@@ -150,7 +178,12 @@ def _run_view(r: Run) -> dict:
     }
 
 
-def _task_row(t: Task, last_run: Run | None, unread: int, needs_input: bool) -> dict:
+def _task_row(
+    t: Task, last_run: Run | None, unread: int, needs_input: bool, *, local_timed_tasks: bool = True
+) -> dict:
+    desc = schedule_text(t.schedule)
+    if not local_timed_tasks and t.schedule.get("kind") != ScheduleKind.MANUAL:
+        desc += " (local timed tasks disabled)"
     return {
         "id": t.id,
         "name": t.name,
@@ -158,11 +191,11 @@ def _task_row(t: Task, last_run: Run | None, unread: int, needs_input: bool) -> 
         "model": t.model,
         "description": t.description,
         "schedule": t.schedule,
-        "schedule_desc": schedule_text(t.schedule),
+        "schedule_desc": desc,
         "paused": t.paused,
         "starred": t.starred,
         "recall_depth": t.recall_depth,
-        "next_run_at": t.next_run_at,
+        "next_run_at": t.next_run_at if local_timed_tasks else None,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
         "last_run": _run_view(last_run) if last_run else None,
@@ -177,14 +210,25 @@ class TaskService:
     def __init__(
         self,
         config: Config | None = None,
-        store=None,
-        inquiry_store=None,
+        store: "TaskStore | None" = None,
+        inquiry_store: "InquiryStore | None" = None,
         max_concurrent: int = 3,
         scheduler_interval: float = 30.0,
         config_factory: Callable[[], Config] | None = None,
         summary_factory: Callable[[Config], Agent] | None = None,
+        activity: Activity | None = None,
+        refresh_retry_s: float = 1.0,
+        local_timed_tasks: bool = True,
     ) -> None:
+        self.local_timed_tasks = local_timed_tasks
         self._config = config or load_config()
+        self._activity = activity or Activity()
+        # A failed schedule read retries on its own, doubling from here up to 30 s.
+        self._refresh_retry_s = refresh_retry_s
+        self._refresh_delay = refresh_retry_s
+        self._refresh_timer: asyncio.TimerHandle | None = None
+        self._refresh_lock = asyncio.Lock()  # one read-and-publish at a time, in order
+        self._closed = False  # a refresh that lands after close publishes nothing
         self._config_factory = config_factory or (lambda: self._config)
         # How the cheap-model distiller (run summaries, task auto-naming) is built.
         self._summary_factory = summary_factory or default_summarizer
@@ -198,6 +242,7 @@ class TaskService:
         self._stopping: set[str] = set()  # run ids being user-stopped
         self._gateway: "Gateway | None" = None
         self._notify = None  # async (platform, chat_id, text) -> None
+        self._outcome_handler = None  # async (task, text, *, failed, run_id) -> bool
         self._emit = None  # async (chat_id, event) -> None
         self._questions = None  # the question mirror: ask(...) / retract(...)
         if self._inquiries is not None:
@@ -215,6 +260,10 @@ class TaskService:
     def set_notifier(self, notify) -> None:
         self._notify = notify
 
+    def set_outcome_handler(self, handler) -> None:
+        """Offer each run's outcome to ``handler`` first; True means it was delivered."""
+        self._outcome_handler = handler
+
     def set_emitter(self, emitter) -> None:
         self._emit = emitter
 
@@ -223,11 +272,23 @@ class TaskService:
         self._questions = questions
 
     @property
-    def store(self):
+    def store(self) -> "TaskStore | None":
         return self._store
 
     @property
-    def inquiries(self):
+    def inquiries(self) -> "InquiryStore | None":
+        return self._inquiries
+
+    def _require_store(self) -> "TaskStore":
+        """The task store, which exists once ``start()`` has run."""
+        if self._store is None:
+            raise RuntimeError("task service is not started")
+        return self._store
+
+    def _require_inquiries(self) -> "InquiryStore":
+        """The inquiry store, which exists once ``start()`` has run."""
+        if self._inquiries is None:
+            raise RuntimeError("task service is not started")
         return self._inquiries
 
     @property
@@ -249,7 +310,7 @@ class TaskService:
         await self._migrate_workdirs()
         await self._migrate_origin_connections()
         await self._migrate_recall()
-        if scheduler and self._scheduler is None:
+        if self.local_timed_tasks and scheduler and self._scheduler is None:
             from assistant.scheduler_lock import SchedulerLock
             from assistant.tasks import Scheduler
 
@@ -257,16 +318,76 @@ class TaskService:
             if lock.acquire():
                 self._scheduler_lock = lock
                 self._scheduler = Scheduler(
-                    self._store, self._fire, interval=self._scheduler_interval
+                    self._require_store(), self._fire, interval=self._scheduler_interval
                 )
                 await self._scheduler.start()
+        await self.refresh_scheduled()
+
+    async def refresh_scheduled(self, *, final: bool = False) -> None:
+        """Report this profile's unpaused tasks with a future slot as a scheduled hold.
+        A read that fails leaves the hold unknown (sleep-blocking) and retries by itself.
+        After close only a ``final`` read publishes: the runtime's last word once every
+        turn that could still save a task has been cancelled."""
+        async with self._refresh_lock:
+            key = self._config.data_dir.name
+            if not self.local_timed_tasks:
+                self._activity.set_scheduled(key, 0, None)
+                return
+            if self._closed and not final:
+                return
+            try:
+                # strict: a record that cannot be read must not turn into "not scheduled"
+                tasks = await self._require_store().list_tasks(strict=True)
+            except Exception as exc:
+                from assistant.observability import log_suppressed
+
+                log_suppressed("scheduled activity refresh", exc)
+                if self._closed and not final:
+                    return
+                self._activity.set_scheduled_unknown(key)
+                self._schedule_refresh_retry()
+                return
+            if self._closed and not final:
+                return  # archived or stopped while reading: the close decided the hold
+            slots = []
+            for t in tasks:
+                if t.paused or not t.next_run_at:
+                    continue
+                slot = parse_dt(t.next_run_at)
+                if slot is None:
+                    # A slot that cannot be read is not "no slot": stay unknown until repaired.
+                    self._activity.set_scheduled_unknown(key)
+                    self._schedule_refresh_retry()
+                    return
+                slots.append(slot)
+            self._activity.set_scheduled(key, len(slots), iso_utc(min(slots)) if slots else None)
+            self._refresh_delay = self._refresh_retry_s
+            if self._refresh_timer is not None:
+                self._refresh_timer.cancel()
+                self._refresh_timer = None
+
+    def _schedule_refresh_retry(self) -> None:
+        if self._refresh_timer is not None or self._closed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = self._refresh_delay
+        self._refresh_delay = min(delay * 2, 30.0)
+
+        def retry() -> None:
+            self._refresh_timer = None
+            asyncio.ensure_future(self.refresh_scheduled())
+
+        self._refresh_timer = loop.call_later(delay, retry)
 
     async def _migrate_recall(self) -> None:
         """Pre-ADR-0027 tasks had an unconditional 3-run look-back; give the recurring
         ones ``_MIGRATED_RECALL`` so the upgrade changes nothing for them. Best-effort:
         a failure here costs look-back, never data."""
         try:
-            await self._store.backfill_recall(_MIGRATED_RECALL)
+            await self._require_store().backfill_recall(_MIGRATED_RECALL)
         except Exception as exc:
             from assistant.observability import log_suppressed
 
@@ -280,7 +401,7 @@ class TaskService:
             # connections.json, and a store with no environment would migrate a
             # token-seeded install into nothing.
             store = ConnectionStore(self._config.paths, self._config.secret_env)
-            await self._store.rekey_origin_channels(store.first_by_platform())
+            await self._require_store().rekey_origin_channels(store.first_by_platform())
         except Exception as exc:
             from assistant.observability import log_suppressed
 
@@ -294,7 +415,7 @@ class TaskService:
         from assistant.folders import READ, READ_WRITE, FolderStore
 
         try:
-            moved = await self._store.strip_workdirs()
+            moved = await self._require_store().strip_workdirs()
             if not moved:
                 return
             folders = FolderStore(self._config.root_dir / "folders.json")
@@ -319,9 +440,19 @@ class TaskService:
         if self._scheduler_lock is not None:
             self._scheduler_lock.release()
             self._scheduler_lock = None
-        for job in list(self._jobs.values()):
+        self._closed = True
+        jobs = list(self._jobs.values())
+        for job in jobs:
             job.cancel()
+        # Await them: a job's hold is released from its done callback, and the final
+        # activity write after this close must not still show a run.
+        await asyncio.gather(*jobs, return_exceptions=True)
         self._jobs.clear()
+        if self._refresh_timer is not None:
+            self._refresh_timer.cancel()
+            self._refresh_timer = None
+        # The scheduled hold outlives an ordinary close: the tasks stay armed on disk,
+        # and a host reading the last file still needs the next wake. Archive clears it.
 
     async def _jobs_done(self) -> None:
         """Await all in-flight run jobs (tests + orderly shutdown)."""
@@ -356,6 +487,9 @@ class TaskService:
         cheap-model auto-naming (and, unless given, auto-description) from the
         prompt. A task's working folders are managed separately as task-scope
         Folder Grants (Folders UI), not stored on the task."""
+        schedule = normalize_schedule(schedule)
+        if not self.local_timed_tasks and schedule["kind"] != ScheduleKind.MANUAL:
+            raise ValueError("Local timed tasks are disabled")
         self._validate_model(model)
         _validate_recall(recall_depth)
         name = (name or "").strip()
@@ -366,21 +500,33 @@ class TaskService:
             )
             name = gen_name
             description = description or gen_desc
-        task = await self._store.create_task(
+        task = await self._require_store().create_task(
             name=name,
             prompt=prompt,
             model=model or None,
-            schedule=normalize_schedule(schedule),
+            schedule=schedule,
             origin_channel=origin_channel,
             origin_chat=origin_chat,
             description=description,
             recall_depth=recall_depth,
         )
-        return _task_row(task, None, 0, False)
+        await self.refresh_scheduled()
+        return _task_row(task, None, 0, False, local_timed_tasks=self.local_timed_tasks)
 
     async def update_task(self, task_id: str, **patch) -> dict | None:
         if "schedule" in patch:
             patch["schedule"] = normalize_schedule(patch["schedule"])
+        if not self.local_timed_tasks:
+            current = await self._require_store().get_task(task_id)
+            if current is None:
+                return None
+            schedule = patch.get("schedule", current.schedule)
+            if schedule["kind"] != ScheduleKind.MANUAL and (
+                "schedule" in patch
+                or (current.paused and patch.get("paused") is False)
+                or patch.get("next_run_at")
+            ):
+                raise ValueError("Local timed tasks are disabled")
         if "model" in patch:
             self._validate_model(patch["model"])
         if "recall_depth" in patch:
@@ -389,64 +535,79 @@ class TaskService:
             patch["name"] = (patch["name"] or "").strip()
         if "description" in patch:
             patch["description"] = (patch["description"] or "").strip()
-        task = await self._store.update_task(task_id, **patch)
+        task = await self._require_store().update_task(task_id, **patch)
+        await self.refresh_scheduled()
         return None if task is None else await self.get_task(task_id)
 
     async def delete_task(self, task_id: str) -> bool:
         """Delete a task, all its runs, and each run's chat stream. Stops any
         in-flight run first. Irreversible; the GUI gates it behind a confirm."""
-        task = await self._store.get_task(task_id)
+        task = await self._require_store().get_task(task_id)
         if task is None:
             return False
-        for r in await self._store.list_runs(task_id):
+        for r in await self._require_store().list_runs(task_id):
             await self.stop_run(r.id)  # no-op on settled runs
-            await self._store.delete_run(r.id)
+            await self._require_store().delete_run(r.id)
             if self._gateway is not None:
                 with contextlib.suppress(Exception):
                     await self._gateway.delete_chat(r.stream_id)
-        await self._store.delete_task(task_id)
+        await self._require_store().delete_task(task_id)
         if self._gateway is not None:
             # Best-effort: a stub gateway in unit tests may have no `.permissions`
             # at all, and a real deleted task's grants are gone either way once the
             # task itself no longer exists.
             with contextlib.suppress(Exception):
-                self._gateway.permissions.drop_task(task_id)
+                if (permissions := self._gateway.permissions) is not None:
+                    permissions.drop_task(task_id)
             with contextlib.suppress(Exception):
-                self._gateway.folders.drop_task(task_id)
+                if (folders := self._gateway.folders) is not None:
+                    folders.drop_task(task_id)
+        await self.refresh_scheduled()
         return True
 
     async def list_tasks(self) -> list[dict]:
         """Task rows for the drawer: needs-input first, then newest."""
-        tasks = await self._store.list_tasks()
+        tasks = await self._require_store().list_tasks()
         latest: dict[str, Run] = {}
         unread: dict[str, int] = {}
         needs: set[str] = set()
-        for r in await self._store.list_runs():  # newest first
+        for r in await self._require_store().list_runs():  # newest first
             latest.setdefault(r.task_id, r)
             if r.status in RunStatus.TERMINAL and r.seen_at is None:
                 unread[r.task_id] = unread.get(r.task_id, 0) + 1
             if r.status == RunStatus.NEEDS_INPUT:
                 needs.add(r.task_id)
-        out = [_task_row(t, latest.get(t.id), unread.get(t.id, 0), t.id in needs) for t in tasks]
+        out = [
+            _task_row(
+                t,
+                latest.get(t.id),
+                unread.get(t.id, 0),
+                t.id in needs,
+                local_timed_tasks=self.local_timed_tasks,
+            )
+            for t in tasks
+        ]
         out.sort(key=lambda v: 0 if v["needs_input"] else 1)  # stable; list is newest-first
         return out
 
     async def get_task(self, task_id: str) -> dict | None:
-        t = await self._store.get_task(task_id)
+        t = await self._require_store().get_task(task_id)
         if t is None:
             return None
-        runs = await self._store.list_runs(task_id)
+        runs = await self._require_store().list_runs(task_id)
         unread = sum(1 for r in runs if r.status in RunStatus.TERMINAL and r.seen_at is None)
         needs = any(r.status == RunStatus.NEEDS_INPUT for r in runs)
-        row = _task_row(t, runs[0] if runs else None, unread, needs)
+        row = _task_row(
+            t, runs[0] if runs else None, unread, needs, local_timed_tasks=self.local_timed_tasks
+        )
         row["runs"] = [_run_view(r) for r in runs]
         return row
 
     async def get_run(self, run_id: str) -> dict | None:
-        r = await self._store.get_run(run_id)
+        r = await self._require_store().get_run(run_id)
         if r is None:
             return None
-        t = await self._store.get_task(r.task_id)
+        t = await self._require_store().get_task(r.task_id)
         view = _run_view(r)
         view["task_name"] = t.name if t else ""
         return view
@@ -454,12 +615,12 @@ class TaskService:
     async def mark_run_seen(self, run_id: str) -> bool:
         """Stamp seen_at once the run is terminal (a live peek is not 'seen' —
         the unread dot must still fire when it finishes). Idempotent."""
-        r = await self._store.get_run(run_id)
+        r = await self._require_store().get_run(run_id)
         if r is None:
             return False
         if r.status in RunStatus.TERMINAL and r.seen_at is None:
             r.seen_at = datetime.now().astimezone().isoformat()
-            await self._store.save_run(r)
+            await self._require_store().save_run(r)
         return True
 
     async def mark_task_runs_seen(self, task_id: str) -> int:
@@ -469,19 +630,32 @@ class TaskService:
         alone so its unread indicator fires when it finishes.
         """
         stamped = 0
-        for r in await self._store.list_runs(task_id):
+        for r in await self._require_store().list_runs(task_id):
             if r.status in RunStatus.TERMINAL and r.seen_at is None:
                 r.seen_at = datetime.now().astimezone().isoformat()
-                await self._store.save_run(r)
+                await self._require_store().save_run(r)
                 stamped += 1
         return stamped
 
     # ---- execution ----
 
     async def _fire(self, task_id: str) -> None:
-        """Scheduler callback: start a run and re-arm (cron) / disarm (once)."""
-        t = await self._store.get_task(task_id)
+        """Scheduler callback: start a run and re-arm (cron) / disarm (once). The slot
+        is work from this moment, so the host never sees a gap between the scheduled
+        hold going and the run's hold opening."""
+        if not self.local_timed_tasks:
+            return
+        release = self._activity.acquire("run")
+        try:
+            await self._fire_held(task_id, release)
+        except BaseException:
+            release()
+            raise
+
+    async def _fire_held(self, task_id: str, release) -> None:
+        t = await self._require_store().get_task(task_id)
         if t is None or t.paused or not t.next_run_at:
+            release()
             return
         once = t.schedule.get("kind") == ScheduleKind.ONCE
         # Re-arm base = max(now, slot). Plain `now` re-arms onto the SAME slot when
@@ -501,18 +675,34 @@ class TaskService:
         rearm: dict = {"next_run_at": compute_next_run(t.schedule, base, after_fire=True)}
         if once:
             rearm["schedule"] = manual_schedule()  # exhausted → back to on-demand
-        await self._store.update_task(task_id, **rearm)
-        await self.start_run(task_id, trigger="once" if once else "schedule")
+        await self._require_store().update_task(task_id, **rearm)
+        await self.refresh_scheduled()
+        await self.start_run(task_id, trigger="once" if once else "schedule", hold=release)
 
-    async def start_run(self, task_id: str, trigger: RunTrigger = "manual") -> Run | None:
-        t = await self._store.get_task(task_id)
-        if t is None:
-            return None
-        run = await self._store.create_run(task_id, trigger=trigger)
+    async def start_run(
+        self, task_id: str, trigger: RunTrigger = "manual", *, hold=None
+    ) -> Run | None:
+        """Create a run and its job. The job holds ``work`` from now until it is done,
+        however it ends; ``hold`` hands over a hold the caller already opened."""
+        if not self.local_timed_tasks and trigger in {"once", "schedule"}:
+            if hold is not None:
+                hold()
+            raise ValueError("Local timed tasks are disabled")
+        release = hold or self._activity.acquire("run")
+        try:
+            t = await self._require_store().get_task(task_id)
+            if t is None:
+                release()
+                return None
+            run = await self._require_store().create_run(task_id, trigger=trigger)
+        except BaseException:
+            release()
+            raise
         job = asyncio.create_task(self._execute(run.id))
         self._jobs[run.id] = job
         run_id = run.id  # bound here, not as a lambda default, so the closure is typed
         job.add_done_callback(lambda _j: self._jobs.pop(run_id, None))
+        job.add_done_callback(lambda _j: release())
         return run
 
     async def _execute(self, run_id: str) -> None:
@@ -528,10 +718,10 @@ class TaskService:
         self._config = self._config_factory()
         from assistant.hitl import DurableAsker
 
-        run = await self._store.get_run(run_id)
+        run = await self._require_store().get_run(run_id)
         if run is None or run.status in RunStatus.TERMINAL:
             return
-        task = await self._store.get_task(run.task_id)
+        task = await self._require_store().get_task(run.task_id)
         if task is None:
             await self._finish(run_id, RunStatus.FAILED, error="task deleted")
             return
@@ -541,12 +731,12 @@ class TaskService:
             return
         asker = DurableAsker(
             NullAsker(),
-            self._inquiries,
+            self._require_inquiries(),
             task_id=run_id,  # inquiry.task_id carries the RUN id (run-…)
             channel=task.origin_channel or "web",
             chat=run.stream_id,
         )
-        prior = await self._store.recent_runs(task.id, n=task.recall_depth, before=run_id)
+        prior = await self._require_store().recent_runs(task.id, n=task.recall_depth, before=run_id)
         folder_lines: list[str] = []
         with contextlib.suppress(Exception):
             folder_lines = _task_folder_lines(gateway.folders, self._config.data_dir.name, task.id)
@@ -563,7 +753,11 @@ class TaskService:
             await self._finish(run_id, RunStatus.CANCELLED)
             raise
         except Exception as exc:
+            # A failure is information too: a tool that hung past the watchdog, a
+            # model call that timed out, a tool that raised. The origin hears it the
+            # way it would hear the result, so the owner is not left waiting.
             await self._finish(run_id, RunStatus.FAILED, error=str(exc))
+            await self._deliver(task, run_id, _failure_text(exc), failed=True)
             return
         if run_id in self._stopping:  # user Stop → the turn returned "" via TurnCancelled
             await self._finish(run_id, RunStatus.CANCELLED)
@@ -574,11 +768,16 @@ class TaskService:
             self._config, task.prompt, reply, agent_factory=self._summary_factory
         )
         await self._finish(run_id, RunStatus.COMPLETED, summary=summary)
-        await self._deliver(task, summary or (reply or "").strip()[:400])
+        outcome = summary or (reply or "").strip()[:400]
+        if task.origin_channel == CHAT_ORIGIN:
+            # The chat's own agent passes the result on, so it gets the run's reply
+            # in full, not the distilled line a channel push gets.
+            outcome = (reply or "").strip() or outcome
+        await self._deliver(task, run_id, outcome)
 
     async def _finish(self, run_id: str, status: str, **fields) -> None:
         self._stopping.discard(run_id)
-        await self._store.set_run_status(run_id, status, **fields)
+        await self._require_store().set_run_status(run_id, status, **fields)
         # A run cancelled while parked on DurableAsker.ask (stop/delete/shutdown)
         # never reaches its own expire() — CancelledError propagates straight past
         # it — so release any inquiry it still owns here, or it strands the
@@ -586,7 +785,7 @@ class TaskService:
         # even if the inquiry store hiccups.
         if self._inquiries is not None:
             try:
-                await self._inquiries.cancel_for_task(run_id)
+                await self._require_inquiries().cancel_for_task(run_id)
             except Exception as exc:
                 from assistant.observability import log_suppressed
 
@@ -595,7 +794,7 @@ class TaskService:
     async def stop_run(self, run_id: str) -> bool:
         """Stop a live run: cancel its turn (keeps what it already produced on the
         stream). A run still queued on the semaphore is cancelled directly."""
-        run = await self._store.get_run(run_id)
+        run = await self._require_store().get_run(run_id)
         if run is None or run.status in RunStatus.TERMINAL:
             return False
         self._stopping.add(run_id)
@@ -613,23 +812,45 @@ class TaskService:
     async def cancel_all(self, reason: str = "cancelled") -> int:
         """Stop every non-terminal run (profile archive path)."""
         n = 0
-        for r in await self._store.list_runs():
+        for r in await self._require_store().list_runs():
             if r.status not in RunStatus.TERMINAL:
                 await self.stop_run(r.id)
                 n += 1
         return n
 
-    async def _deliver(self, task: Task, text: str) -> None:
-        """Push a completed run's outcome back through the Connection the task came
-        from — ``origin_channel`` is that Connection's id."""
+    async def _deliver(self, task: Task, run_id: str, text: str, *, failed: bool = False) -> None:
+        """Push a run's outcome — its result, or why it did not finish — back through
+        the Connection the task came from; ``origin_channel`` is that Connection's id."""
+        if self._outcome_handler is not None and text:
+            try:
+                if await self._outcome_handler(task, text, failed=failed, run_id=run_id):
+                    return
+            except Exception as exc:
+                await self._delivery_failed("run outcome handler", task, run_id, exc)
+                return
         if self._notify is None or not task.origin_channel or not task.origin_chat or not text:
             return
+        if task.origin_channel == CHAT_ORIGIN:
+            # Into the chat it came from, as a turn of that chat's agent: say what
+            # this is and what to do with it — the run's agent could not reach the
+            # owner, whatever it believed, and this reply is what the owner sees.
+            message = chat_outcome_message(task.name, text, failed=failed)
+        else:
+            message = f"{'❌' if failed else '✅'} {task.name}: {text}"
         try:
-            await self._notify(task.origin_channel, task.origin_chat, f"✅ {task.name}: {text}")
+            await self._notify(task.origin_channel, task.origin_chat, message)
         except Exception as exc:
-            from assistant.observability import log_suppressed
+            await self._delivery_failed("run outcome channel delivery", task, run_id, exc)
 
-            log_suppressed("run outcome channel delivery", exc, task_id=task.id)
+    async def _delivery_failed(self, what: str, task: Task, run_id: str, exc: Exception) -> None:
+        """Log an undelivered outcome and record why on its run."""
+        from assistant.observability import log_suppressed
+
+        log_suppressed(what, exc, task_id=task.id)
+        run = await self._require_store().get_run(run_id)
+        if run is not None:
+            run.delivery_error = _failure_text(exc)
+            await self._require_store().save_run(run)
 
     # ---- durable inquiries (HITL) ----
 
@@ -641,15 +862,15 @@ class TaskService:
         rid = inquiry.task_id or ""
         if not rid.startswith("run-") or self._store is None:
             return
-        run = await self._store.get_run(rid)
+        run = await self._require_store().get_run(rid)
         if run is None or run.status in RunStatus.TERMINAL:
             return
         from assistant.hitl.inquiry import InquiryStatus
 
         if kind == "raised" and run.status == RunStatus.RUNNING:
-            await self._store.set_run_status(rid, RunStatus.NEEDS_INPUT)
+            await self._require_store().set_run_status(rid, RunStatus.NEEDS_INPUT)
         elif kind in InquiryStatus.TERMINAL and run.status == RunStatus.NEEDS_INPUT:
-            await self._store.set_run_status(rid, RunStatus.RUNNING)
+            await self._require_store().set_run_status(rid, RunStatus.RUNNING)
 
     async def _mirror_inquiry(self, inquiry, kind) -> None:
         """Durable HITL lifecycle → the Attached Peer: a raised question is shown there
@@ -705,10 +926,10 @@ class TaskService:
             log_suppressed("inquiry event emit", exc, inquiry_id=inquiry.id, kind=kind)
 
     async def pending_inquiries(self, task_id: str | None = None) -> list[dict]:
-        items = await self._inquiries.list_pending(task_id)
+        items = await self._require_inquiries().list_pending(task_id)
         out = []
         for i in items:
-            v = {
+            v: dict[str, Any] = {
                 "id": i.id,
                 "task_id": i.task_id or "",
                 "chat": i.chat or (f"task:{i.task_id}" if i.task_id else ""),
@@ -721,8 +942,8 @@ class TaskService:
             # resolve the run → its task, so the strip can label + link the source
             rid = i.task_id or ""
             if rid.startswith("run-"):
-                run = await self._store.get_run(rid)
-                task = await self._store.get_task(run.task_id) if run else None
+                run = await self._require_store().get_run(rid)
+                task = await self._require_store().get_task(run.task_id) if run else None
                 v["root_id"] = task.id if task else None
                 v["task_title"] = task.name if task else ""
                 v["run_id"] = rid
@@ -732,4 +953,4 @@ class TaskService:
         return out
 
     async def answer_inquiry(self, inquiry_id: str, answer: str) -> bool:
-        return (await self._inquiries.answer(inquiry_id, answer)) is not None
+        return (await self._require_inquiries().answer(inquiry_id, answer)) is not None

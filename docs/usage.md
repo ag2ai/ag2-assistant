@@ -5,8 +5,11 @@
 ### 1. Install
 
 ```bash
-pip install ag2-assistant
+pip install "ag2-assistant[gemini]"   # or [openai], [anthropic], [ollama], [all]
 ```
+
+Model provider libraries are extras; a bare `pip install ag2-assistant` can run only the
+Claude Code / Codex CLI logins until you add one.
 
 Or from source:
 
@@ -56,7 +59,7 @@ Start an interactive, multi-turn conversation in your terminal (the single-shot
 
 ```bash
 ag2-assistant chat                     # talk back and forth; type 'exit' or Ctrl-D to quit
-ag2-assistant chat --sandbox docker    # run shell/code in a container during the chat
+ag2-assistant chat --sandbox docker    # run shell/code in a container (needs the [docker] extra)
 ag2-assistant chat --no-memory         # don't learn from this chat
 ```
 
@@ -142,6 +145,7 @@ Endpoints:
 
 ```
 GET  /api/health                      -> {status, model, chats, ...}
+GET  /api/activity                    -> {ts, idle_since, holds: [{kind, ...}]}  (see Activity)
 GET  /api/chats                       -> {chats: [{chat_id, updated, preview, turns}]}
 GET  /api/chats/{id}                  -> {chat_id, messages: [{role, text}]}
 GET  /api/hitl/pending                -> {pending: [{id, text, options, path, ...}]}
@@ -250,10 +254,13 @@ has its own draft, kept in the current browser tab until the page is closed or r
 Sending a message clears only that thread's draft.
 
 Drop a file into any chat (Telegram, Discord, or Slack) and AG2 Assistant reads it:
-images and PDFs are understood visually, audio/video go to the model natively
-(provider permitting), and text/code files are inlined. Add a caption to ask
-something specific ("summarise this PDF"), or send the file on its own. Slack
-needs the `files:read` scope for this to work.
+images and PDFs are understood visually, video goes to the model natively
+(provider permitting), and text/code files are inlined. Voice messages and other
+audio are transcribed with OpenAI (`gpt-4o-mini-transcribe`, needs `OPENAI_API_KEY`)
+and the agent receives the text. Every file is also saved in the profile workspace
+under `uploads/`, so the agent can read formats it cannot see directly (`.docx`,
+`.xlsx`). Add a caption to ask something specific ("summarise this PDF"), or send the
+file on its own. Slack needs the `files:read` scope for this to work.
 
 ### Telegram
 
@@ -422,18 +429,108 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_LLM_RETRIES` | `llm.call_retries` |
 | `AG2ASSISTANT_LOCATION` | `agent.location` |
 | `AG2ASSISTANT_REPLY_TIMEOUT` | `gateway.reply_timeout_s` |
-| `AG2ASSISTANT_SANDBOX` | `tools.sandbox` (`local` / `docker`) |
+| `AG2ASSISTANT_CHAT_TITLES` | `gateway.chat_titles` (`0` turns off the LLM call that names a chat) |
+| `AG2ASSISTANT_TURN_SUMMARIES` | `gateway.turn_summaries` (default `false`; see [Turn summaries](#turn-summaries)) |
+| `AG2ASSISTANT_CHAT_CACHE_SIZE` | `gateway.chat_cache_size` (default `16`): idle chats kept in memory; others reload from disk when opened, and task runs are always freed when they finish |
+| `AG2ASSISTANT_ACTIVITY_FILE` | a path the [activity](#activity) snapshot is mirrored to (unset: no file) |
+| `AG2ASSISTANT_SANDBOX` | `tools.sandbox` (`local` / `docker` / `jailed`; see [deployment](deployment.md#jailed-sandbox)) |
+| `AG2ASSISTANT_DISABLE_NATIVE_TOOLS` | `tools.disable_native` (default `false`; `true` removes the tools that only work in the native app from chat, task and ACP turns: `ask_user`, `answer_question`, `list_open_questions`, `describe_settings`, `describe_integrations`, `list_coding_agents`, `install_skill`, `remove_skill`, `search_skills`, `list_folders`) |
+| `AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE` | `tools.web_fetch_allow_private` (default `false`; `true` lets `web_fetch` and `fetch_page` reach loopback, private and link-local hosts, such as a dev server on `localhost`) |
 | `AG2ASSISTANT_DOCKER_IMAGE` / `AG2ASSISTANT_DOCKER_NETWORK` | Docker sandbox |
 | `AG2ASSISTANT_AGGREGATE_EVERY_N` | `memory.aggregate_every_n_turns` |
+| `AG2ASSISTANT_TRIM_IDLE_SECONDS` | `memory.stub_tool_results_after_idle_s` (default `0` = off; see [Trimming old tool results](#trimming-old-tool-results)) |
+| `AG2ASSISTANT_TRIM_KEEP_CHARS` | `memory.stub_keep_result_chars` (default `30000`) |
+| `AG2ASSISTANT_TRIM_MIN_CHARS` | `memory.stub_min_result_chars` (default `300`) |
+| `AG2ASSISTANT_TRIM_EXCLUDE_TOOLS` | `memory.stub_exclude_tools` (comma-separated tool names never trimmed) |
+
+### Trimming old tool results
+
+Model providers cache a prompt's prefix, so editing old history while the cache is warm
+makes the next call dearer. With `AG2ASSISTANT_TRIM_IDLE_SECONDS` set, a chat that has
+been idle longer than that gets its old tool results replaced, in what is sent to the
+model only, by `[tool result omitted to save tokens: <tool>, <N> chars. Call the tool
+again if you need it]`. The newest `AG2ASSISTANT_TRIM_KEEP_CHARS` of results stay whole.
+Results already trimmed stay trimmed, nothing is trimmed mid-run, tool-call arguments are
+never touched, and the stored chat is unchanged. Off by default.
+
+### Activity
+
+A host that stops an idle install (a cloud pod that sleeps) needs to know when it is
+safe to. `GET /api/activity` answers with the open *holds*, install-wide:
+
+```json
+{"ts": "2026-11-07T10:00:05Z", "idle_since": null,
+ "holds": [{"kind": "work", "count": 1, "detail": "turn"},
+           {"kind": "scheduled", "count": 2, "next": "2026-11-08T09:00:00Z"},
+           {"kind": "human", "until": "2026-11-07T10:05:00Z"}]}
+```
+
+- `work` is anything running now, tallied by `detail`: a chat turn (`turn`, from any
+  surface, from the moment it is accepted), a task run (`run`, including its wait in the
+  queue, summary and delivery), post-turn work (`background`: chat title, turn summary,
+  memory update, feedback learning), a voice call (`voice`), a channel message until its
+  reply is delivered (`channel`), a web chat run until the client took its last event
+  (`agui`), an ACP request until its answer is delivered (`acp_prompt`, with the agent's
+  turn inside it as `acp_turn`) or queued ACP outcomes being delivered (`acp_outbox`),
+  and the process booting (`startup`) or a profile booting (`boot`). `idle_since` is
+  when the last `work` hold closed, and null while one is open.
+- `scheduled` counts unpaused tasks with a future slot; `next` is the earliest. A slot
+  that passes while the process is down is skipped, not caught up, so a host must be
+  back before it. If any profile's schedule cannot be read (a failed read being
+  retried, or a profile that did not boot), the hold carries neither `count` nor
+  `next`, so the install never looks free of scheduled work on a guess.
+- `human` is a turn parked on a question or permission prompt; `until` is when that
+  prompt lapses.
+
+With `AG2ASSISTANT_ACTIVITY_FILE=/path/activity.json` the same snapshot is written there
+(atomically, tmp + rename) on every change of the holds; only the write that reports
+the last `work` hold closing waits 2.5 s, so back-to-back turns do not flap. A new
+process writes its state at once, holding `work/startup` until every profile is up, so a
+crashed predecessor's file never outlives it. A write that fails removes the file (no
+file means unknown, never idle) and is retried with backoff. The file is also rewritten
+every 30 s, so `ts` is a heartbeat: a reader treats a `ts` older than a few minutes, like
+a missing file, as "unknown, do not stop". An ordinary shutdown writes the settled state
+at once, keeping the `scheduled` hold (the tasks stay armed on disk); archiving a profile
+removes its tasks from the tally.
+
+The file is a hint for a host that cannot poll; a host that can must confirm with
+`GET /api/activity` before stopping the process. Both describe the gateway process;
+`ag2-assistant acp-serve` is a separate per-client stdio process and is not included.
+
+### Turn summaries
+
+Off by default. With `gateway.turn_summaries: true` (or `AG2ASSISTANT_TURN_SUMMARIES=1`),
+each successful chat turn is followed by one call to the cheap model
+(`llm.aggregate_model`), in the background, after the reply. It emits a
+`TurnSummarized` event on the chat's stream: `turn_id` (the id `TurnStarted` carried),
+`title` (at most 60 characters), `outcome` (asked for at most 120 characters, cut at
+150) and `parent_turn_id`. The parent is the first turn of the earlier work this turn
+continues, or `null`; the model picks it from the chat's last 5 summaries. A chat's summaries run one at a time, in turn
+order. Failed, empty and cancelled turns and task-run chats get none, and a call that
+fails or passes `gateway.turn_summary_timeout_s` (default 30) emits nothing. Stream
+observers receive the event, and AG-UI carries it as a `CUSTOM` event named
+`assistant.events.TurnSummarized`. With the setting off, nothing runs.
 
 ### Switching LLM providers
 
+AG2 1.4 defaults to Gemini's `v1` API. AG2 Assistant keeps `v1beta` as its default
+so existing preview models still work. To use the stable API for a Gemini Text
+model, set `{"api_version": "v1"}` in that model's **Advanced (JSON)** options.
+Image generation uses the selected model configuration's API version; Gemini
+voice uses `v1beta` for its preview endpoints.
+
+AG2 1.4 removes Anthropic's `temperature`, `top_p`, and `top_k` settings.
+On upgrade, the CLI and gateway remove them from saved Global and Profile configs,
+including any null values saved after the 1.3 migration. New Advanced options
+containing them are rejected; Anthropic still offers the output-token limit.
+Each file records its own completion; Profile configs are adopted when the profile
+loads, and configs that cannot be read or rewritten are retried on the next start.
+
 Set the provider; the model and the env var holding its key follow it unless you
 name them too (`openai` → `gpt-5.6-luna` / `OPENAI_API_KEY`, `anthropic` →
-`claude-sonnet-5` / `ANTHROPIC_API_KEY`, `ollama` → `llama3.2`, keyless). Gemini
-and OpenAI are bundled; **Anthropic and Ollama need their provider extra
-installed first** (`pip install "ag2-assistant[anthropic]"` /
-`pip install "ag2-assistant[ollama]"`; the Docker image already carries both),
+`claude-sonnet-5` / `ANTHROPIC_API_KEY`, `ollama` → `llama3.2`, keyless). **Every
+provider needs its extra installed first** (`pip install "ag2-assistant[gemini]"`,
+`[openai]`, `[anthropic]`, `[ollama]`, or `[all]`; the Docker image carries them all),
 otherwise the provider fails at first use with a missing-dependency error:
 
 ```yaml
@@ -527,6 +624,18 @@ The profile is stored locally at `~/.ag2assistant/profile.db`. See [memory.md](m
 AG2 Assistant distils the profile every few turns (an LLM call each time) rather than after
 every message, so long chats stay cheap. Single-shot `ag2-assistant agent` runs always
 distil their one turn. Tune the cadence with `AG2ASSISTANT_AGGREGATE_EVERY_N` (default 4).
+In a chat the update runs in the background after the reply, one at a time per profile,
+and `memory.aggregate_timeout_s` (default 120) limits each one. It reads only what is new
+since that chat's last update, with each tool result cut to
+`memory.aggregate_tool_result_chars` (default 1,000). ACP listeners still update inside the
+turn and read the whole chat.
+
+Every profile also reads and writes one shared "who the user is" document. A profile's
+`memory.shared` limits that: `read_write` (default), `read` (its `remember` tool saves to
+this profile only) or `off` (saves to this profile only, and the shared document is not in
+its prompt). Set it in the profile's `config.yaml` or with
+`POST /api/p/{pid}/settings/shared-memory` and `{"shared_memory": "read"}`; it applies from
+the next turn.
 
 ## Permissions — control what AG2 Assistant can access
 
@@ -545,6 +654,15 @@ ag2-assistant permissions unblock ~/private          # remove the block
 ```
 
 Grants/blocks persist in `~/.ag2assistant/permissions.json`.
+
+**Web fetch stays on the public internet.** The local `web_fetch` (and its `fetch_page`
+fallback) resolves each URL's host, redirects included, and refuses it when any address is
+loopback, private, link-local (including cloud metadata at `169.254.169.254`), shared,
+unspecified or multicast. The request then connects to the address it checked. It does not
+use `HTTP_PROXY`/`HTTPS_PROXY`. To fetch a page on your own machine or network, such as a
+dev server on `localhost`, set `tools.web_fetch_allow_private: true` in `config.yaml` (or
+`AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE=true`). It is off by default; with it on, only
+`http`/`https` URLs and the redirect limit still apply.
 
 ## Sandbox — where shell/code runs
 

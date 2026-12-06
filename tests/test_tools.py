@@ -63,6 +63,25 @@ def test_the_native_fetcher_replaces_ours_only_when_switched_on():
     assert any(t.name == "web_fetch" for t in tools)  # the provider's, same name
 
 
+def test_the_native_fetcher_is_tried_first_with_ours_behind_it():
+    """Switched on, the provider's web_fetch is wrapped: same name and schema, a
+    client-side fallback, and `fetch_page` beside it for a retry; switched off,
+    neither the wrapper nor the extra tool appears."""
+    from ag2.tools import WebFetchTool
+
+    from assistant.tools.web_fetch import FALLBACK_TOOL_NAME, NativeWebFetch
+
+    tools = build_agent_tools("anthropic", builtin={"web_fetch": {"max_uses": 3}})
+    (fetch,) = [t for t in tools if t.name == "web_fetch"]
+    assert isinstance(fetch, NativeWebFetch) and isinstance(fetch.native, WebFetchTool)
+    assert [t.name for t in tools].count(FALLBACK_TOOL_NAME) == 1
+
+    plain = build_agent_tools("anthropic")
+    assert web_fetch_tool in plain
+    assert not any(isinstance(t, NativeWebFetch) for t in plain)
+    assert not any(t.name == FALLBACK_TOOL_NAME for t in plain)
+
+
 # --- custom web_fetch fallback (plain function) ---
 
 

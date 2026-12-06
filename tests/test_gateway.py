@@ -8,6 +8,8 @@ around a ``ProfileManager`` with one profile and routes live under
 
 import asyncio
 import base64
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import ag2.testing
@@ -31,9 +33,9 @@ from assistant.agent import model_config
 from assistant.codex_auth import CodexAuth
 from assistant.config import Config, load_config, write_yaml
 from assistant.connections import ConnectionStore
-from assistant.events import Attachment, TurnCancelled
-from assistant.gateway.app import _allowed_origins, _origin_ok, create_app
-from assistant.gateway.core import Gateway
+from assistant.events import Attachment, InterimMessage, TurnCancelled, TurnFailed
+from assistant.gateway.app import _allowed_origins, create_app
+from assistant.gateway.core import EMPTY_TURN_REPLY, EmptyTurn, Gateway
 from assistant.gateway.uploads import decode_attachments
 from assistant.hitl import GatewayAsker, HitlServer
 from assistant.hitl.base import Question
@@ -43,6 +45,7 @@ from assistant.onboarding import STEPS, needs_onboarding
 from assistant.permissions import DENY
 from assistant.profiles import ProfileRegistry
 from assistant.secrets import SecretStore
+from assistant.web_security import origin_ok, spa_csp
 from tests.support.apps import api, make_manager, make_profile_app, write_codex_session
 from tests.support.chat import run, run_input, wait_for
 from tests.support.fakes import (
@@ -87,6 +90,96 @@ async def fake_gateway(paths):
     await gw.start()
     yield gw
     await gw.close()
+
+
+class SilentAgent(FakeAgent):
+    """A turn that finishes with no text, as a thinking-only model response does."""
+
+    async def ask(self, *msg, stream=None, **kwargs) -> FakeReply:
+        return FakeReply(None)
+
+
+async def test_a_turn_with_no_text_raises_and_reports_a_failure(paths):
+    gw = _gateway(paths, agent=SilentAgent())
+    await gw.start()
+    failures = []
+    stream = await gw.stream_for("s1")
+    stream.where(TurnFailed).subscribe(lambda event: failures.append(event.error))
+    try:
+        with pytest.raises(EmptyTurn, match=EMPTY_TURN_REPLY):
+            await gw.send_message("hello", chat_id="s1")
+    finally:
+        await gw.close()
+    assert failures == [EMPTY_TURN_REPLY]
+
+
+async def test_a_turn_with_no_text_saves_the_fallback_to_the_transcript(paths):
+    gw = _gateway(paths, agent=SilentAgent())
+    await gw.start()
+    try:
+        with pytest.raises(EmptyTurn):
+            await gw.send_message("hello", chat_id="s1")
+        turns = await gw.transcript("s1")
+    finally:
+        await gw.close()
+    assert turns[-1] == {"role": "agent", "text": EMPTY_TURN_REPLY}
+
+
+def test_the_message_route_answers_a_turn_with_no_text(paths):
+    app, pid = make_profile_app(paths, agent_factory=fake_agent_factory(SilentAgent()))
+    with TestClient(app) as client:
+        response = client.post(api(pid, "/message"), json={"text": "hi", "chat_id": "s1"})
+    assert response.status_code == 200
+    assert response.json()["reply"] == EMPTY_TURN_REPLY
+
+
+def test_a_run_with_no_text_ends_with_an_error(paths):
+    app, pid = make_profile_app(paths, agent_factory=fake_agent_factory(SilentAgent()))
+    with TestClient(app) as client:
+        events = run(client, pid, "s1", text="hi")
+    assert events[-1]["type"] == "RUN_ERROR"
+    assert events[-1]["message"] == EMPTY_TURN_REPLY
+
+
+async def test_a_task_run_with_no_text_is_a_failed_run(paths):
+    manager = make_manager(paths, agent_factory=fake_agent_factory(SilentAgent()))
+    pid = ProfileRegistry(paths).create_profile("Work", "#109e91").id
+    await manager.start()
+    try:
+        tasks = manager.get(pid).tasks
+        task = await tasks.create_task(name="nightly", prompt="report")
+        started = await tasks.start_run(task["id"])
+        await asyncio.wait_for(tasks._jobs_done(), 5)
+        finished = await tasks.get_run(started.id)
+    finally:
+        await manager.close()
+    assert finished["status"] == "failed"
+    assert finished["error"] == EMPTY_TURN_REPLY
+
+
+async def test_a_transcript_saved_with_a_null_reply_still_reads(paths):
+    gw = _gateway(paths)
+    await gw.start()
+    try:
+        await gw._event_store.write(
+            gw._transcript_path("s1"),
+            json.dumps(
+                {
+                    "chat_id": "s1",
+                    "messages": [
+                        {"role": "user", "text": "hello"},
+                        {"role": "agent", "text": None},
+                    ],
+                }
+            ),
+        )
+        turns = await gw.transcript("s1")
+    finally:
+        await gw.close()
+    assert turns == [
+        {"role": "user", "text": "hello"},
+        {"role": "agent", "text": EMPTY_TURN_REPLY},
+    ]
 
 
 async def test_send_message_returns_reply(fake_gateway):
@@ -314,6 +407,47 @@ async def _persistent_gateway(paths, tmp_path, agent, **kwargs):
     await gw.start()
     gw._agent = agent
     return gw
+
+
+async def _title_calls(paths, tmp_path, chat_id, *, chat_titles):
+    """Run one exchange; returns how many titlers were built, the transcript, the listing."""
+    built = []
+    config = Config.for_paths(paths, data_dir=tmp_path)
+    config.gateway.chat_titles = chat_titles
+    gw = Gateway(
+        config=config,
+        memory=False,
+        agent_factory=fake_agent_factory(FakeAgent()),
+        title_factory=fake_title_factory("Named Chat", built=built),
+    )
+    await gw.start()
+    try:
+        await gw.send_message("first question", chat_id=chat_id)
+        await asyncio.gather(*list(gw._background))
+        return len(built), await gw.transcript(chat_id), await gw.list_chats()
+    finally:
+        await gw.close()
+
+
+@pytest.mark.parametrize("chat_id", ["s1", "task-run:r1"])
+async def test_chat_titles_on_makes_one_title_call(paths, tmp_path, chat_id):
+    calls, _, _ = await _title_calls(paths, tmp_path, chat_id, chat_titles=True)
+    assert calls == 1
+
+
+@pytest.mark.parametrize("chat_id", ["s1", "task-run:r1"])
+async def test_chat_titles_off_makes_no_title_call(paths, tmp_path, chat_id):
+    calls, transcript, _ = await _title_calls(paths, tmp_path, chat_id, chat_titles=False)
+    assert calls == 0
+    assert transcript[0] == {"role": "user", "text": "first question"}
+    assert len(transcript) == 2
+
+
+async def test_an_untitled_chat_still_lists_with_its_preview(paths, tmp_path):
+    _, _, listed = await _title_calls(paths, tmp_path, "s1", chat_titles=False)
+    chat = next(entry for entry in listed if entry["chat_id"] == "s1")
+    assert chat["title"] == ""
+    assert chat["preview"] == "first question"
 
 
 async def test_inflight_chat_listed_before_completion(paths, tmp_path):
@@ -757,7 +891,8 @@ def test_cancel_stops_the_turn(paths):
             assert client.post(api(pid, "/chats/s1/cancel")).json() == {"ok": True}
             events = running.result(timeout=10)
         assert any(e["type"] == "CUSTOM" and e["name"].endswith("TurnCancelled") for e in events)
-        assert events[-1]["type"] == "RUN_FINISHED"
+        assert events[-1]["type"] == "RUN_ERROR"
+        assert events[-1]["message"] == "Stopped"
         assert agent.cancelled  # the cancel reached the turn itself, not just the request
 
 
@@ -784,7 +919,7 @@ async def test_feed_message_steers_the_running_turn(paths):
     await fake_gateway.start()
 
     turn = asyncio.ensure_future(fake_gateway.send_message("research widgets", chat_id="s1"))
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=5)
 
     assert await fake_gateway.feed_message("focus on 2026", chat_id="s1") is True
     stream = await fake_gateway.stream_for("s1")
@@ -816,10 +951,12 @@ async def test_is_running_tells_a_turn_in_flight_from_an_idle_chat(paths):
     fake_gateway = _gateway(paths, agent=agent, persist=False)
     await fake_gateway.start()
     assert fake_gateway.is_running("s3") is False
+    assert fake_gateway.can_accept_turn("s3") is True
 
     turn = asyncio.ensure_future(fake_gateway.send_message("go", chat_id="s3"))
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=5)
     assert fake_gateway.is_running("s3") is True
+    assert fake_gateway.can_accept_turn("s3") is False
 
     agent.release.set()
     await turn
@@ -917,11 +1054,11 @@ async def test_conversation_resumes_across_restart(tmp_path):
 def test_origin_ok_unit():
     """The same-origin rule: no-Origin and same host:port pass; others don't."""
 
-    assert _origin_ok(None, "127.0.0.1:8800")  # non-browser caller
-    assert _origin_ok("http://127.0.0.1:8800", "127.0.0.1:8800")  # same-origin
-    assert _origin_ok("http://127.0.0.1:8800/", "127.0.0.1:8800")  # trailing slash
-    assert not _origin_ok("http://evil.example", "127.0.0.1:8800")  # other site
-    assert not _origin_ok("http://127.0.0.1:9999", "127.0.0.1:8800")  # other port
+    assert origin_ok(None, "127.0.0.1:8800")  # non-browser caller
+    assert origin_ok("http://127.0.0.1:8800", "127.0.0.1:8800")  # same-origin
+    assert origin_ok("http://127.0.0.1:8800/", "127.0.0.1:8800")  # trailing slash
+    assert not origin_ok("http://evil.example", "127.0.0.1:8800")  # other site
+    assert not origin_ok("http://127.0.0.1:9999", "127.0.0.1:8800")  # other port
 
 
 def test_origin_allowlist_env():
@@ -929,8 +1066,8 @@ def test_origin_allowlist_env():
 
     allowed = _allowed_origins({"AG2ASSISTANT_ALLOWED_ORIGINS": "https://demo.example, http://foo"})
     assert allowed == {"https://demo.example", "http://foo"}
-    assert _origin_ok("https://demo.example", "127.0.0.1:8800", allowed)
-    assert not _origin_ok("https://other.example", "127.0.0.1:8800", allowed)
+    assert origin_ok("https://demo.example", "127.0.0.1:8800", allowed)
+    assert not origin_ok("https://other.example", "127.0.0.1:8800", allowed)
 
 
 def test_cross_origin_requests_rejected(paths):
@@ -962,6 +1099,35 @@ def test_cross_origin_requests_rejected(paths):
             ).status_code
             == 403
         )
+
+
+def test_cross_origin_writes_outside_api_rejected(paths):
+    """The guard covers every state-changing request, not just /api/ (e.g. HITL answers)."""
+
+    app, _pid = make_profile_app(paths)
+    with TestClient(app) as client:
+        body = {"answer": "Allow"}
+        evil = client.post("/hitl/abc/answer", json=body, headers={"origin": "http://evil.example"})
+        assert evil.status_code == 403
+        same = client.post("/hitl/abc/answer", json=body, headers={"origin": "http://testserver"})
+        assert same.status_code == 404  # reached the route: no such pending question
+        assert client.get("/hitl/abc", headers={"origin": "http://evil.example"}).status_code == 200
+
+
+def test_spa_index_carries_csp_pinning_its_importmap(paths):
+    app, _pid = make_profile_app(paths)
+    with TestClient(app) as client:
+        r = client.get("/app")
+    csp = r.headers["content-security-policy"]
+    assert "'unsafe-inline'" not in csp and "object-src 'none'" in csp
+    assert csp == spa_csp(r.text)
+    assert "'sha256-" in csp  # the inline importmap is allowed by hash, nothing else
+
+
+def test_spa_csp_hashes_each_inline_script():
+    html = '<script type="importmap">{"imports": {}}</script><script src="/a.js"></script>'
+    digest = base64.b64encode(hashlib.sha256(b'{"imports": {}}').digest()).decode()
+    assert spa_csp(html).startswith(f"script-src 'self' 'sha256-{digest}' https://cdn.jsdelivr.net")
 
 
 # --- POST /api/identity: seed the universal doc from web onboarding ---------- #
@@ -1268,9 +1434,9 @@ class LlmProbe:
 def test_llm_config_test_endpoint_pong_and_failures(profile_app_factory):
     """The /test endpoint runs a real PONG round-trip (LLM client canned via
     ag2.testing.TestClient, real Agent): a reply → {ok, reply, latency_ms}; any
-    exception or a timeout → 502 {ok:false, error}."""
+    exception → 502 {ok:false, error}."""
     probe = LlmProbe()
-    client, _pid = profile_app_factory(llm_probe=probe, llm_probe_timeout_s=0.2)
+    client, _pid = profile_app_factory(llm_probe=probe, llm_probe_timeout_s=10)
     entry = client.post(
         "/api/llm-configs", json={"name": "G", "type": "gemini", "model": "gemini-x"}
     ).json()["config"]
@@ -1290,7 +1456,18 @@ def test_llm_config_test_endpoint_pong_and_failures(profile_app_factory):
     assert r.status_code == 502
     assert "nope-boom" in r.json()["error"]
 
-    # a wedged call trips the (tiny, injected) timeout → 502
+    # unknown id → 404
+    assert client.post("/api/llm-configs/c_ghost/test").status_code == 404
+
+
+def test_llm_config_test_endpoint_times_out_a_wedged_call(profile_app_factory):
+    """A wedged probe call trips the (tiny, injected) timeout → 502 {ok:false}."""
+    probe = LlmProbe()
+    client, _pid = profile_app_factory(llm_probe=probe, llm_probe_timeout_s=0.2)
+    entry = client.post(
+        "/api/llm-configs", json={"name": "G", "type": "gemini", "model": "gemini-x"}
+    ).json()["config"]
+
     class _Hang(ag2.testing.TestClient):
         async def __call__(self, messages, context, **k):
             await asyncio.sleep(5)
@@ -1298,10 +1475,7 @@ def test_llm_config_test_endpoint_pong_and_failures(profile_app_factory):
 
     probe.client = _Hang()
     r = client.post(f"/api/llm-configs/{entry['id']}/test")
-    assert r.status_code == 502
-
-    # unknown id → 404
-    assert client.post("/api/llm-configs/c_ghost/test").status_code == 404
+    assert r.status_code == 502 and r.json()["ok"] is False
 
 
 def test_llm_config_draft_test_endpoint(profile_app_factory, paths):
@@ -1586,3 +1760,25 @@ def test_an_anthropic_config_saved_without_the_field_keeps_the_native_fetcher(pr
         json={"name": "A", "type": "anthropic", "model": "claude-x", "builtin_tools": {}},
     ).json()
     assert off["config"]["builtin_tools"] == {}
+
+
+async def test_an_earlier_message_of_a_response_is_kept_for_replay(paths):
+    """A response that says two messages carries only the last in its ModelResponse;
+    the first is kept as an InterimMessage, and the in-flight chunks reset per message."""
+    gw = _gateway(paths, persist=False)
+    await gw.start()
+    try:
+        stream = await gw.stream_for("s1")
+        context = ConversationContext(stream=stream)
+        await context.send(ModelMessageChunk("Looking now."))
+        await context.send(ModelMessage("Looking now."))
+        await context.send(ModelMessageChunk("Do"))
+        assert [c.content for c in gw.streaming_chunks("s1")] == ["Do"]
+        await context.send(ModelMessage("Done."))
+        await context.send(ModelResponse(ModelMessage("Done.")))
+        events = await gw.replay_events("s1")
+    finally:
+        await gw.close()
+    interim = [e.content for e in events if isinstance(e, InterimMessage)]
+    assert interim == ["Looking now."]
+    assert [type(e) for e in events][-2:] == [InterimMessage, ModelResponse]

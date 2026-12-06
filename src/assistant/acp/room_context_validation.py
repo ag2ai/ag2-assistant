@@ -70,7 +70,7 @@ def _bounded(value: Any, limit: int) -> bool:
             len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             <= limit
         )
-    except (TypeError, ValueError, UnicodeError, RecursionError):
+    except TypeError, ValueError, RecursionError:
         return False
 
 

@@ -183,6 +183,7 @@ class CardSources:
         error = ""
         result_data = data
         keys = {}
+        parsed: Any = None
         try:
             arguments = bind_arguments(source.args, source.parameters)
             async with asyncio.timeout(TIMEOUT):
@@ -228,8 +229,8 @@ class CardSources:
         async with self.gateway.event_transaction() as emit:
             try:
                 latest, latest_revision, _ = await self._target(**target)
-            except (InstanceError, OSError, ValueError):
-                latest_revision = None
+            except InstanceError, OSError, ValueError:
+                latest, latest_revision = data, None
             if revision != latest_revision:
                 status, error, result_data = "discarded", "Instance changed while refreshing", data
             elif status == "updated":

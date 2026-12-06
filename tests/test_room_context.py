@@ -7,20 +7,20 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-import acp
 import httpx2
 import pytest
 from ag2 import Agent, tool
 from ag2.acp import SessionConfig
 from ag2.acp.testing import connect
-from ag2.config import OpenAIConfig
+from ag2.assembly import AssemblerMiddleware
+from ag2.config import OpenAICompletionsConfig
 from ag2.config.gemini.mappers import convert_messages as gemini_messages
 from ag2.config.openai.mappers import convert_messages, events_to_responses_input
 from ag2.context import ConversationContext
 from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput, render_for_prompt
 from ag2.knowledge import MemoryKnowledgeStore
-from ag2.middleware import Middleware
-from ag2.policies import AlertPolicy
+from ag2.middleware import HaltCheckMiddleware, Middleware
+from ag2.policies import AlertPolicy, ConversationPolicy
 from ag2.stream import MemoryStream
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel
@@ -36,7 +36,12 @@ from assistant.compaction import (
     request_tokens,
 )
 from assistant.config import Config
-from assistant.memory import PROFILE_PATH, build_compaction_config, build_knowledge_config
+from assistant.memory import (
+    PROFILE_PATH,
+    build_compaction_config,
+    build_knowledge_config,
+    knowledge_plugin,
+)
 from assistant.middleware import LLMRetryMiddleware
 from assistant.room_context import (
     CONTENT_META_KEY,
@@ -48,7 +53,7 @@ from assistant.room_context import (
     prepare_room_context,
 )
 from tests.support.apps import compacting_agent
-from tests.support.fakes import CheckpointTestConfig
+from tests.support.fakes import CheckpointTestConfig, text_block
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures/room-context-v1.json").read_text())
 NOW = 1730000100
@@ -79,9 +84,9 @@ def blocks(task):
         "access_tier": task["access_tier"],
         "agent_id": task["agent_mxid"],
     }
-    ask = acp.text_block(task["task"])
+    ask = text_block(task["task"])
     ask.field_meta = {TASK_META_KEY: facts}
-    reference = acp.text_block("DISPLAY TEXT MUST NOT BECOME THE REQUEST")
+    reference = text_block("DISPLAY TEXT MUST NOT BECOME THE REQUEST")
     reference.field_meta = {
         CONTENT_META_KEY: {"binding": task["room_context_binding"], "context": task["room_context"]}
     }
@@ -155,7 +160,7 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
     agent = Agent(
         "room-test",
         config=config,
-        knowledge=knowledge,
+        plugins=[knowledge_plugin(knowledge)],
         middleware=[Middleware(RoomContextMiddleware)],
     )
     storage = ChatBackedStorage(paths=paths, data_dir=paths.root / "data", profile="test")
@@ -172,7 +177,7 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
         result = await client.prompt(session_id=session.session_id, prompt=blocks(task))
         assert result.stop_reason == "end_turn"
         # A later reply may still derive from room-specific assistant output.
-        await client.prompt(session_id=session.session_id, prompt=[acp.text_block("continue")])
+        await client.prompt(session_id=session.session_id, prompt=[text_block("continue")])
     inputs = config.requests[0][0]
     text = model_text(inputs)
     assert "blue fox" in text and GOLDEN["task"] in text
@@ -191,7 +196,7 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
     restarted_agent = Agent(
         "room-test",
         config=CheckpointTestConfig("restarted derived answer"),
-        knowledge=knowledge,
+        plugins=[knowledge_plugin(knowledge)],
         middleware=[Middleware(RoomContextMiddleware)],
     )
     restarted = ChatTrackingACPAgent(
@@ -203,7 +208,7 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
     async with connect(restarted) as (client, _recorder):
         await client.load_session(session_id=session.session_id, cwd=".")
         await client.prompt(
-            session_id=session.session_id, prompt=[acp.text_block("continue after restart")]
+            session_id=session.session_id, prompt=[text_block("continue after restart")]
         )
     assert await profile.read(PROFILE_PATH) == "Original profile"
 
@@ -239,12 +244,9 @@ async def test_transient_context_is_budgeted_and_not_compacted_into_checkpoint_s
     config = CheckpointTestConfig("done")
     knowledge = build_compaction_config(max_tokens=4000)
     agent = compacting_agent(config, knowledge, middleware=[Middleware(RoomContextMiddleware)])
-    variables = {"acp.meta": {PREPARED_META_KEY: prepared}}
-    context = ConversationContext(stream, variables=variables)
-    # ACP executor uses the same preparation/execution path with an explicit context.
-    event = ModelRequest.ensure_request([task["task"]])
-    client = await agent._prepare_turn(event, context, None)
-    await agent._execute(event, context=context, client=client)
+    await agent.ask(
+        task["task"], stream=stream, variables={"acp.meta": {PREPARED_META_KEY: prepared}}
+    )
     ordinary = [
         request
         for request in config.requests
@@ -312,10 +314,9 @@ async def test_expired_context_is_removed_before_provider_attempt(compaction):
         agent = compacting_agent(config, knowledge, middleware=middleware)
     else:
         agent = Agent("room-test", config=config, middleware=middleware)
-    context = ConversationContext(stream, variables={"acp.meta": {PREPARED_META_KEY: prepared}})
-    event = ModelRequest.ensure_request([task["task"]])
-    client = await agent._prepare_turn(event, context, None)
-    await agent._execute(event, context=context, client=client)
+    await agent.ask(
+        task["task"], stream=stream, variables={"acp.meta": {PREPARED_META_KEY: prepared}}
+    )
 
     ordinary = [(text, expired) for summary, text, expired in seen if not summary]
     if compaction:
@@ -438,7 +439,7 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             },
         )
 
-    class CountingProvider(OpenAIConfig):
+    class CountingProvider(OpenAICompletionsConfig):
         def create(self):
             creations.append(self)
             return super().create()
@@ -461,7 +462,7 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
         provider = CountingProvider(
-            model="test-model", api_key="test", http_client=network, max_retries=0
+            model="test-model", api_key="test", http_client=network, max_retries=0, streaming=False
         )
 
         def model_factory(*args):
@@ -485,9 +486,19 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             prompt=cfg.agent.system_prompt,
             config=provider,
             tools=native.tools,
-            middleware=_build_middleware(cfg),
-            assembly=[AlertPolicy(), ContextPolicy()],
+            middleware=[
+                *(
+                    factory
+                    for factory in _build_middleware(cfg)
+                    if not (
+                        isinstance(factory, Middleware) and factory.cls is RoomContextMiddleware
+                    )
+                ),
+                Middleware(AssemblerMiddleware, policies=[AlertPolicy(), ConversationPolicy()]),
+                Middleware(HaltCheckMiddleware),
+            ],
         )
+        legacy.add_policy(ContextPolicy())
         for agent in (legacy, native):
             stream = MemoryStream()
             await stream.history.replace(
@@ -525,18 +536,14 @@ async def test_oversized_reference_cannot_bypass_the_model_input_budget():
     task = fresh_task()
     task["room_context"]["readme"]["text"] = "reference data " * 500
     _cleaned, prepared = prepare_room_context(blocks(task))
-    stream = MemoryStream()
-    context = ConversationContext(stream, variables={"acp.meta": {PREPARED_META_KEY: prepared}})
     config = CheckpointTestConfig("should not fit")
     agent = compacting_agent(
         config,
         build_compaction_config(max_tokens=1000),
         middleware=[Middleware(RoomContextMiddleware)],
     )
-    event = ModelRequest.ensure_request([task["task"]])
-    client = await agent._prepare_turn(event, context, None)
     with pytest.raises(ContextBudgetError):
-        await agent._execute(event, context=context, client=client)
+        await agent.ask(task["task"], variables={"acp.meta": {PREPARED_META_KEY: prepared}})
 
 
 def test_optional_empty_coverage_and_identifier_controls_follow_the_shared_contract():

@@ -10,7 +10,9 @@ import json
 import types
 from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
+from typing import Literal
 
+from acp import schema as acp_schema
 from ag2 import Agent
 from ag2.events import ModelMessage, ModelResponse
 from ag2.knowledge import SqliteKnowledgeStore
@@ -19,6 +21,36 @@ from ag2.tools.sandbox.base import ExecResult
 from fast_depends import Provider
 
 from assistant.compaction import CHECKPOINT_SCHEMA
+from assistant.gateway.history import ChatEventLog
+
+
+class TransientChatEventLog(ChatEventLog):
+    """The real chat log, failing its next load or replay once ``fail_once`` arms it."""
+
+    def __init__(self, store):
+        super().__init__(store)
+        self._failing: Literal["load", "replay"] | None = None
+
+    def fail_once(self, stage: Literal["load", "replay"]) -> None:
+        self._failing = stage
+
+    def _maybe_fail(self, stage: Literal["load", "replay"]) -> None:
+        if self._failing == stage:
+            self._failing = None
+            raise OSError("synthetic transient history read failure")
+
+    async def load_current(self, stream_id):
+        self._maybe_fail("load")
+        return await super().load_current(stream_id)
+
+    async def replay(self, stream_id, current, archive=None):
+        self._maybe_fail("replay")
+        return await super().replay(stream_id, current, archive)
+
+
+def text_block(text: str) -> acp_schema.TextContentBlock:
+    """An ACP text content block for a prompt."""
+    return acp_schema.TextContentBlock(text=text)
 
 
 def checkpoint_json(goal="Continue the task", needed_skills=()):
@@ -69,8 +101,9 @@ class CheckpointTestClient:
 class FakeReply:
     """Minimal stand-in for AgentReply."""
 
-    def __init__(self, body: str):
+    def __init__(self, body: str | None):
         self.body = body
+        self.response = ModelResponse(None if body is None else ModelMessage(body))
 
 
 class FakeRun:
@@ -406,3 +439,199 @@ def pong_agent_factory():
     return fake_agent_factory(
         agent=lambda config, **kwargs: Agent(name="acp-settings-test", config=TestConfig("pong"))
     )
+
+
+class FakeTelegramMessage:
+    """A Telegram message the adapter edits, replies under or deletes; a reply it
+    puts up lands with `bot` when it has one. A rich message has no text."""
+
+    def __init__(
+        self, chat_id: int = 42, message_id: int = 1, thread_id: int | None = None, bot=None
+    ):
+        self.chat = types.SimpleNamespace(id=chat_id, type="private", PRIVATE="private")
+        self.message_id = message_id
+        self.message_thread_id = thread_id
+        self.is_topic_message = thread_id is not None
+        self.bot = bot
+        self.text: str | None = None
+        self.deleted = False
+
+    async def edit_text(self, text, reply_markup=None):
+        self.text = text
+
+    async def reply_text(self, text, reply_markup=None):
+        if self.bot is None:
+            return FakeTelegramMessage(self.chat.id)
+        return await self.bot.send_message(self.chat.id, text, reply_markup=reply_markup)
+
+    async def delete(self):
+        self.deleted = True
+
+
+class FakeTelegramBot:
+    """A Bot API peer keeping every message, rich body, ephemeral reply and widget it was
+    sent; each flag makes it refuse or accept one kind of raw call."""
+
+    def __init__(
+        self,
+        refuse: bool = False,
+        ephemeral_replies: bool = True,
+        accepts_widgets: bool = False,
+        widget_answers: bool = True,
+    ) -> None:
+        self.refuse = refuse
+        self.ephemeral_replies = ephemeral_replies
+        self.accepts_widgets = accepts_widgets
+        self.widget_answers = widget_answers
+        # The sendWidget arguments per widget message, and (query id, data) per answer.
+        self.widgets: dict[int, dict] = {}
+        self.answered: list[tuple[str, str | None]] = []
+        # (callback_query_id, text) per ephemeral reply shown only to the tapper.
+        self.ephemeral: list[tuple[str, str]] = []
+        self.messages: list[FakeTelegramMessage] = []
+        self.rich: dict[int, dict] = {}
+        self.markups: dict[int, object] = {}
+
+    def _put(self, chat_id, text, thread_id=None) -> FakeTelegramMessage:
+        message = FakeTelegramMessage(int(chat_id), len(self.messages) + 100, thread_id, self)
+        message.text = text
+        self.messages.append(message)
+        return message
+
+    def incoming(self, text: str, user_id: int = 7) -> FakeTelegramMessage:
+        """A direct text message from user `user_id`, as PTB hands it to the handler."""
+        message = FakeTelegramMessage(bot=self)
+        message.text = text
+        message.caption = None
+        message.from_user = types.SimpleNamespace(
+            id=user_id, full_name="Test User", username="tester"
+        )
+        message.reply_to_message = None
+        for attr in ("document", "photo", "audio", "voice", "video"):
+            setattr(message, attr, None)
+        return message
+
+    async def send_message(self, chat_id, text, reply_markup=None, message_thread_id=None):
+        message = self._put(chat_id, text, message_thread_id)
+        self.markups[message.message_id] = reply_markup
+        return message
+
+    async def send_message_draft(self, *args, **kwargs):
+        return True
+
+    async def edit_message_text(self, text, chat_id, message_id, reply_markup=None):
+        self.find(message_id).text = text
+        self.markups[message_id] = reply_markup
+
+    async def do_api_request(self, endpoint, api_kwargs=None):
+        if self.refuse:
+            raise RuntimeError("Bad Request: can't parse rich message")
+        kwargs = dict(api_kwargs or {})
+        if "ephemeral_message_parameters" in kwargs:
+            if not self.ephemeral_replies:
+                raise RuntimeError("Bad Request: ephemeral replies are not allowed here")
+            if "chat_id" not in kwargs:
+                raise RuntimeError("Bad Request: chat_id is required")
+            params = json.loads(kwargs["ephemeral_message_parameters"])
+            self.ephemeral.append((params["callback_query_id"], kwargs["text"]))
+            return True
+        if self.accepts_widgets and endpoint == "sendWidget":
+            message = self._put(kwargs["chat_id"], None, kwargs.get("message_thread_id"))
+            self.widgets[message.message_id] = kwargs
+            return {"message_id": message.message_id}
+        if self.accepts_widgets and endpoint == "answerWidgetQuery":
+            if not self.widget_answers:
+                raise RuntimeError("Bad Request: query is too old")
+            self.answered.append((kwargs["widget_query_id"], kwargs.get("data")))
+            return True
+        if endpoint == "sendRichMessage":
+            message = self._put(kwargs["chat_id"], None, kwargs.get("message_thread_id"))
+        elif endpoint == "editMessageText":
+            message = self.find(kwargs["message_id"])
+            message.text = None
+        else:
+            raise RuntimeError(f"Bad Request: method {endpoint} not found")
+        self.rich[message.message_id] = json.loads(kwargs["rich_message"])
+        return {"message_id": message.message_id}
+
+    async def delete_message(self, chat_id, message_id):
+        self.find(message_id).deleted = True
+        return True
+
+    def find(self, message_id: int) -> FakeTelegramMessage:
+        return next(m for m in self.messages if m.message_id == message_id)
+
+    def shown(self) -> list[str | None]:
+        """What each message still up reads as: its text, its rich Markdown or HTML, or
+        its widget's HTML."""
+        out = []
+        for m in self.messages:
+            if m.deleted:
+                continue
+            rich = self.rich.get(m.message_id, {})
+            widget = self.widgets.get(m.message_id, {}).get("html")
+            out.append(
+                m.text if m.text is not None else rich.get("markdown") or rich.get("html") or widget
+            )
+        return out
+
+
+def telegram_tap(data: str, message: FakeTelegramMessage, user_id: int = 7):
+    """The update Telegram delivers when user `user_id` taps a button under `message`."""
+
+    async def answer(*args, **kwargs):
+        return None
+
+    return types.SimpleNamespace(
+        callback_query=types.SimpleNamespace(
+            id=f"tap-{user_id}-{message.message_id}",
+            data=data,
+            message=message,
+            from_user=types.SimpleNamespace(id=user_id, full_name="Test User", username="tester"),
+            answer=answer,
+        )
+    )
+
+
+def widget_tap(data: str, message: FakeTelegramMessage, user_id: int = 7):
+    """The update Telegram delivers when user `user_id` taps a button asking `data` in the
+    widget `message` shows, as PTB 22.8 hands it over: unparsed, in `api_kwargs`."""
+    query = {
+        "id": f"wq-{user_id}-{message.message_id}",
+        "from": {"id": user_id, "is_bot": False, "first_name": "Test", "username": "tester"},
+        "chat": {"id": message.chat.id, "type": message.chat.type},
+        "message_id": message.message_id,
+        "chat_instance": "ci",
+        "type": {"type": "data"},
+        "data": data,
+    }
+    return types.SimpleNamespace(api_kwargs={"widget_query": query})
+
+
+class FakeGateway:
+    def __init__(self, reply="run reply", hang=False, folders=None, permissions=None):
+        self.sent, self.cancelled, self.deleted = [], [], []
+        self._reply, self._hang = reply, hang
+        self._gate = asyncio.Event()
+        self.folders = folders  # None unless a workdir-grant test wires one in
+        self.permissions = permissions  # None unless a task-scoped-rules test wires one in
+
+    async def send_message(
+        self, text, chat_id="default", asker=None, surface="", llm_config_id=None, **kw
+    ):
+        self.sent.append(
+            {"text": text, "chat_id": chat_id, "surface": surface, "model": llm_config_id}
+        )
+        if self._hang:
+            await self._gate.wait()
+            return ""  # a user-stopped turn returns "" (TurnCancelled path)
+        return self._reply
+
+    async def cancel_turn(self, chat_id, reason="Stopped"):
+        self.cancelled.append(chat_id)
+        self._gate.set()
+        return True
+
+    async def delete_chat(self, chat_id):
+        self.deleted.append(chat_id)
+        return True

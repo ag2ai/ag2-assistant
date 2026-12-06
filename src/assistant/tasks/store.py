@@ -9,6 +9,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ag2.knowledge import SqliteKnowledgeStore
 
@@ -98,8 +99,10 @@ class TaskStore:
     async def delete_task(self, task_id: str) -> None:
         await self._store.delete(f"{_TASKS}{task_id}.json")
 
-    async def list_tasks(self) -> list[Task]:
-        tasks = await self._read_all(_TASKS, Task)
+    async def list_tasks(self, *, strict: bool = False) -> list[Task]:
+        """Every task, newest first. A record that cannot be read or decoded is skipped,
+        or with ``strict`` raises, for a caller that must not treat a partial list as whole."""
+        tasks = await self._read_all(_TASKS, Task, strict=strict)
         tasks.sort(key=lambda t: t.created_at, reverse=True)
         return tasks
 
@@ -114,9 +117,11 @@ class TaskStore:
                 continue
             path = _TASKS + entry
             try:
-                data = json.loads(await self._store.read(path))
+                data = await self._read_json(path)
             except Exception:
                 continue  # corrupt records are _read_all's problem, not the migration's
+            if data is None:
+                continue
             if "workdir" not in data and "workdir_access" not in data:
                 continue
             wd = data.pop("workdir", None)
@@ -144,9 +149,11 @@ class TaskStore:
                 continue
             path = _TASKS + entry
             try:
-                data = json.loads(await self._store.read(path))
+                data = await self._read_json(path)
             except Exception:
                 continue  # corrupt records are _read_all's problem, not the migration's
+            if data is None:
+                continue
             if "recall_depth" in data:
                 continue
             cron = (data.get("schedule") or {}).get("kind") == ScheduleKind.CRON
@@ -164,9 +171,11 @@ class TaskStore:
                 continue
             path = _TASKS + entry
             try:
-                data = json.loads(await self._store.read(path))
+                data = await self._read_json(path)
             except Exception:
                 continue  # corrupt records are _read_all's problem, not the migration's
+            if data is None:
+                continue
             cid = by_platform.get(data.get("origin_channel") or "")
             if cid is None:
                 continue
@@ -258,21 +267,35 @@ class TaskStore:
 
     # ---- shared readers ----
 
+    async def _read_json(self, path: str) -> Any:
+        """The JSON document at ``path``, or None when no record is there."""
+        raw = await self._store.read(path)
+        return None if raw is None else json.loads(raw)
+
     async def _read(self, path: str, cls, doc_id: str):
         if not await self._store.exists(path):
             return None
         try:
-            return cls.from_dict(json.loads(await self._store.read(path)))
+            data = await self._read_json(path)
+            return None if data is None else cls.from_dict(data)
         except Exception as exc:
             raise TaskStoreCorruptionError(doc_id, path, exc) from exc
 
-    async def _read_all(self, prefix: str, cls) -> list:
+    async def _read_all(self, prefix: str, cls, *, strict: bool = False) -> list:
         out = []
         for entry in await self._store.list(prefix):
             if not entry.endswith(".json"):
                 continue
             try:
-                out.append(cls.from_dict(json.loads(await self._store.read(prefix + entry))))
+                raw = await self._store.read(prefix + entry)
+                if raw is None:
+                    continue  # listed, then deleted: not a record
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError(f"record {entry} is not an object")
+                out.append(cls.from_dict(data))
             except Exception:
+                if strict:
+                    raise
                 logger.exception("skipping corrupt record %s", entry)
         return out

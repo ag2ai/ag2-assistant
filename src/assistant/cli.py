@@ -19,10 +19,11 @@ from assistant.codex_auth import (
     generate_pkce,
 )
 from assistant.config import Config, load_config, tz_unset_in_container
+from assistant.config_migrations import migrate_anthropic_sampling
 from assistant.connections import ConnectionStore
 from assistant.folders import DuplicatePath, FolderStore
 from assistant.gateway.app import create_app
-from assistant.gateway.core import Gateway, build_gateway
+from assistant.gateway.core import EmptyTurn, Gateway, build_gateway
 from assistant.gateway.profile_manager import (
     ArchivedProfile,
     ProfileManager,
@@ -37,6 +38,7 @@ from assistant.paths import Paths
 from assistant.permissions import PermissionStore, command_rule, parse_command_rule
 from assistant.profiles import ProfileRegistry
 from assistant.secrets import SecretStore
+from assistant.system_tools import CHAT_ORIGIN
 
 # oauthlib treats a scope superset returned by Google as an error ("Scope has
 # changed"); a broader grant back is not a failure. Set here, at the entry point —
@@ -50,8 +52,10 @@ app = typer.Typer(
 
 
 def default_paths() -> Paths:
-    """This install's on-disk layout. The one environment read in the package."""
-    return Paths.from_env(os.environ, Path.home())
+    """Resolve this install's layout and adopt persisted provider settings."""
+    paths = Paths.from_env(os.environ, Path.home())
+    migrate_anthropic_sampling(paths.config_yaml)
+    return paths
 
 
 @app.callback()
@@ -127,8 +131,8 @@ def agent(
     ),
     sandbox: str | None = typer.Option(
         None,
-        help="Execution sandbox: 'local' (host, approval-gated) or 'docker' "
-        "(isolated container, no prompts). Overrides AG2ASSISTANT_SANDBOX.",
+        help="Execution sandbox: 'local' (host, approval-gated), 'docker' (isolated "
+        "container) or 'jailed' (Landlock, Linux 6.12+). Overrides AG2ASSISTANT_SANDBOX.",
     ),
     profile: str | None = typer.Option(
         None, "--profile", "-p", help="Profile id to run in (default: the active default)."
@@ -198,7 +202,8 @@ def chat(
         True, help="Enable desktop permission/HITL prompts (browser popup)."
     ),
     sandbox: str | None = typer.Option(
-        None, help="Execution sandbox: 'local' or 'docker'. Overrides AG2ASSISTANT_SANDBOX."
+        None,
+        help="Execution sandbox: 'local', 'docker' or 'jailed'. Overrides AG2ASSISTANT_SANDBOX.",
     ),
     profile: str | None = typer.Option(
         None, "--profile", "-p", help="Profile id to chat in (default: the active default)."
@@ -238,7 +243,10 @@ def chat(
                     break
                 if not user.strip():
                     continue
-                reply = await gateway.send_message(user, chat_id="cli-chat", asker=asker)
+                try:
+                    reply = await gateway.send_message(user, chat_id="cli-chat", asker=asker)
+                except EmptyTurn as exc:
+                    reply = str(exc)
                 typer.echo(f"ag2-assistant> {reply}\n")
         finally:
             if asker is not None:
@@ -362,7 +370,7 @@ def acp_serve(
         token = token or ""
         try:
             pid, _, _ = resolve_active_profile(profile, paths=default_paths(), env=os.environ)
-        except (UnknownProfile, ArchivedProfile):
+        except UnknownProfile, ArchivedProfile:
             pid = None
         if pid is not None:
             ensure_acp_connection(ConnectionStore(default_paths()), pid, port, token=token)
@@ -782,10 +790,13 @@ class _CliDirectory:
         return self._gateway if pid == CLI_PROFILE.id else None
 
     async def notify_channel(self, connection: str, chat_id: str, text: str) -> None:
-        """Push into a chat on the one Connection this command runs as. An outcome
-        whose origin is another Connection has no adapter here, and is dropped rather
-        than delivered down the wrong one."""
-        if connection == self._connection:
+        """Push into a chat on the one Connection this command runs as, or back into
+        the Chat the task was created from. An outcome whose origin is another
+        Connection has no adapter here, and is dropped rather than delivered down the
+        wrong one."""
+        if connection == CHAT_ORIGIN:
+            await self._gateway.send_message(text, chat_id=chat_id)
+        elif connection == self._connection:
             await self._channel.notify(chat_id, text)
 
     async def ask_channel(self, connection: str, chat_id: str, inquiry: str, question) -> None:
@@ -868,7 +879,8 @@ def run(
     memory: bool = typer.Option(True, help="Enable persistent user-profile memory."),
     rest: bool = typer.Option(True, help="Also serve the REST/WebSocket API."),
     sandbox: str | None = typer.Option(
-        None, help="Execution sandbox: 'local' or 'docker'. Overrides AG2ASSISTANT_SANDBOX."
+        None,
+        help="Execution sandbox: 'local', 'docker' or 'jailed'. Overrides AG2ASSISTANT_SANDBOX.",
     ),
     data_dir: str | None = typer.Option(
         None, "--data-dir", help="Override the install root (same as the top-level --data-dir)."

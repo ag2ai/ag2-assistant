@@ -5,25 +5,39 @@ renders the outcome that comes back. Every decision about what a message means
 lives here; adapters keep only platform concerns.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
-from ag2.events import ToolCallsEvent
+from ag2.a2ui.incoming import A2UIIncomingAction
+from ag2.events import ModelMessageChunk, TextInput, ToolCallsEvent
 
 from assistant import connections
 from assistant import pairing as pairing_mod
+from assistant.a2ui_click import submit_click
+from assistant.activity import Activity
 from assistant.channels.base import InboundMessage, should_respond
+from assistant.events import A2UISurface
 from assistant.observability import log_suppressed
 from assistant.pairing import PairingStore
 from assistant.paths import Paths
 from assistant.peers import Peer, PeerStore
+from assistant.transcription import transcribe_audio
+from assistant.workspace import write_upload
 
 if TYPE_CHECKING:
+    from openai import AsyncOpenAI
+
     from assistant.gateway.core import Gateway  # type-only (runtime import would cycle)
 
 # A bare attachment carries no words, so the model is given a prompt for it.
 ATTACHMENT_ONLY_PROMPT = "Here is a file I'm sharing with you."
+
+# Told to the agent when a message's files were saved in the workspace.
+FILES_SAVED = (
+    "The user attached file(s), saved in the workspace at: {paths}. To read an "
+    "uploaded document, read_file that path."
+)
 
 # Said for a bare attachment whose download brought nothing back.
 ATTACHMENT_UNREADABLE = "I sent you a file, but it could not be read."
@@ -412,6 +426,51 @@ class ToolTrace:
             log_suppressed("channel tool trace", exc)
 
 
+class SurfaceCollector:
+    """Keeps the A2UI surfaces one turn drew, each as a client would be sent it."""
+
+    def __init__(self, gateway) -> None:
+        self._gateway = gateway
+        self.surfaces: list[A2UISurface] = []
+
+    async def __call__(self, event) -> None:
+        if isinstance(event, A2UISurface):
+            self.surfaces.append(self._gateway.drawn(event))
+
+
+def fan_out(*handlers):
+    """One event callback that hands each event to every handler given, or None."""
+    live = [handler for handler in handlers if handler is not None]
+    if not live:
+        return None
+
+    async def each(event) -> None:
+        for handler in live:
+            await handler(event)
+
+    return each
+
+
+class TextStream:
+    """Accumulates the model message being written and gives the adapter's ``show`` the
+    text so far. Best-effort: text the adapter cannot show never fails a turn."""
+
+    def __init__(self, show) -> None:
+        self._show = show
+        self._text = ""
+
+    async def __call__(self, event) -> None:
+        """Take a streamed chunk, or the ``ModelResponse`` that ends the message."""
+        if not isinstance(event, ModelMessageChunk):
+            self._text = ""
+            return
+        self._text += event.content
+        try:
+            await self._show(self._text)
+        except Exception as exc:
+            log_suppressed("channel text stream", exc)
+
+
 def peer_key(connection: str, chat_id: str) -> str:
     """How a Peer is named when a turn records which conversation wrote it."""
     return f"{connection}:{chat_id}"
@@ -427,9 +486,20 @@ def already_in(name: str) -> str:
 
 @dataclass(frozen=True)
 class Reply:
-    """Text to send back to the conversation the message came from."""
+    """Text to send back to the conversation the message came from, and the Card
+    surfaces its turn drew (only for an adapter that asked for them)."""
 
     text: str
+    surfaces: tuple[A2UISurface, ...] = ()
+    chat: str = ""  # the Chat its surfaces were drawn in
+
+
+@dataclass(frozen=True)
+class Redraw:
+    """A Card's data model a server action replaced; the adapter redraws that card."""
+
+    surface_id: str
+    data: dict
 
 
 @dataclass(frozen=True)
@@ -465,7 +535,7 @@ class Nothing:
     """No response at all — the adapter stays silent."""
 
 
-Outcome = Reply | Choose | Refuse | Ack | Nothing
+Outcome = Reply | Choose | Refuse | Ack | Nothing | Redraw
 
 NOTHING = Nothing()
 
@@ -527,10 +597,25 @@ class ChannelRouter:
     message runs on is resolved when the message arrives, not captured at start.
     """
 
-    def __init__(self, directory: ProfileDirectory, paths: Paths) -> None:
+    def __init__(
+        self,
+        directory: ProfileDirectory,
+        paths: Paths,
+        *,
+        transcribe_client: "AsyncOpenAI | None" = None,
+        activity: Activity | None = None,
+    ) -> None:
         self._directory = directory
+        self._transcribe_client = transcribe_client
+        self._activity = activity or Activity()
         self._peers = PeerStore(paths)
         self._pairing = PairingStore(paths)
+
+    def hold(self):
+        """Hold ``work`` for one inbound message: an adapter wraps everything from the
+        attachment download to the delivered reply in it, so a sleep host never stops
+        the process while an answer is still on its way to the platform."""
+        return self._activity.track("channel")
 
     def accepts(self, inbound: InboundMessage) -> bool:
         """Whether this message runs a turn — an adapter's gate for showing platform
@@ -547,7 +632,7 @@ class ChannelRouter:
             return False
         chat = self._attached_chat(inbound)
         runtime = self._runtime(inbound)
-        return chat is not None and isinstance(runtime, tuple) and runtime[1].is_running(chat)
+        return chat is not None and isinstance(runtime, tuple) and runtime[1].can_feed_message(chat)
 
     # ---- who may be served (ADR 0021) ----
 
@@ -1046,11 +1131,13 @@ class ChannelRouter:
         *,
         asker=None,
         attachments: list | None = None,
+        files: list[tuple[str, bytes]] | None = None,
         progress=None,
+        stream=None,
+        cards: bool = False,
     ) -> Outcome:
-        """Run ``inbound`` and return what the adapter should render. ``progress`` is an
-        optional async ``(text, *, final) -> None`` given this turn's Tool trace as it
-        grows and once more when it ends; an adapter passing none gets today's turn."""
+        """Run ``inbound`` and return what the adapter should render; ``progress``,
+        ``stream`` and ``cards`` opt into the Tool trace, streamed text and drawn Cards."""
         if not should_respond(inbound):
             return NOTHING
         if not self.paired(inbound):
@@ -1072,6 +1159,20 @@ class ChannelRouter:
         chat_model = self._peers.take_pending_model(inbound.connection, inbound.chat_id)
         chat_id = self._chat_for(inbound)
 
+        if attachments:
+            attachments = await transcribe_audio(
+                attachments,
+                api_key=gateway.config.secret_env.get("OPENAI_API_KEY", ""),
+                client=self._transcribe_client,
+            )
+
+        if files:
+            saved = [write_upload(gateway.config.workspace_dir, n, d) for n, d in files]
+            attachments = [
+                *(attachments or []),
+                TextInput(FILES_SAVED.format(paths=", ".join(saved))),
+            ]
+
         text = inbound.text
         if not text.strip() and inbound.has_attachment:
             # A wordless file speaks for itself, or says it arrived unreadable.
@@ -1083,6 +1184,7 @@ class ChannelRouter:
             return Ack()
 
         trace = ToolTrace(progress)
+        drawn = SurfaceCollector(gateway) if cards else None
         try:
             reply = await gateway.send_message(
                 text,
@@ -1091,9 +1193,10 @@ class ChannelRouter:
                 asker=asker,
                 attachments=attachments or [],
                 origin=peer_key(inbound.connection, inbound.chat_id),
-                # Wired only for an adapter that asked to trace; the rest run the
-                # unforwarded path.
-                on_event=trace if progress is not None else None,
+                # Wired only for an adapter that asked to trace or for cards; the rest
+                # run the unforwarded path.
+                on_event=fan_out(trace if progress is not None else None, drawn),
+                on_text=TextStream(stream) if stream is not None else None,
             )
         except Exception as exc:  # surface failures to the user
             return Reply(f"Sorry, something went wrong: {exc}")
@@ -1103,4 +1206,30 @@ class ChannelRouter:
             await trace.settle()
         # A stopped turn comes back with nothing to say; say nothing rather than an
         # empty reply, so the adapter drops the placeholder instead of leaving it.
+        surfaces = tuple(drawn.surfaces) if drawn is not None else ()
+        if surfaces:
+            return Reply(reply, surfaces, chat_id)
         return Reply(reply) if reply else NOTHING
+
+    async def surfaces(self, inbound: InboundMessage) -> tuple[str, dict[str, A2UISurface]]:
+        """This Peer's Chat and the A2UI surfaces it holds, by id, over their latest data."""
+        if not self.paired(inbound):
+            return "", {}
+        runtime = self._runtime(inbound)
+        if not isinstance(runtime, tuple):
+            return "", {}
+        chat = self._chat_for(inbound)
+        return chat, await runtime[1].chat_surfaces(chat)
+
+    async def act(self, inbound: InboundMessage, click: A2UIIncomingAction, **turn) -> Outcome:
+        """Apply a tapped A2UI action from this Peer to its Chat: a server action runs
+        in place, any other becomes a Turn run as ``handle`` runs one (``turn`` kwargs)."""
+        if not self.paired(inbound):
+            return NOTHING
+        runtime = self._runtime(inbound)
+        if not isinstance(runtime, tuple):
+            return runtime
+        outcome = await submit_click(runtime[1], self._chat_for(inbound), click)
+        if outcome.turn_text is not None:
+            return await self.handle(replace(inbound, text=outcome.turn_text), **turn)
+        return Redraw(click.surface_id, outcome.data) if outcome.data is not None else NOTHING

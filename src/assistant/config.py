@@ -14,7 +14,7 @@ process environment. A Config's path fields have no defaults — build one with
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, model_validator
@@ -149,6 +149,16 @@ class GatewayConfig(BaseModel):
     # Wall-clock limit for one chat turn, including clarification waits, model calls,
     # and tool execution. Long-running work belongs in a background task instead.
     reply_timeout_s: float = 600.0
+    # Name a chat with one LLM call after its first exchange (env: AG2ASSISTANT_CHAT_TITLES).
+    chat_titles: bool = True
+    # Emit a TurnSummarized event after each successful chat turn, from one cheap-model call
+    # (env: AG2ASSISTANT_TURN_SUMMARIES).
+    turn_summaries: bool = False
+    # Wall-clock limit for one turn summary call.
+    turn_summary_timeout_s: float = Field(default=30, gt=0)
+    # Chats whose event streams stay in memory while idle; task runs never take a slot
+    # (env: AG2ASSISTANT_CHAT_CACHE_SIZE).
+    chat_cache_size: int = Field(default=16, ge=0)
 
 
 class ToolsConfig(BaseModel):
@@ -156,23 +166,50 @@ class ToolsConfig(BaseModel):
 
     # "local" = subprocess on the host (command-filtered + approval-gated).
     # "docker" = isolated container with no host FS access (approval dropped).
+    # "jailed" = Landlock-confined host subprocess, Linux 6.12+ (approval dropped).
+    # Any other value offers no code or shell tool.
     sandbox: str = "local"
     preview_browser: str = ""
     docker_image: str = "python:3.12-slim"
     # "bridge" allows outbound network (pip, fetches); "none" is strictest.
     docker_network: str = "bridge"
+    # Remove the tools that only work in the native app (env: AG2ASSISTANT_DISABLE_NATIVE_TOOLS).
+    disable_native: bool = False
+    # Let web_fetch reach loopback, private and link-local hosts
+    # (env: AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE).
+    web_fetch_allow_private: bool = False
+    # Allow jailed TCP and UDP egress (env: AG2ASSISTANT_SANDBOX_ALLOW_NET).
+    sandbox_allow_net: bool = False
+
+
+SharedMemory = Literal["read_write", "read", "off"]
 
 
 class MemoryConfig(BaseModel):
     """Configuration for the passive user-profile memory."""
 
+    # This profile's use of the shared root/user.db: write and read, read only, or neither.
+    shared: SharedMemory = "read_write"
+
     # Distil the profile every N conversation turns (an LLM call each time).
     aggregate_every_n_turns: int = 4
+    # Wall-clock limit for one background profile update.
+    aggregate_timeout_s: float = Field(default=120, gt=0)
+    # Longest text one tool result adds to a profile update.
+    aggregate_tool_result_chars: int = Field(default=1_000, gt=0)
     # Budget the estimated full model input; zero disables new compaction.
     compact_max_tokens: int = 50_000
     compact_max_calls: int = Field(default=8, gt=0)
     compact_timeout_s: float = Field(default=60, gt=0)
     compact_summary_max_tokens: int = Field(default=2_000, gt=0)
+    # Seconds idle before old tool results are stubbed in the model's view; zero is off.
+    stub_tool_results_after_idle_s: float = Field(default=0, ge=0)
+    # Newest tool-result characters kept whole; older results are stubbed.
+    stub_keep_result_chars: int = Field(default=30_000, ge=0)
+    # Results shorter than this are never stubbed.
+    stub_min_result_chars: int = Field(default=300, ge=0)
+    # Tools whose results are never stubbed.
+    stub_exclude_tools: list[str] = Field(default_factory=list)
 
 
 # The Config sections a profile's config.yaml may overlay. Settings keys in the same
@@ -250,9 +287,9 @@ class Config(BaseModel):
     tz_unset_in_container: bool = False
 
     @classmethod
-    def for_paths(cls, paths: Paths, **overrides) -> "Config":
+    def for_paths(cls, paths: Paths, **overrides: Any) -> "Config":
         """A Config whose layout comes from ``paths``, every other field defaulted."""
-        base = {
+        base: dict[str, Any] = {
             "paths": paths,
             "root_dir": paths.root,
             "data_dir": paths.root,
@@ -336,6 +373,15 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.llm.auth_mode = v.strip().lower()
     if v := get("AG2ASSISTANT_STREAMING"):
         cfg.llm.streaming = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := get("AG2ASSISTANT_CHAT_TITLES"):
+        cfg.gateway.chat_titles = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := get("AG2ASSISTANT_TURN_SUMMARIES"):
+        cfg.gateway.turn_summaries = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := get("AG2ASSISTANT_CHAT_CACHE_SIZE"):
+        try:
+            cfg.gateway.chat_cache_size = max(0, int(v))
+        except ValueError:
+            pass
     if v := get("AG2ASSISTANT_AGGREGATE_MODEL"):
         cfg.llm.aggregate_model = v
     if v := get("AG2ASSISTANT_LLM_TIMEOUT"):
@@ -366,16 +412,34 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
         except ValueError:
             pass
     if v := get("AG2ASSISTANT_SANDBOX"):
-        cfg.tools.sandbox = v
+        cfg.tools.sandbox = v.strip().lower()
     if v := get("AG2ASSISTANT_DOCKER_IMAGE"):
         cfg.tools.docker_image = v
     if v := get("AG2ASSISTANT_DOCKER_NETWORK"):
         cfg.tools.docker_network = v
+    if v := get("AG2ASSISTANT_DISABLE_NATIVE_TOOLS"):
+        cfg.tools.disable_native = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := get("AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE"):
+        cfg.tools.web_fetch_allow_private = v.strip().lower() not in {"0", "false", "no", "off"}
+    if (v := get("AG2ASSISTANT_SANDBOX_ALLOW_NET")) is not None:
+        cfg.tools.sandbox_allow_net = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := get("AG2ASSISTANT_AGGREGATE_EVERY_N"):
         try:
             cfg.memory.aggregate_every_n_turns = int(v)
         except ValueError:
             pass
+    for env_name, field_name, cast in (
+        ("AG2ASSISTANT_TRIM_IDLE_SECONDS", "stub_tool_results_after_idle_s", float),
+        ("AG2ASSISTANT_TRIM_KEEP_CHARS", "stub_keep_result_chars", int),
+        ("AG2ASSISTANT_TRIM_MIN_CHARS", "stub_min_result_chars", int),
+    ):
+        if v := get(env_name):
+            try:
+                setattr(cfg.memory, field_name, cast(v))
+            except ValueError:
+                pass
+    if v := get("AG2ASSISTANT_TRIM_EXCLUDE_TOOLS"):
+        cfg.memory.stub_exclude_tools = [name.strip() for name in v.split(",") if name.strip()]
     if v := get("AG2ASSISTANT_COMPACT_MAX_TOKENS"):
         try:
             cfg.memory.compact_max_tokens = int(v)

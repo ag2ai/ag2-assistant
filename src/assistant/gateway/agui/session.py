@@ -5,7 +5,7 @@ import contextlib
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ag2.events import BaseEvent
@@ -22,7 +22,7 @@ from ag_ui.core import (
     TextPart,
 )
 
-from assistant.events import Attachment, InquiryRaised
+from assistant.events import Attachment, InquiryRaised, TurnCancelled, TurnFailed, TurnStarted
 from assistant.gateway.agui.projection import Projector
 from assistant.gateway.history import event_cursor
 from assistant.gateway.wire import as_drawn
@@ -42,6 +42,7 @@ class TurnRequest:
     surface: str = ""
     uploads: tuple[tuple[str, str], ...] = ()
     chat_model: str = ""
+    request_id: str = ""
 
 
 def user_text(body: RunAgentInput) -> str:
@@ -91,9 +92,16 @@ class ChatListener:
         self._sub: Any = None
         self.projector = Projector()
         self.written: list[Event] = []
+        self.error: str | None = None
 
     def feed(self, event: BaseEvent) -> list[Event]:
         """The AG-UI events ``event`` becomes, with Cards expanded as a client draws them."""
+        if isinstance(event, TurnStarted):
+            self.error = None
+        elif isinstance(event, TurnFailed):
+            self.error = event.error
+        elif isinstance(event, TurnCancelled):
+            self.error = event.reason
         return self.projector.feed(
             as_drawn(event, self._gateway.catalog, self._gateway.card_sources)
         )
@@ -154,6 +162,7 @@ class ChatRuns:
             surface=request.surface,
             attachment_names=tuple(name for _, name in request.uploads),
             chat_model=request.chat_model,
+            request_id=request.request_id,
         )
 
     def start(self, gateway: Any, chat_id: str, request: TurnRequest) -> asyncio.Task:
@@ -181,50 +190,59 @@ class ChatRuns:
         answer: Callable[[ResumeEntry], Any],
     ) -> AsyncIterator[Event]:
         """One AG-UI run: a new Turn from ``request``, or the running one after ``resume``."""
-        run_id = body.run_id or uuid.uuid4().hex
-        async with ChatListener(gateway, chat_id) as listener:
-            yield started(chat_id, run_id)
-            turn: asyncio.Task | None = None
-            if body.resume:
-                for out in listener.written:
-                    yield out
-                for entry in body.resume:
-                    await answer(entry)
-            elif request is not None:
-                turn = self.start(gateway, chat_id, request)
-            while True:
-                event = await listener.next()
-                if event is None:
-                    idle = turn.done() if turn is not None else not gateway.is_running(chat_id)
-                    if idle:
-                        break
-                    continue
-                if isinstance(event, InquiryRaised):
-                    for out in listener.projector.close():
+        # The turn's own hold ends when it answers, but this response is still being
+        # streamed; hold work until the client has the terminal event (or hangs up).
+        hold = getattr(gateway, "track", None)
+        with hold("agui") if hold is not None else contextlib.nullcontext():
+            run_id = body.run_id or uuid.uuid4().hex
+            async with ChatListener(gateway, chat_id) as listener:
+                yield started(chat_id, run_id)
+                turn: asyncio.Task | None = None
+                if body.resume:
+                    for out in listener.written:
                         yield out
-                    yield RunFinishedEvent(
-                        thread_id=chat_id,
-                        run_id=run_id,
-                        outcome=RunFinishedInterruptOutcome(interrupts=[interrupt_of(event)]),
-                    )
-                    return
-                for out in listener.feed(event):
+                    for entry in body.resume:
+                        await answer(entry)
+                elif request is not None:
+                    listener.error = None
+                    turn = self.start(gateway, chat_id, replace(request, request_id=run_id))
+                while True:
+                    event = await listener.next()
+                    if event is None:
+                        idle = turn.done() if turn is not None else not gateway.is_running(chat_id)
+                        if idle:
+                            break
+                        continue
+                    if isinstance(event, InquiryRaised):
+                        for out in listener.projector.close():
+                            yield out
+                        yield RunFinishedEvent(
+                            thread_id=chat_id,
+                            run_id=run_id,
+                            outcome=RunFinishedInterruptOutcome(interrupts=[interrupt_of(event)]),
+                        )
+                        return
+                    for out in listener.feed(event):
+                        yield out
+                while (event := await listener.next(0)) is not None:
+                    for out in listener.feed(event):
+                        yield out
+                for out in listener.projector.close():
                     yield out
-            while (event := await listener.next(0)) is not None:
-                for out in listener.feed(event):
-                    yield out
-            for out in listener.projector.close():
-                yield out
-            if turn is not None and not turn.cancelled() and (error := turn.exception()):
-                yield RunErrorEvent(message=str(error) or repr(error))
-            else:
-                yield finished(chat_id, run_id)
+                if turn is not None and not turn.cancelled() and (error := turn.exception()):
+                    yield RunErrorEvent(message=str(error) or repr(error))
+                elif listener.error is not None:
+                    yield RunErrorEvent(message=listener.error)
+                elif turn is not None and turn.cancelled():
+                    yield RunErrorEvent(message="Turn cancelled")
+                else:
+                    yield finished(chat_id, run_id)
 
     async def watch(
         self, gateway: Any, chat_id: str, stop: asyncio.Event | None = None
     ) -> AsyncIterator[Event]:
-        """Events on a Chat outside any run, with each server-started Turn framed as a run.
-        Ends once ``stop`` is set."""
+        """Events on a Chat outside any run, with each server-started Turn framed as a run;
+        events while no Turn is running go out unframed. Ends once ``stop`` is set."""
         async with ChatListener(gateway, chat_id) as listener:
             run_id: str | None = None
             if gateway.is_running(chat_id):
@@ -238,11 +256,14 @@ class ChatRuns:
                     if run_id is not None and not gateway.is_running(chat_id):
                         for out in listener.projector.close():
                             yield out
-                        yield finished(chat_id, run_id)
+                        if listener.error is not None:
+                            yield RunErrorEvent(message=listener.error)
+                        else:
+                            yield finished(chat_id, run_id)
                         run_id = None
                     continue
                 projected = listener.feed(event)
-                if projected and run_id is None:
+                if projected and run_id is None and gateway.is_running(chat_id):
                     run_id = uuid.uuid4().hex
                     yield started(chat_id, run_id)
                 for item in projected:

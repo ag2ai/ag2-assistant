@@ -22,12 +22,16 @@ import socket
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 
+from ag2.plugin import Plugin
+
 from assistant import channels, profiles
 from assistant.acp.approvals import install_owner_side_approvals
 from assistant.acp.auth import choose_auth
 from assistant.acp.chats import ChatBackedStorage
 from assistant.acp.outbound import Outbound
+from assistant.activity import Activity
 from assistant.config import Config, load_config, resolve_config
+from assistant.config_migrations import migrate_anthropic_sampling
 from assistant.connections import ConnectionStore
 from assistant.gateway.core import Gateway, build_gateway
 from assistant.gateway.tasks_service import TaskService
@@ -35,6 +39,7 @@ from assistant.hitl import DesktopAsker, HitlServer
 from assistant.observability import log_suppressed, profile_logger, setup_logging
 from assistant.paths import Paths
 from assistant.profiles import ProfileMeta, ProfileRegistry
+from assistant.system_tools import CHAT_ORIGIN
 
 # Host manager-supervised ACP listeners bind. Loopback-only: unlike standalone
 # ``acp-serve``, nothing here lets an operator choose a non-loopback interface.
@@ -72,10 +77,11 @@ def config_factory(
     """
 
     def resolve() -> Config:
-        cfg = resolve_config(env or {}, paths)
         meta = ProfileRegistry(paths).get_profile(pid)
         if meta is None:
             raise UnknownProfile(pid)
+        migrate_anthropic_sampling(paths.profile_dir(pid) / "config.yaml")
+        cfg = resolve_config(env or {}, paths)
         return cfg.with_profile(meta, env=env)
 
     return resolve
@@ -117,28 +123,42 @@ class ProfileRuntime:
         env: Mapping[str, str] | None = None,
         memory: bool = True,
         persist: bool = True,
+        task_outcome: Callable | None = None,
         notifier: Callable | None = None,
         mirror: Callable | None = None,
         questions=None,
         agent_factory: Callable | None = None,
+        stream_observers: Iterable[Callable] = (),
         title_factory: Callable | None = None,
         summary_factory: Callable | None = None,
+        turn_summary_factory: Callable | None = None,
         model_factory: Callable | None = None,
         environment_factory: Callable | None = None,
+        plugins: Iterable[Plugin] = (),
+        activity: Activity | None = None,
+        voice_factory: Callable | None = None,
+        local_timed_tasks: bool = True,
     ) -> None:
         self.meta = meta
         self.paths = paths
+        self._activity = activity
+        self._voice_factory = voice_factory
+        self._local_timed_tasks = local_timed_tasks
         self._registry = ProfileRegistry(paths)
         self._env = env
         self._memory = memory
         self._persist = persist
+        self._task_outcome = task_outcome
         # Collaborators the gateway builds rather than imports: the turn agent and the
         # two cheap-model helpers (chat titles, run summaries). None means production.
         self._agent_factory = agent_factory
+        self._stream_observers = tuple(stream_observers)
         self._title_factory = title_factory
         self._summary_factory = summary_factory
+        self._turn_summary_factory = turn_summary_factory
         self._model_factory = model_factory
         self._environment_factory = environment_factory
+        self._plugins = tuple(plugins)  # AG2 plugins added to every turn of every profile
         self._config: Config | None = None
         self.gateway: Gateway | None = None
         self.tasks: TaskService | None = None
@@ -210,11 +230,25 @@ class ProfileRuntime:
 
     async def notify_channel(self, connection: str, chat_id: str, text: str) -> None:
         """Push a message to a chat on a Connection — the task service delivers run
-        outcomes through here. The Channel is install-level, so the push is handed to
-        the notifier this runtime was built with."""
+        outcomes through here. A CHAT_ORIGIN outcome goes back into this runtime's own
+        Chat; any other Channel is install-level, so the push is handed to the notifier
+        this runtime was built with."""
+        if connection == CHAT_ORIGIN:
+            await self.push_into_chat(chat_id, text)
+            return
         if self._notifier is None:
             raise RuntimeError(f"connection {connection!r} is not reachable from this runtime")
         await self._notifier(connection, chat_id, text)
+
+    async def push_into_chat(self, chat_id: str, text: str) -> str:
+        """A task's outcome lands in the Chat it was created from as a turn of that
+        chat's agent: the agent reads the outcome and answers the owner there, under
+        the same durable inline HITL a message from the owner gets. → the reply."""
+        from assistant.gateway.routes.common import chat_asker  # local: routes import us
+
+        return await self.require_gateway().send_message(
+            text, chat_id=chat_id, asker=chat_asker(self, chat_id)
+        )
 
     async def start(self) -> None:
         """Build the derived config, construct + start gateway and task service the same
@@ -233,10 +267,16 @@ class ProfileRuntime:
             persist=self._persist,
             config_factory=factory,
             agent_factory=self._agent_factory,
+            stream_observers=self._stream_observers,
             title_factory=self._title_factory,
             summary_factory=self._summary_factory,
+            turn_summary_factory=self._turn_summary_factory,
             model_factory=self._model_factory,
             environment_factory=self._environment_factory,
+            plugins=self._plugins,
+            activity=self._activity,
+            voice_factory=self._voice_factory,
+            local_timed_tasks=self._local_timed_tasks,
         )
         await self.gateway.start()
         self.gateway.set_mirror(self._mirror)  # completed turns -> the Attached Peer
@@ -244,6 +284,7 @@ class ProfileRuntime:
         self.tasks.set_emitter(self.gateway.emit_event)  # lifecycle → AG2 stream
         self.tasks.set_gateway(self.gateway)  # turns/stops/stream deletion for runs
         self.tasks.set_notifier(self.notify_channel)  # run outcomes -> the origin channel
+        self.tasks.set_outcome_handler(self._task_outcome)
         await self.tasks.start()  # task tools + scheduler (per-profile lock)
 
     async def close(self) -> None:
@@ -261,6 +302,10 @@ class ProfileRuntime:
             await self.tasks.close()
         if self.gateway is not None:
             await self.gateway.close()
+        if self.tasks is not None:
+            # Every turn that could still have saved a task is cancelled now: what is on
+            # disk is this runtime's last word on its schedule.
+            await self.tasks.refresh_scheduled(final=True)
 
 
 class ProfileManager:
@@ -274,12 +319,19 @@ class ProfileManager:
         env: Mapping[str, str] | None = None,
         memory: bool = True,
         persist: bool = True,
+        task_outcome: Callable | None = None,
         agent_factory: Callable | None = None,
+        stream_observers: Iterable[Callable] = (),
         channel_factory: Callable | None = None,
         title_factory: Callable | None = None,
         summary_factory: Callable | None = None,
+        turn_summary_factory: Callable | None = None,
         model_factory: Callable | None = None,
         environment_factory: Callable | None = None,
+        plugins: Iterable[Plugin] = (),
+        activity: Activity | None = None,
+        voice_factory: Callable | None = None,
+        local_timed_tasks: bool = True,
     ) -> None:
         # Install-level layout + config; the pair always agrees. Given neither, both come
         # from the entry-point boundary so ``serve`` needs no wiring; given ``paths``, the
@@ -287,20 +339,42 @@ class ProfileManager:
         if config is None:
             config = resolve_config(env or {}, paths) if paths is not None else load_config()
         self.config = config
+        self._local_timed_tasks = local_timed_tasks
         self.paths = paths if paths is not None else config.paths
         # The environment a runtime's config is re-resolved against on reload. The entry
         # point passes os.environ; anything else stays with the config.yaml layer only.
         self._env = env
         self._registry = ProfileRegistry(self.paths)
         self._connections = ConnectionStore(self.paths, env)
+        # One install-wide tally of open work, shared by every profile's gateway and
+        # task service; AG2ASSISTANT_ACTIVITY_FILE mirrors it to disk for a host.
+        self.activity = activity or Activity(
+            (env or {}).get("AG2ASSISTANT_ACTIVITY_FILE"), initial_hold="startup"
+        )
+        # Held until start() has discovered every profile, read each schedule and
+        # brought the channels and listeners up.
+        self._release_startup = (
+            self.activity.release_initial_hold
+            if activity is None
+            else self.activity.acquire("startup")
+        )
+        self._voice_factory = (
+            voice_factory  # how a voice call's LiveAgent is built; None = production
+        )
         self._memory = memory
         self._persist = persist
+        # A host's async (profile_id, task, text, *, failed, run_id) -> delivered, tried first.
+        self._task_outcome = task_outcome
         self._agent_factory = agent_factory
+        # A host's async (profile_id, chat_id, event) callbacks, told every event on every chat stream.
+        self._stream_observers = tuple(stream_observers)
         self._channel_factory = channel_factory or channels.get_channel
         self._title_factory = title_factory
         self._summary_factory = summary_factory
+        self._turn_summary_factory = turn_summary_factory
         self._model_factory = model_factory
         self._environment_factory = environment_factory
+        self._plugins = tuple(plugins)  # AG2 plugins added to every turn of every profile
         self._runtimes: dict[str, ProfileRuntime] = {}
         # Connection id → the live install-level adapter (ADR 0022). One per registered
         # Connection, so two bots of one platform run side by side.
@@ -329,7 +403,7 @@ class ProfileManager:
         # The one router every adapter is handed. It resolves the profile per inbound
         # message through the directory methods below, so changing a Channel's default
         # profile — or a Peer's own selection — needs no restart.
-        self.router = channels.ChannelRouter(self, self.paths)
+        self.router = channels.ChannelRouter(self, self.paths, activity=self.activity)
 
     # ---- the router's ProfileDirectory (read fresh on every message) ----
 
@@ -371,9 +445,16 @@ class ProfileManager:
         A profile whose boot raises is recorded in ``boot_errors`` and skipped — one
         broken profile must not keep the others (or the server) down.
         """
+        migrate_anthropic_sampling(self.paths.config_yaml)
         setup_logging(self.config)
         self._connections.adopt_peer_senders()
-        for meta in self._registry.list_profiles(include_archived=False):
+        profiles = self._registry.list_profiles(include_archived=False)
+        for meta in profiles:
+            # Until its task service reads the schedule, a profile may hold scheduled
+            # work; one that fails to boot keeps that unknown hold.
+            if self._local_timed_tasks:
+                self.activity.set_scheduled_unknown(meta.id)
+        for meta in profiles:
             try:
                 await self._boot(meta)
             except Exception as exc:
@@ -384,22 +465,38 @@ class ProfileManager:
         for listener in self._connections.list_acp_connections():
             if listener.port is not None:
                 await self.start_acp_listener(listener.connection.id)
+        self._release_startup()  # from here the holds speak for themselves
 
     async def _boot(self, meta: ProfileMeta) -> ProfileRuntime:
+        # Booting is work, and the schedule is unknown until the task service reads it:
+        # restore and create take this path too, not only start().
+        if self._local_timed_tasks:
+            self.activity.set_scheduled_unknown(meta.id)
+        with self.activity.track("boot"):
+            return await self._boot_held(meta)
+
+    async def _boot_held(self, meta: ProfileMeta) -> ProfileRuntime:
         runtime = ProfileRuntime(
             meta,
             self.paths,
             env=self._env,
             memory=self._memory,
             persist=self._persist,
+            task_outcome=partial(self._task_outcome, meta.id) if self._task_outcome else None,
             notifier=partial(self.push_task_outcome, meta.id),
             mirror=self.router.mirror,
             questions=self.router,
             agent_factory=self._agent_factory,
+            stream_observers=[partial(observer, meta.id) for observer in self._stream_observers],
             title_factory=self._title_factory,
             summary_factory=self._summary_factory,
+            turn_summary_factory=self._turn_summary_factory,
             model_factory=self._model_factory,
             environment_factory=self._environment_factory,
+            plugins=self._plugins,
+            activity=self.activity,
+            voice_factory=self._voice_factory,
+            local_timed_tasks=self._local_timed_tasks,
         )
         await runtime.start()
         self.boot_errors.pop(meta.id, None)
@@ -426,7 +523,9 @@ class ProfileManager:
 
     def _outbound(self, connection: str) -> Outbound:
         if connection not in self.acp_outbound:
-            self.acp_outbound[connection] = Outbound(connection, self.paths.root / "acp_outbox")
+            self.acp_outbound[connection] = Outbound(
+                connection, self.paths.root / "acp_outbox", activity=self.activity
+            )
         return self.acp_outbound[connection]
 
     async def push_task_outcome(
@@ -616,6 +715,7 @@ class ProfileManager:
                 connection_id=cid,
                 auth=auth,
                 outbound=outbound,
+                activity=self.activity,
             )
         except asyncio.CancelledError:
             raise
@@ -666,6 +766,7 @@ class ProfileManager:
         self.acp_outbound.clear()
         self.channel_errors.clear()
         self.acp_listener_errors.clear()
+        self.activity.shutdown()  # the last file state is the settled one
 
     def get(self, pid: str) -> ProfileRuntime:
         """Registry-first lookup (§4.1): unknown → UnknownProfile; archived →
@@ -756,6 +857,7 @@ class ProfileManager:
             self._runtimes.pop(pid, None)
 
         self._registry.archive_profile(pid)
+        self.activity.set_scheduled(pid, 0, None)  # also a profile that never booted
 
     async def restore(self, pid: str) -> ProfileRuntime:
         """Un-archive a profile and boot its runtime live (§4.9, ADR 0003).
@@ -778,6 +880,7 @@ class ProfileManager:
             # Roll back the flag so the invariant "unarchived ⟺ running" holds.
             self._registry.archive_profile(pid)
             self._runtimes.pop(pid, None)
+            self.activity.set_scheduled(pid, 0, None)  # archived again: nothing pending
             raise
 
     async def purge(self, pid: str) -> None:

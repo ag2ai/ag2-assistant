@@ -28,6 +28,7 @@ from assistant.config import load_config
 from assistant.gateway.app import create_app
 from assistant.gateway.core import Gateway
 from assistant.gateway.profile_manager import ProfileManager, resolve_active_profile
+from assistant.memory import knowledge_plugin
 from assistant.paths import Paths
 from assistant.profiles import ProfileRegistry
 from tests.support.fakes import (
@@ -38,17 +39,21 @@ from tests.support.fakes import (
 )
 
 
-def compacting_agent(config, knowledge, *, tools=(), **options):
+def compacting_agent(config, knowledge, *, tools=(), trim=None, **options):
     agent = CompactingAgent(
         "chat",
         config=BudgetedModelConfig(config),
-        knowledge=knowledge,
+        plugins=[knowledge_plugin(knowledge), *options.pop("plugins", ())],
         tools=[read_compaction_source, *tools],
         **options,
     )
     agent.insert_middleware(
         Middleware(
-            CheckpointMiddleware, strategy=knowledge.compact, store=knowledge.store, actor="chat"
+            CheckpointMiddleware,
+            strategy=knowledge.compact,
+            store=knowledge.store,
+            actor="chat",
+            trim=trim,
         )
     )
     return agent
@@ -69,15 +74,20 @@ def make_manager(
     paths=None,
     *,
     env=None,
+    task_outcome=None,
     persist=False,
     memory=False,
     agent_factory=None,
     channel_factory=None,
+    stream_observers=(),
     title_factory=None,
     summary_factory=None,
     made=None,
     model_factory=None,
     environment_factory=None,
+    plugins=(),
+    voice_factory=None,
+    local_timed_tasks=True,
 ):
     """A ProfileManager over ``paths`` (or the HOME-isolated layout) whose every
     network-touching collaborator is a fake unless the caller injects its own.
@@ -87,13 +97,18 @@ def make_manager(
         env=env,
         memory=memory,
         persist=persist,
+        task_outcome=task_outcome,
         agent_factory=agent_factory
         or (create_agent if model_factory is not None else fake_agent_factory()),
+        stream_observers=stream_observers,
         model_factory=model_factory,
         environment_factory=environment_factory,
         channel_factory=channel_factory or fake_channel_factory(made),
         title_factory=title_factory or fake_title_factory(),
         summary_factory=summary_factory or fake_summary_factory(),
+        plugins=plugins,
+        voice_factory=voice_factory,
+        local_timed_tasks=local_timed_tasks,
     )
 
 
@@ -109,6 +124,8 @@ def make_profile_app(
     channel_factory=None,
     title_factory=None,
     summary_factory=None,
+    voice_factory=None,
+    local_timed_tasks=True,
     **app_kwargs,
 ):
     """Build a create_app FastAPI app around a ProfileManager with ONE profile.
@@ -134,6 +151,8 @@ def make_profile_app(
         channel_factory=channel_factory,
         title_factory=title_factory,
         summary_factory=summary_factory,
+        voice_factory=voice_factory,
+        local_timed_tasks=local_timed_tasks,
     )
     app = create_app(
         manager,
@@ -186,7 +205,7 @@ def real_gateway(config, **kwargs):
     return Gateway(config, title_factory=fake_title_factory(), **kwargs)
 
 
-def make_acp_agent(paths, pid: str, *, connection_id: str = "acp:test"):
+def make_acp_agent(paths, pid: str, *, connection_id: str = "acp:test", activity=None):
     """Build a chat-tracking ACP agent over a local scripted model."""
     _, config, _ = resolve_active_profile(pid, paths=paths, env={})
     storage = ChatBackedStorage(paths=paths, data_dir=config.data_dir, profile=pid)
@@ -198,6 +217,7 @@ def make_acp_agent(paths, pid: str, *, connection_id: str = "acp:test"):
         sessions=SessionConfig(storage=storage, retain_history=True),
         chat_storage=storage,
         connection_id=connection_id,
+        activity=activity,
     )
     return served, storage, config
 
