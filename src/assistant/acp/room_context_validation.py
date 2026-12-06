@@ -1,6 +1,5 @@
 """Validate optional broker context without changing task authority or the user's ask."""
 
-import hashlib
 import json
 import time
 from collections.abc import Set
@@ -193,20 +192,6 @@ def validate_room_context(task: dict, *, agent_id: str = "", now: int | None = N
                 ):
                     return None
     return json.loads(json.dumps(packet, ensure_ascii=False))
-
-
-def context_scope(packet: dict) -> str:
-    """A session namespace changes with effective policy or membership."""
-    keys = (
-        "agent_id",
-        "room_id",
-        "access_tier",
-        "policy_revision",
-        "membership_epoch",
-        "visibility",
-        "status",
-    )
-    return hashlib.sha256(json.dumps([packet[k] for k in keys]).encode()).hexdigest()[:24]
 
 
 def render_room_context(packet: dict) -> str:

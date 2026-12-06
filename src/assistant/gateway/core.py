@@ -60,6 +60,7 @@ from assistant.a2ui import (
     tolerant_a2ui_middleware,
 )
 from assistant.a2ui_skill import a2ui_available
+from assistant.acp.chats import purge_history_for_chat, stored_room_context_marker
 from assistant.activity import Activity, ActivityMiddleware
 from assistant.agent import (
     ACP_PROVIDERS,
@@ -123,6 +124,7 @@ from assistant.resources import (
     SharedEnvironment,
     fingerprint,
 )
+from assistant.room_context import RoomContextSession
 from assistant.secrets import KEY_ENV, OLLAMA_BASE_ENV, SecretStore
 from assistant.self_tools import build_self_tools
 from assistant.settings import profile_settings
@@ -806,6 +808,10 @@ class Gateway:
     async def _emit_event(self, chat_id: str, event) -> None:
         """Publish one event while the caller holds the event transaction."""
         stream = await self.stream_for(chat_id)
+        if isinstance(event, RoomContextSession) and any(
+            isinstance(saved, RoomContextSession) for saved in await stream.history.get_events()
+        ):
+            return
         try:
             await ConversationContext(stream=stream).send(event)
         except Exception as exc:
@@ -1809,11 +1815,16 @@ class Gateway:
         profile is saved."""
         store = self._knowledge_store
         assert store is not None
+        events = list(await stream.history.get_events())
+        if any(isinstance(event, RoomContextSession) for event in events):
+            return
+        if self._event_store is not None and await stored_room_context_marker(
+            self._event_store, config.paths, chat_id
+        ):
+            return
         path = bookmark_path(chat_id)
         bookmark = await store.read(path)
-        unread, start = unread_events(
-            await stream.history.get_events(), bookmark, config.memory.aggregate_every_n_turns
-        )
+        unread, start = unread_events(events, bookmark, config.memory.aggregate_every_n_turns)
         if not unread:
             return
         if start and start != bookmark:
@@ -2051,8 +2062,6 @@ class Gateway:
         The ACP history has to go with it: it carries this chat's id, so a session
         resumed after the delete would rehydrate that id and write the Chat back.
         """
-        from assistant.acp.chats import purge_history_for_chat
-
         if self._event_store is None:
             return False
         async with self._chat_lock(chat_id), self.event_transaction():

@@ -35,9 +35,10 @@ from uuid import UUID
 
 from acp.schema import PromptResponse
 from ag2.acp.agent import _ConnectionScope
+from ag2.acp.mappers import block_to_input
 from ag2.acp.sessions import UnknownSessionError
 from ag2.context import ConversationContext
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput, UnknownEvent
+from ag2.events import BaseEvent, BinaryInput, ModelRequest, ModelResponse, TextInput, UnknownEvent
 from ag2.events._serialization import import_event_class, qualified_name
 from ag2.knowledge import SqliteKnowledgeStore
 
@@ -46,7 +47,7 @@ from assistant.acp.outbound import Outbound, destination_of, wants_delivery
 from assistant.activity import Activity
 from assistant.paths import Paths
 from assistant.peers import PeerStore
-from assistant.room_context import PREPARED_META_KEY, prepare_room_context
+from assistant.room_context import PREPARED_META_KEY, RoomContextSession, prepare_room_context
 from assistant.storage import SerialStore, now_iso
 
 if TYPE_CHECKING:
@@ -127,6 +128,29 @@ async def purge_history_for_chat(store: Any, chat_id: str) -> bool:
     return removed
 
 
+async def stored_room_context_marker(store: SerialStore, paths: Paths, chat_id: str) -> bool:
+    """Infer exclusion from older ACP logs that did not project their marker to the Chat."""
+    if not chat_id.startswith("acp-"):
+        return False
+    peer = PeerStore(paths).peer_for_chat(chat_id)
+    if peer is None or peer.platform != "acp":
+        return False
+    try:
+        stream_id = UUID(peer.chat_id)
+    except ValueError:
+        return False
+    raw = await store.read(_history_path(stream_id))
+    if not raw or _history_chat_id(raw) != chat_id:
+        return False
+    marker_type = qualified_name(RoomContextSession())
+    for line in raw.splitlines():
+        if marker_type in line:
+            with contextlib.suppress(ValueError):
+                if json.loads(line).get("type") == marker_type:
+                    return True
+    return False
+
+
 def _request_text(event: ModelRequest) -> str:
     """The user-visible text of a ``ModelRequest`` (non-text parts are dropped —
     the display transcript only ever carried text, same as Gateway's own)."""
@@ -149,7 +173,14 @@ class _StreamState:
     the durable history, so each flush appends only what is new.
     """
 
-    __slots__ = ("events", "chat_id", "pending_user_text", "persisted", "persisted_chat_id")
+    __slots__ = (
+        "events",
+        "chat_id",
+        "pending_user_text",
+        "persisted",
+        "persisted_chat_id",
+        "room_context_marker",
+    )
 
     def __init__(self) -> None:
         self.events: list[BaseEvent] = []
@@ -157,6 +188,7 @@ class _StreamState:
         self.pending_user_text: list[str] = []
         self.persisted: int = 0
         self.persisted_chat_id: str | None = None
+        self.room_context_marker: RoomContextSession | None = None
 
 
 class _SessionContext:
@@ -271,6 +303,13 @@ class ChatBackedStorage:
         state = self._streams.setdefault(stream_id, _StreamState())
         state.events.append(event)
 
+        if isinstance(event, RoomContextSession):
+            state.room_context_marker = event
+            if state.chat_id is not None:
+                await self._flush(stream_id, state)
+                await self._project_room_context_marker(state)
+            return
+
         if isinstance(event, ModelRequest):
             text = _request_text(event)
             if text:
@@ -279,6 +318,7 @@ class ChatBackedStorage:
                 state.chat_id = await self._birth_chat(
                     stream_id, "\n".join(state.pending_user_text)
                 )
+            await self._project_room_context_marker(state)
             await self._mirror_event(state.chat_id, event)
             await self._flush(stream_id, state)
             return
@@ -332,6 +372,9 @@ class ChatBackedStorage:
         With ``retain_history=True`` upstream reaches here only for an explicit
         ``SessionStore.close`` — the deliberate "this conversation is over" act.
         """
+        state = self._streams.get(stream_id)
+        if state is not None and state.chat_id is not None:
+            await self._project_room_context_marker(state)
         await self.detach(stream_id)
         await self._store.delete(_history_path(stream_id))
 
@@ -371,13 +414,21 @@ class ChatBackedStorage:
             if "chat" in record:
                 state.chat_id = record["chat"]
                 continue
-            state.events.append(_load_event(record))
+            event = _load_event(record)
+            state.events.append(event)
+            if isinstance(event, RoomContextSession):
+                state.room_context_marker = event
         if not state.events and state.chat_id is None:
             return None
         state.persisted = len(state.events)
         state.persisted_chat_id = state.chat_id
         self._streams[stream_id] = state
         return state
+
+    async def _project_room_context_marker(self, state: _StreamState) -> None:
+        if state.room_context_marker is not None:
+            await self._mirror_event(state.chat_id, state.room_context_marker)
+            state.room_context_marker = None
 
     async def _mirror_event(self, chat_id: str | None, event: BaseEvent) -> None:
         if self._mirror is None or chat_id is None:
@@ -538,6 +589,22 @@ class ChatTrackingACPAgent(AssistantACPAgent):
         return scope
 
 
+def _usable_prompt(blocks: list) -> tuple[list, bool]:
+    """Keep mappable user blocks and require some nonblank text, bytes, or a URI."""
+    kept = []
+    usable = False
+    for block in blocks:
+        try:
+            part = block_to_input(block)
+        except ValueError:
+            continue
+        if part is None or isinstance(part, BinaryInput) and not part.data:
+            continue
+        kept.append(block)
+        usable |= not isinstance(part, TextInput) or bool(part.content.strip())
+    return kept, usable
+
+
 class _LinkedScope(NegotiatedAuthScope):
     """Attach declared ACP receivers during initialization and detach them on close."""
 
@@ -568,7 +635,8 @@ class _LinkedScope(NegotiatedAuthScope):
             cleaned, prepared = prepare_room_context(prompt)
             kwargs.pop(PREPARED_META_KEY, None)
             if prepared is not None:
-                if not any(getattr(block, "text", "").strip() for block in cleaned):
+                cleaned, usable = _usable_prompt(cleaned)
+                if not usable:
                     self._require_session_scope()
                     await self._get_session(session_id)
                     return PromptResponse(stop_reason="end_turn")

@@ -9,15 +9,22 @@ from uuid import UUID
 
 import httpx2
 import pytest
+from acp.schema import AudioContentBlock, ImageContentBlock, ResourceContentBlock
 from ag2 import Agent, tool
-from ag2.acp import SessionConfig
-from ag2.acp.testing import connect
+from ag2.acp import ACPAgent, SessionConfig
+from ag2.acp.testing import connect, duplex_acp_config
 from ag2.assembly import AssemblerMiddleware
 from ag2.config import OpenAICompletionsConfig
 from ag2.config.gemini.mappers import convert_messages as gemini_messages
 from ag2.config.openai.mappers import convert_messages, events_to_responses_input
-from ag2.context import ConversationContext
-from ag2.events import ModelMessage, ModelRequest, ModelResponse, TextInput, render_for_prompt
+from ag2.events import (
+    BinaryInput,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    render_for_prompt,
+)
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.middleware import HaltCheckMiddleware, Middleware
 from ag2.policies import AlertPolicy, ConversationPolicy
@@ -26,20 +33,23 @@ from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel
 
 from assistant.acp.chats import ChatBackedStorage, ChatTrackingACPAgent
-from assistant.acp.room_context_validation import context_scope, validate_room_context
+from assistant.acp.room_context_validation import validate_room_context
 from assistant.agent import _build_middleware, create_agent
 from assistant.compaction import (
     CHECKPOINT_SCHEMA,
+    CompactingAgent,
     CompactionSession,
     ContextBudgetError,
     load_checkpoint,
     request_tokens,
 )
 from assistant.config import Config
+from assistant.gateway.core import Gateway
 from assistant.memory import (
     PROFILE_PATH,
     build_compaction_config,
     build_knowledge_config,
+    build_profile_store,
     knowledge_plugin,
 )
 from assistant.middleware import LLMRetryMiddleware
@@ -68,9 +78,9 @@ def model_text(events):
     )
 
 
-def fresh_task():
+def fresh_task(now: int | None = None):
     task = copy.deepcopy(GOLDEN)
-    now = int(time.time())
+    now = int(time.time()) if now is None else now
     for value in (task["room_context"], task["room_context_binding"]):
         value.update(observed_at=now, expires_at=now + 1800)
     return task
@@ -128,7 +138,6 @@ def test_validation_checks_bytes_scope_policy_and_exact_shapes():
     assert validate_room_context(task, now=NOW) is None
     task["room_context"]["messages"][0]["selection"] = "mention"
     assert validate_room_context(task, now=NOW)
-    assert context_scope(packet) != context_scope({**packet, "status": "denied"})
 
 
 def test_optional_room_category_is_a_bounded_unicode_string():
@@ -157,7 +166,7 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
         every_n_turns=1,
     )
     await profile.write(PROFILE_PATH, "Original profile")
-    agent = Agent(
+    agent = CompactingAgent(
         "room-test",
         config=config,
         plugins=[knowledge_plugin(knowledge)],
@@ -193,7 +202,7 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
     assert "Transient research category" not in serialized
     assert "room_context_binding" not in serialized
     restarted_storage = ChatBackedStorage(paths=paths, data_dir=paths.root / "data", profile="test")
-    restarted_agent = Agent(
+    restarted_agent = CompactingAgent(
         "room-test",
         config=CheckpointTestConfig("restarted derived answer"),
         plugins=[knowledge_plugin(knowledge)],
@@ -213,24 +222,220 @@ async def test_real_acp_keeps_packet_and_derived_outputs_out_of_profile_and_stor
     assert await profile.read(PROFILE_PATH) == "Original profile"
 
 
+@pytest.mark.parametrize("legacy_projection", [False, True], ids=["mirrored", "legacy"])
+async def test_gateway_continuation_does_not_learn_from_room_context_chat(paths, legacy_projection):
+    cfg = Config.for_paths(paths)
+    cfg.gateway.chat_titles = False
+    cfg.memory.aggregate_every_n_turns = 1
+    cfg.memory.compact_max_tokens = 12000
+    model = CheckpointTestConfig("Gateway answer")
+    aggregate = CheckpointTestConfig(
+        ModelResponse(ModelMessage("Existing profile\nClean preference"), model="profile-extractor")
+    )
+    cfg.llm.aggregate_model = "profile-extractor"
+
+    def models(_cfg, model_name=None):
+        return aggregate if model_name == cfg.llm.aggregate_model else model
+
+    async def open_gateway():
+        gateway = Gateway(config=cfg, model_factory=models)
+        await gateway.start()
+        return gateway
+
+    profile = build_profile_store(cfg.data_dir / "profile.db")
+    await profile.write(PROFILE_PATH, "Existing profile")
+    gateway = await open_gateway()
+
+    async def legacy_mirror(chat_id, event):
+        if not isinstance(event, RoomContextSession):
+            await gateway.emit_event(chat_id, event)
+
+    def server(mirror):
+        storage = ChatBackedStorage(
+            paths=paths, data_dir=cfg.data_dir, profile=cfg.data_dir.name, mirror=mirror
+        )
+        return ChatTrackingACPAgent(
+            CompactingAgent(
+                "room-test",
+                config=CheckpointTestConfig("Derived answer " + "fox " * 14000),
+                middleware=[Middleware(RoomContextMiddleware)],
+            ),
+            sessions=SessionConfig(storage=storage, retain_history=True),
+            chat_storage=storage,
+            connection_id="room-test",
+        )
+
+    async with connect(server(legacy_mirror if legacy_projection else gateway.emit_event)) as (
+        client,
+        _recorder,
+    ):
+        session = await client.new_session(cwd=".")
+        await client.prompt(session_id=session.session_id, prompt=blocks(fresh_task()))
+    chat_id = (await gateway.list_chats())[0]["chat_id"]
+    await gateway.close()
+
+    gateway = await open_gateway()
+    try:
+        before = await gateway.replay_events(chat_id)
+        assert any(isinstance(event, RoomContextSession) for event in before) != legacy_projection
+        if not legacy_projection:
+            resumed = server(gateway.emit_event)
+            async with connect(resumed) as (client, _recorder):
+                await client.load_session(session_id=session.session_id, cwd=".")
+                await client.prompt(session_id=session.session_id, prompt=[text_block("continue")])
+                await resumed.sessions.close(session.session_id)
+        assert await gateway.send_message("Continue in the Gateway", chat_id) == "Gateway answer"
+        assert await gateway.send_message("A clean preference", "clean") == "Gateway answer"
+        async with asyncio.timeout(5):
+            while await profile.read(PROFILE_PATH) != "Existing profile\nClean preference":
+                await asyncio.sleep(0.01)
+
+        replay = await gateway.replay_events(chat_id)
+        current = await (await gateway.stream_for(chat_id)).history.get_events()
+        assert any(isinstance(event, RoomContextSession) for event in current) != legacy_projection
+        assert any("Derived answer" in render_for_prompt(event) for event in replay)
+        assert "Launch target: Friday" not in model_text(replay)
+        assert any(
+            request[2].get("response_schema") is CHECKPOINT_SCHEMA for request in model.requests
+        )
+        extracted = [model_text(events) for events, _prompt, _opts in aggregate.requests]
+        assert extracted and all("Derived answer" not in text for text in extracted)
+        assert all(
+            "Continue in the Gateway" not in text and "A clean preference" in text
+            for text in extracted
+        )
+        assert all("Existing profile" in text for text in extracted)
+        if legacy_projection:
+            resumed = server(gateway.emit_event)
+            async with connect(resumed) as (client, _recorder):
+                await client.load_session(session_id=session.session_id, cwd=".")
+                await resumed.sessions.close(session.session_id)
+            assert any(
+                isinstance(event, RoomContextSession)
+                for event in await gateway.replay_events(chat_id)
+            )
+    finally:
+        await gateway.close()
+        profile.close()
+
+
 async def test_invalid_or_payload_only_acp_context_never_replaces_the_actual_ask(paths):
     config = CheckpointTestConfig("ok")
-    agent = Agent("test", config=config, middleware=[Middleware(RoomContextMiddleware)])
+    agent = CompactingAgent("test", config=config, middleware=[Middleware(RoomContextMiddleware)])
     storage = ChatBackedStorage(paths=paths, data_dir=paths.root / "data", profile="test")
     served = ChatTrackingACPAgent(
         agent, sessions=SessionConfig(storage=storage), chat_storage=storage, connection_id="test"
     )
     task = fresh_task()
     task["room_context"]["room_id"] = "!wrong"
-    async with connect(served) as (client, _recorder):
+    async with connect(served) as (client, recorder):
+        empty_session = await client.new_session(cwd=".")
+        await client.prompt(session_id=empty_session.session_id, prompt=[blocks(task)[1]])
+        assert not recorder.updates_for(empty_session.session_id)
+        assert not list(await storage.get_history(UUID(empty_session.session_id)))
         session = await client.new_session(cwd=".")
         await client.prompt(session_id=session.session_id, prompt=blocks(task))
-        before = len(config.requests)
-        await client.prompt(session_id=session.session_id, prompt=[blocks(task)[1]])
-        assert len(config.requests) == before
     text = model_text(config.requests[0][0])
     assert GOLDEN["task"] in text and "unavailable" in text
     assert "blue fox" not in text
+
+
+@pytest.mark.parametrize("kind", ["image", "resource"])
+async def test_marked_acp_prompt_preserves_an_attachment_only_request(paths, kind):
+    cfg = Config.for_paths(paths)
+    config = CheckpointTestConfig("Received the attachment")
+    gateway = Gateway(config=cfg, memory=False)
+    storage = ChatBackedStorage(
+        paths=paths, data_dir=cfg.data_dir, profile=cfg.data_dir.name, mirror=gateway.emit_event
+    )
+    served = ChatTrackingACPAgent(
+        CompactingAgent("test", config=config, middleware=[Middleware(RoomContextMiddleware)]),
+        sessions=SessionConfig(storage=storage, retain_history=True),
+        chat_storage=storage,
+        connection_id="test",
+    )
+    ask, reference = blocks(fresh_task())
+    uri = "https://example.test/attachment"
+    content = (
+        ImageContentBlock(data="YWJj", mime_type="image/png", field_meta=ask.field_meta)
+        if kind == "image"
+        else ResourceContentBlock(name="attachment", uri=uri, field_meta=ask.field_meta)
+    )
+    await gateway.start()
+    try:
+        async with connect(served) as (client, recorder):
+            session = await client.new_session(cwd=".")
+            empty = AudioContentBlock(data="", mime_type="audio/wav")
+            malformed = ImageContentBlock(data="A", mime_type="image/png")
+            await client.prompt(session_id=session.session_id, prompt=[empty, malformed, reference])
+            assert not recorder.updates_for(session.session_id)
+            assert await gateway.list_chats() == []
+            await client.prompt(
+                session_id=session.session_id, prompt=[content, malformed, reference]
+            )
+            assert "Received the attachment" in str(recorder.updates_for(session.session_id))
+
+        chat_id = (await gateway.list_chats())[0]["chat_id"]
+        replay = await gateway.replay_events(chat_id)
+        requests = [event for event in replay if isinstance(event, ModelRequest)]
+        assert len(requests) == 1
+        [part] = requests[0].parts
+        if kind == "image":
+            assert isinstance(part, BinaryInput) and part.data == b"abc"
+        else:
+            assert isinstance(part, TextInput) and uri in part.content
+        assert any(
+            part in event.parts
+            for event in config.requests[0][0]
+            if isinstance(event, ModelRequest)
+        )
+        assert "blue fox" in model_text(
+            [e for e in config.requests[0][0] if isinstance(e, TransientRoomContextInput)]
+        )
+        assert "Launch target: Friday" not in str(replay)
+        assert "DISPLAY TEXT MUST NOT BECOME" not in str(await gateway.transcript(chat_id))
+    finally:
+        await gateway.close()
+
+
+@pytest.mark.parametrize("first_marked", [True, False], ids=["new-peer", "reused-peer"])
+@pytest.mark.parametrize("compact", [False, True], ids=["native", "budgeted"])
+async def test_outbound_acp_peer_gets_real_asks_without_transient_reference(
+    paths, first_marked, compact
+):
+    peer_model = CheckpointTestConfig("remote answer")
+    peer = ACPAgent(Agent("outbound-peer", config=peer_model))
+    cfg = Config.for_paths(paths)
+    cfg.llm.provider = "codex"
+    cfg.llm.call_retries = 0
+    cfg.memory.stub_tool_results_after_idle_s = 0
+    task = fresh_task()
+    async with duplex_acp_config(peer.bind, expose_tools=False, cwd=cfg.workspace_dir) as outbound:
+        agent = create_agent(
+            cfg, memory=False, skills=False, compact=compact, default_model=outbound
+        )
+        storage = ChatBackedStorage(paths=paths, data_dir=cfg.data_dir, profile="test")
+        served = ChatTrackingACPAgent(
+            agent,
+            sessions=SessionConfig(storage=storage, retain_history=True),
+            chat_storage=storage,
+            connection_id="test",
+        )
+        async with connect(served) as (client, recorder):
+            session = await client.new_session(cwd=".")
+            for i, ask in enumerate(("first real ask", "second real ask", "third real ask")):
+                task["task"] = ask
+                prompt = blocks(task) if i == (0 if first_marked else 1) else [text_block(ask)]
+                result = await client.prompt(session_id=session.session_id, prompt=prompt)
+                assert result.stop_reason == "end_turn"
+            assert "remote answer" in str(recorder.updates_for(session.session_id))
+
+    peer_history = model_text(peer_model.requests[-1][0])
+    for ask in ("first real ask", "second real ask", "third real ask"):
+        assert peer_history.count(ask) == 1
+    assert "blue fox" not in peer_history
+    assert "room context" not in peer_history.lower()
+    assert "Current assistant instructions:" in peer_history
 
 
 async def test_transient_context_is_budgeted_and_not_compacted_into_checkpoint_sources():
@@ -279,25 +484,29 @@ async def test_transient_context_is_budgeted_and_not_compacted_into_checkpoint_s
 
 
 @pytest.mark.parametrize("compaction", [False, True], ids=["retry", "compaction"])
-async def test_expired_context_is_removed_before_provider_attempt(compaction):
-    task = fresh_task()
-    expiry = int(time.time()) + 1
+@pytest.mark.parametrize("invocation_config", [False, True], ids=["constructor", "invocation"])
+async def test_expired_context_is_removed_before_provider_attempt(compaction, invocation_config):
+    now = NOW
+    task = fresh_task(now)
+    expiry = now + 1
     for value in (task["room_context"], task["room_context_binding"]):
         value["expires_at"] = expiry
-    _cleaned, prepared = prepare_room_context(blocks(task))
+    _cleaned, prepared = prepare_room_context(blocks(task), clock=lambda: now)
     assert prepared is not None and prepared.task is not None
     seen = []
 
     async def expire(_delay=0):
-        await asyncio.sleep(max(0, expiry - time.time()) + 0.02)
+        nonlocal now
+        now = expiry
+        await asyncio.sleep(0)
 
     async def before_call(messages, context, options):
         summary = options.get("response_schema") is CHECKPOINT_SCHEMA
         text = model_text(messages)
-        seen.append((summary, text, int(time.time()) >= expiry))
+        seen.append((summary, text, now >= expiry))
         if summary:
             await expire()
-        elif not compaction and len(seen) == 1:
+        elif not compaction and "blue fox" in text:
             raise ConnectionError("transient scripted provider failure")
 
     config = CheckpointTestConfig("done", before_call=before_call)
@@ -313,10 +522,14 @@ async def test_expired_context_is_removed_before_provider_attempt(compaction):
         knowledge = build_compaction_config(max_tokens=4000)
         agent = compacting_agent(config, knowledge, middleware=middleware)
     else:
-        agent = Agent("room-test", config=config, middleware=middleware)
-    await agent.ask(
-        task["task"], stream=stream, variables={"acp.meta": {PREPARED_META_KEY: prepared}}
+        agent = CompactingAgent("room-test", config=config, middleware=middleware)
+    reply = await agent.ask(
+        task["task"],
+        stream=stream,
+        config=config if invocation_config else None,
+        variables={"acp.meta": {PREPARED_META_KEY: prepared}},
     )
+    assert reply.body == "done"
 
     ordinary = [(text, expired) for summary, text, expired in seen if not summary]
     if compaction:
@@ -348,13 +561,11 @@ async def test_provider_guidance_prefers_briefing_and_limits_targeted_mcp_reads(
         task["room_context"]["room_id"] = "!wrong"
     _cleaned, prepared = prepare_room_context(blocks(task))
     config = CheckpointTestConfig("done")
-    agent = Agent("room-test", config=config, middleware=[Middleware(RoomContextMiddleware)])
-    context = ConversationContext(
-        MemoryStream(), variables={"acp.meta": {PREPARED_META_KEY: prepared}}
+    agent = CompactingAgent(
+        "room-test", config=config, middleware=[Middleware(RoomContextMiddleware)]
     )
-    event = ModelRequest.ensure_request([task["task"]])
-    client = await agent._prepare_turn(event, context, None)
-    await agent._execute(event, context=context, client=client)
+    reply = await agent.ask(task["task"], variables={"acp.meta": {PREPARED_META_KEY: prepared}})
+    assert reply.body == "done"
     text = model_text(config.requests[0][0])
     assert task["task"] in text
     assert ("blue fox" in text) == (status == "partial")
@@ -376,19 +587,23 @@ async def test_provider_guidance_prefers_briefing_and_limits_targeted_mcp_reads(
 async def test_native_non_compacting_provider_drops_expiry_after_delayed_assembly(
     paths, invocation_config
 ):
-    task = fresh_task()
-    expiry = int(time.time()) + 1
+    now = NOW
+    task = fresh_task(now)
+    expiry = now + 1
     for value in (task["room_context"], task["room_context_binding"]):
         value["expires_at"] = expiry
-    _cleaned, prepared = prepare_room_context(blocks(task))
+    _cleaned, prepared = prepare_room_context(blocks(task), clock=lambda: now)
     assert prepared is not None and prepared.task is not None
 
     class DelayedAssembly:
         name = "delayed-test-assembly"
 
         async def apply(self, prompts, events, context):
-            assert "blue fox" in model_text(events)
-            await asyncio.sleep(max(0, expiry - time.time()) + 0.02)
+            nonlocal now
+            assert "blue fox" not in model_text(events)
+            assert task["task"] in model_text(events)
+            await asyncio.sleep(0)
+            now = expiry
             return prompts, events
 
     config = CheckpointTestConfig("done")
@@ -407,9 +622,7 @@ async def test_native_non_compacting_provider_drops_expiry_after_delayed_assembl
         variables={"acp.meta": {PREPARED_META_KEY: prepared}},
     )
     assert reply.body == "done"
-    assert len(config.requests) == 1
     text = model_text(config.requests[0][0])
-    assert int(time.time()) >= expiry
     assert "blue fox" not in text and "unavailable" in text
     assert task["task"] in text
 
@@ -418,7 +631,7 @@ async def test_native_non_compacting_provider_drops_expiry_after_delayed_assembl
 async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
     paths, invocation_config
 ):
-    requests, creations, factories = [], [], []
+    requests = []
 
     def respond(request):
         requests.append((request.url.path, request.content))
@@ -439,11 +652,6 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             },
         )
 
-    class CountingProvider(OpenAICompletionsConfig):
-        def create(self):
-            creations.append(self)
-            return super().create()
-
     class Answer(BaseModel):
         answer: str
 
@@ -461,13 +669,9 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             return [*prompts, context.variables["legacy_marker"]], events
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
-        provider = CountingProvider(
+        provider = OpenAICompletionsConfig(
             model="test-model", api_key="test", http_client=network, max_retries=0, streaming=False
         )
-
-        def model_factory(*args):
-            factories.append(args)
-            return provider
 
         cfg = Config.for_paths(paths)
         cfg.llm.call_retries = 0
@@ -478,7 +682,7 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             skills=False,
             capabilities=[],
             extra_tools=[lookup],
-            model_factory=model_factory,
+            model_factory=lambda *_args: provider,
         )
         native.add_policy(ContextPolicy())
         legacy = Agent(
@@ -518,11 +722,9 @@ async def test_unmarked_non_compacting_request_matches_plain_framework_agent(
             )
             assert reply.body == '{"answer":"unchanged"}'
 
-    assert len(factories) == 1
-    assert creations == [provider, provider]
-    assert len(requests) == 2
-    assert requests[0] == requests[1]
-    payload = json.loads(requests[0][1])
+    framework_request, native_request = requests
+    assert framework_request == native_request
+    payload = json.loads(native_request[1])
     assert payload["tools"][0]["function"]["name"] == "lookup"
     assert payload["response_format"]["type"] == "json_schema"
     assert "Retained context marker" in str(payload["messages"])

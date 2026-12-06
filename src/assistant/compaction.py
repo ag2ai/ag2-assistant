@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from ag2 import Agent, tool
+from ag2.acp.client import ACPClient
 from ag2.annotations import Context
 from ag2.compact import CompactionSummary, snap
 from ag2.config import ModelConfig
@@ -45,7 +46,7 @@ from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict
 
-from assistant.room_context import TransientRoomContextInput, refresh_room_context
+from assistant.room_context import TransientRoomContextInput, refresh_room_context, room_context_for
 
 
 def event_ref(event: BaseEvent) -> str:
@@ -981,7 +982,14 @@ class BudgetedClient:
 
     async def __call__(self, messages, context, **options):
         session = context.dependencies.get(CompactionSession)
+        prepared = room_context_for(context)
+        if isinstance(self.client, ACPClient):
+            # AG2's ACP client counts and retains these requests on the peer.
+            prepared = None
+            messages = [e for e in messages if not isinstance(e, TransientRoomContextInput)]
         if session is not None:
+            if prepared is not None:
+                messages = refresh_room_context(messages, prepared)
             options["tools"] = tuple(options.get("tools", ()))
             messages = await session.strategy.guard(
                 messages,
@@ -992,7 +1000,8 @@ class BudgetedClient:
             )
             if session.trim is not None:
                 messages = session.trim(messages)
-        messages = refresh_room_context(messages, context)
+        if prepared is not None:
+            messages = refresh_room_context(messages, prepared)
         if session is not None:
             messages = stamp_requests(messages)
         return await self.client(messages, context, **options)
@@ -1002,6 +1011,8 @@ class CompactingAgent(Agent):
     """Guard provider attempts after native context preparation, with optional compaction."""
 
     async def _prepare_turn(self, trigger, context, config):
+        # AG2 1.4 has no post-assembly hook that sees the resolved invocation client.
+        # Keep native resolution and wrap its result without replacing turn setup.
         client = await super()._prepare_turn(trigger, context, config)
         if isinstance(client, BudgetedClient):
             return client

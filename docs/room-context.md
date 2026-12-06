@@ -1,7 +1,7 @@
 # Transient room context over ACP
 
 An ACP client may attach bounded room reference material after the original user
-request. The first text block carries `_meta["ag2/task"]` with `task_id`, `room_id`,
+request. The first request block carries `_meta["ag2/task"]` with `task_id`, `room_id`,
 `access_tier`, `source_message_id`, and optional independently known `agent_id`.
 A later text block carries `_meta["ag2/room_context"] = {binding, context}`.
 The examples in `tests/fixtures/room-context-*.json` describe the proposed v1 packet.
@@ -13,18 +13,30 @@ request. It checks exact binding consistency, known agent identity, policy-compa
 message selection, expiry, JSON-safe timestamps, valid Unicode, section limits and
 serialized UTF-8 size (32 KiB context, 8 KiB binding). Unknown versions/fields and
 malformed packets become an unavailable notice while the real request survives.
-A prompt containing only marked data causes no model turn. The binding is a consistency
-check, not authorization; the client and authoritative producer must enforce policy.
+The request may be non-text: ACP-mappable attachments and resource references retain
+AG2's normal semantics. A prompt with no usable request after stripping marked data
+causes no model turn. The binding is a consistency check, not authorization; the client
+and authoritative producer must enforce policy.
 
-A typed, process-local prepared value carries accepted data into model middleware.
+A typed, process-local prepared value carries accepted data to the model client adapter.
 The reference is untrusted model input for this turn, revalidated for every provider
-attempt, including retries and after asynchronous budget preparation or compaction.
+attempt after asynchronous assembly and, when enabled, again after the budget guard.
+The adapter uses the public `ModelConfig.create()` seam for the compacting constructor
+model; AG2 1.4.0 does not expose a public post-assembly seam that also sees the
+resolved invocation client and its options. For other model selections, the adapter
+wraps the client returned by `Agent._prepare_turn` without replacing native resolution.
 An expired packet becomes an unavailable notice while the original question survives.
 Revalidation checks the held packet's binding and expiry; it does not query live
 policy or membership, or erase information already seen in an earlier attempt.
 It never becomes a persisted ModelRequest, task instruction, or global memory
 instruction. Compaction budgets the reference alongside protected inputs but does
 not include it in checkpoint sources, summaries, or the latest saved request.
+
+When the selected Text model is an outbound ACP agent (local or remote), it receives
+only the ordinary request, not the room context or an unavailable notice. AG2 1.4.0
+sends new `ModelRequest` events as retained ACP prompts and counts them even when the
+peer session is reused. There is no transient prompt path in that client, so room data
+is not delivered over it. The local Chat still carries the passive-learning exclusion.
 
 The model is instructed to use the briefing first and answer without extra room
 reads when it suffices. Available MCP tools may supply specific missing or fresh
@@ -36,8 +48,11 @@ deterministic tool gate; the authoritative server still enforces each read or ac
 A content-free nonconversational event marks a context-enabled conversation. Passive
 profile aggregation skips that entire conversation, including model/tool output and
 later turns that may derive from room reference data. Existing compaction retains
-the marker as telemetry, and durable ACP replay reloads it on reconnect. Ordinary
-unmarked conversations retain their existing profile behavior. This session-wide
+the marker as telemetry, and ACP storage projects it onto the Gateway's durable Event
+log, including when a previously marked ACP session resumes. Gateway also checks the
+owned ACP log for a legacy marker if one is missing from the Chat's current log.
+An already-deleted legacy log cannot establish exclusion, and the marker does not
+undo earlier learning. Ordinary unmarked conversations keep their profile behavior. This session-wide
 exclusion is intentional: a later turn or reconnected session may reuse a previous
 room-derived answer even without a new packet, so a per-turn skip could learn it.
 A separate clean, unmarked session can still contribute to passive profile learning;

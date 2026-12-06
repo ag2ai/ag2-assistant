@@ -1,9 +1,11 @@
 """Transient room reference data for ACP turns."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
+from acp.schema import TextContentBlock
 from ag2.acp.executor import META_VARIABLE
 from ag2.events import BaseEvent, ModelRequest, TextInput
 from ag2.middleware import BaseMiddleware
@@ -21,8 +23,9 @@ PREPARED_META_KEY = "assistant/transient-room-context"
 
 @dataclass(frozen=True)
 class PreparedRoomContext:
-    task: dict | None = None
+    task: dict | None = field(default=None, repr=False)
     agent_id: str = ""
+    clock: Callable[[], float] = field(default=time.time, repr=False)
 
 
 class RoomContextSession(BaseEvent):
@@ -42,14 +45,16 @@ def _meta(block: Any) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
-def prepare_room_context(prompt: list) -> tuple[list, PreparedRoomContext | None]:
+def prepare_room_context(
+    prompt: list, *, clock: Callable[[], float] = time.time
+) -> tuple[list, PreparedRoomContext | None]:
     """Remove marked data blocks and bind them to the separately supplied task facts."""
     marked = [block for block in prompt if CONTENT_META_KEY in _meta(block)]
     if not marked:
         return prompt, None
     cleaned = [block for block in prompt if CONTENT_META_KEY not in _meta(block)]
-    prepared = PreparedRoomContext()
-    if len(marked) != 1 or not prompt or prompt[0] in marked:
+    prepared = PreparedRoomContext(clock=clock)
+    if len(marked) != 1 or not isinstance(marked[0], TextContentBlock) or prompt[0] is marked[0]:
         return cleaned, prepared
     outer = _meta(prompt[0]).get(TASK_META_KEY)
     value = _meta(marked[0]).get(CONTENT_META_KEY)
@@ -74,20 +79,26 @@ def prepare_room_context(prompt: list) -> tuple[list, PreparedRoomContext | None
         "room_context": value["context"],
     }
     agent_id = outer.get("agent_id") or ""
-    if not validate_room_context(task, agent_id=agent_id):
+    if not validate_room_context(task, agent_id=agent_id, now=int(clock())):
         return cleaned, prepared
-    return cleaned, PreparedRoomContext(task=task, agent_id=agent_id)
+    return cleaned, PreparedRoomContext(task=task, agent_id=agent_id, clock=clock)
 
 
-def refresh_room_context(events: Sequence[BaseEvent], context) -> list[BaseEvent]:
+def room_context_for(context) -> PreparedRoomContext | None:
+    meta = context.variables.get(META_VARIABLE, {})
+    prepared = meta.get(PREPARED_META_KEY) if isinstance(meta, dict) else None
+    return prepared if isinstance(prepared, PreparedRoomContext) else None
+
+
+def refresh_room_context(
+    events: Sequence[BaseEvent], prepared: PreparedRoomContext
+) -> list[BaseEvent]:
     """Replace transient references with a freshly validated view for one provider attempt."""
     outgoing = [event for event in events if not isinstance(event, TransientRoomContextInput)]
-    meta = context.variables.get(META_VARIABLE, {}) if context is not None else {}
-    prepared = meta.get(PREPARED_META_KEY) if isinstance(meta, dict) else None
-    if not isinstance(prepared, PreparedRoomContext):
-        return outgoing
     packet = (
-        validate_room_context(prepared.task, agent_id=prepared.agent_id) if prepared.task else None
+        validate_room_context(prepared.task, agent_id=prepared.agent_id, now=int(prepared.clock()))
+        if prepared.task
+        else None
     )
     text = (
         render_room_context(packet)
@@ -102,11 +113,6 @@ def refresh_room_context(events: Sequence[BaseEvent], context) -> list[BaseEvent
 
 class RoomContextMiddleware(BaseMiddleware):
     async def on_turn(self, call_next, event, context):
-        meta = context.variables.get(META_VARIABLE, {})
-        prepared = meta.get(PREPARED_META_KEY) if isinstance(meta, dict) else None
-        if isinstance(prepared, PreparedRoomContext):
+        if room_context_for(context) is not None:
             await context.send(RoomContextSession())
         return await call_next(event, context)
-
-    async def on_llm_call(self, call_next, events, context):
-        return await call_next(refresh_room_context(events, context), context)
