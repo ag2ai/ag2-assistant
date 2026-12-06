@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ag2 import Agent, tool
 from ag2.acp.client import ACPClient
@@ -47,6 +47,11 @@ from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict
 
 from assistant.room_context import TransientRoomContextInput, refresh_room_context, room_context_for
+
+if TYPE_CHECKING:
+    from ag2.config.openai.config import OpenAICompletionsConfig, OpenAIResponsesConfig
+else:
+    from ag2.config import OpenAICompletionsConfig, OpenAIResponsesConfig
 
 
 def event_ref(event: BaseEvent) -> str:
@@ -1011,6 +1016,21 @@ class CompactingAgent(Agent):
     """Guard provider attempts after native context preparation, with optional compaction."""
 
     async def _prepare_turn(self, trigger, context, config):
+        if room_context_for(context) is not None:
+            resolved = config or self.config
+            model = resolved.config if isinstance(resolved, BudgetedModelConfig) else resolved
+            restricted: ModelConfig | None = None
+            if isinstance(OpenAIResponsesConfig, type) and isinstance(model, OpenAIResponsesConfig):
+                restricted = model.copy(store=False, max_retries=0)
+            elif isinstance(OpenAICompletionsConfig, type) and isinstance(
+                model, OpenAICompletionsConfig
+            ):
+                restricted = model.copy(max_retries=0)
+            if restricted is not None:
+                client = await super()._prepare_turn(trigger, context, restricted)
+                context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model
+                return BudgetedClient(client, model)
+
         # AG2 1.4 has no post-assembly hook that sees the resolved invocation client.
         # Keep native resolution and wrap its result without replacing turn setup.
         client = await super()._prepare_turn(trigger, context, config)

@@ -129,7 +129,7 @@ async def purge_history_for_chat(store: Any, chat_id: str) -> bool:
 
 
 async def stored_room_context_marker(store: SerialStore, paths: Paths, chat_id: str) -> bool:
-    """Infer exclusion from older ACP logs that did not project their marker to the Chat."""
+    """Find the exclusion marker in the ACP replay log or its closed marker-only form."""
     if not chat_id.startswith("acp-"):
         return False
     peer = PeerStore(paths).peer_for_chat(chat_id)
@@ -265,13 +265,12 @@ class ChatBackedStorage:
         paths: Paths,
         data_dir: Path,
         profile: str,
-        mirror: "Callable[[str, BaseEvent], Awaitable[None]] | None" = None,
+        mirror: Callable[[str, BaseEvent], Awaitable[bool | None]] | None = None,
     ) -> None:
         self._peers = PeerStore(paths)
         self._store = SerialStore(SqliteKnowledgeStore(str(data_dir / "chats.db")))
         self._profile = profile
-        # Best-effort push of user/final-reply events onto the gateway's own chat
-        # stream (Gateway.emit_event), so the web UI replays and live-streams them.
+        # The Gateway mirrors UI events and can acknowledge a durable exclusion marker.
         self._mirror = mirror
         self._streams: dict[UUID, _StreamState] = {}
         self._sessions: dict[UUID, _SessionContext] = {}
@@ -318,9 +317,9 @@ class ChatBackedStorage:
                 state.chat_id = await self._birth_chat(
                     stream_id, "\n".join(state.pending_user_text)
                 )
+            await self._flush(stream_id, state)
             await self._project_room_context_marker(state)
             await self._mirror_event(state.chat_id, event)
-            await self._flush(stream_id, state)
             return
 
         if isinstance(event, ModelResponse):
@@ -367,16 +366,22 @@ class ChatBackedStorage:
         self._sessions.pop(stream_id, None)
 
     async def drop_history(self, stream_id: UUID) -> None:
-        """Detach and forget the replay history; leave the Chat and transcript alone.
-
-        With ``retain_history=True`` upstream reaches here only for an explicit
-        ``SessionStore.close`` — the deliberate "this conversation is over" act.
-        """
-        state = self._streams.get(stream_id)
-        if state is not None and state.chat_id is not None:
+        """Forget replay on explicit close; keep an unprojected exclusion marker."""
+        state = self._streams.get(stream_id) or await self._rehydrate(stream_id)
+        try:
+            if state is None:
+                return
             await self._project_room_context_marker(state)
-        await self.detach(stream_id)
-        await self._store.delete(_history_path(stream_id))
+            path = _history_path(stream_id)
+            if state.chat_id is not None and state.room_context_marker is not None:
+                header = json.dumps({"chat": state.chat_id, "closed": True})
+                await self._store.write(
+                    path, f"{header}\n{_event_record(state.room_context_marker)}\n"
+                )
+            else:
+                await self._store.delete(path)
+        finally:
+            await self.detach(stream_id)
 
     async def _flush(self, stream_id: UUID, state: _StreamState) -> None:
         """Append whatever of ``state`` has not reached storage yet.
@@ -412,6 +417,8 @@ class ChatBackedStorage:
             except ValueError:
                 continue
             if "chat" in record:
+                if record.get("closed") is True:
+                    return None
                 state.chat_id = record["chat"]
                 continue
             event = _load_event(record)
@@ -426,17 +433,17 @@ class ChatBackedStorage:
         return state
 
     async def _project_room_context_marker(self, state: _StreamState) -> None:
-        if state.room_context_marker is not None:
-            await self._mirror_event(state.chat_id, state.room_context_marker)
+        marker = state.room_context_marker
+        if marker is not None and await self._mirror_event(state.chat_id, marker):
             state.room_context_marker = None
 
-    async def _mirror_event(self, chat_id: str | None, event: BaseEvent) -> None:
+    async def _mirror_event(self, chat_id: str | None, event: BaseEvent) -> bool:
         if self._mirror is None or chat_id is None:
-            return
+            return False
         try:
-            await self._mirror(chat_id, event)
+            return await self._mirror(chat_id, event) is True
         except Exception:
-            return  # a UI mirror must never fail the served turn
+            return False
 
     async def _birth_chat(self, stream_id: UUID, first_text: str) -> str:
         corr = self._sessions.get(stream_id)

@@ -14,7 +14,7 @@ from ag2 import Agent, tool
 from ag2.acp import ACPAgent, SessionConfig
 from ag2.acp.testing import connect, duplex_acp_config
 from ag2.assembly import AssemblerMiddleware
-from ag2.config import OpenAICompletionsConfig
+from ag2.config import OpenAICompletionsConfig, OpenAIResponsesConfig
 from ag2.config.gemini.mappers import convert_messages as gemini_messages
 from ag2.config.openai.mappers import convert_messages, events_to_responses_input
 from ag2.events import (
@@ -45,6 +45,7 @@ from assistant.compaction import (
 )
 from assistant.config import Config
 from assistant.gateway.core import Gateway
+from assistant.gateway.history import ChatEventLog
 from assistant.memory import (
     PROFILE_PATH,
     build_compaction_config,
@@ -319,6 +320,80 @@ async def test_gateway_continuation_does_not_learn_from_room_context_chat(paths,
         profile.close()
 
 
+@pytest.mark.parametrize("recover_on_close", [False, True], ids=["fallback", "retry"])
+async def test_acp_close_preserves_exclusion_after_gateway_projection_failure(
+    paths, recover_on_close
+):
+    cfg = Config.for_paths(paths)
+    cfg.gateway.chat_titles = False
+    cfg.memory.aggregate_every_n_turns = 1
+    cfg.llm.aggregate_model = "profile-extractor"
+    model = CheckpointTestConfig("Gateway answer")
+    aggregate = CheckpointTestConfig(
+        ModelResponse(ModelMessage("Initial profile\nClean preference"), model="profile-extractor")
+    )
+    fail_projection = True
+
+    class FailingProjectionLog(ChatEventLog):
+        async def persist(self, stream_id, events):
+            if fail_projection and any(isinstance(event, RoomContextSession) for event in events):
+                raise OSError("synthetic Chat log write failure")
+            await super().persist(stream_id, events)
+
+    def models(_cfg, model_name=None):
+        return aggregate if model_name == cfg.llm.aggregate_model else model
+
+    def storage(mirror=None):
+        return ChatBackedStorage(
+            paths=paths, data_dir=cfg.data_dir, profile=cfg.data_dir.name, mirror=mirror
+        )
+
+    profile = build_profile_store(cfg.data_dir / "profile.db")
+    await profile.write(PROFILE_PATH, "Initial profile")
+    gateway = Gateway(config=cfg, model_factory=models, chat_log_factory=FailingProjectionLog)
+    await gateway.start()
+    try:
+        backing = storage(gateway.emit_event)
+        served = ChatTrackingACPAgent(
+            CompactingAgent(
+                "room-test",
+                config=CheckpointTestConfig("Derived answer"),
+                middleware=[Middleware(RoomContextMiddleware)],
+            ),
+            sessions=SessionConfig(storage=backing, retain_history=True),
+            chat_storage=backing,
+            connection_id="room-test",
+        )
+        async with connect(served) as (client, _recorder):
+            session = await client.new_session(cwd=".")
+            reply = await client.prompt(session_id=session.session_id, prompt=blocks(fresh_task()))
+            assert reply.stop_reason == "end_turn"
+            chat_id = (await gateway.list_chats())[0]["chat_id"]
+            assert (await gateway.transcript(chat_id))[-1]["text"] == "Derived answer"
+            fail_projection = not recover_on_close
+            await served.sessions.close(session.session_id)
+        assert not list(await storage().get_history(UUID(session.session_id)))
+    finally:
+        await gateway.close()
+
+    restarted = Gateway(config=cfg, model_factory=models)
+    await restarted.start()
+    try:
+        replay = await restarted.replay_events(chat_id)
+        assert any(isinstance(event, RoomContextSession) for event in replay) == recover_on_close
+        assert await restarted.send_message("Continue the room chat", chat_id) == "Gateway answer"
+        assert await restarted.send_message("Clean preference", "clean") == "Gateway answer"
+        async with asyncio.timeout(5):
+            while await profile.read(PROFILE_PATH) != "Initial profile\nClean preference":
+                await asyncio.sleep(0.01)
+        extracted = [model_text(events) for events, _prompt, _opts in aggregate.requests]
+        assert extracted and all("Clean preference" in text for text in extracted)
+        assert all("Continue the room chat" not in text for text in extracted)
+    finally:
+        await restarted.close()
+        profile.close()
+
+
 async def test_invalid_or_payload_only_acp_context_never_replaces_the_actual_ask(paths):
     config = CheckpointTestConfig("ok")
     agent = CompactingAgent("test", config=config, middleware=[Middleware(RoomContextMiddleware)])
@@ -548,6 +623,97 @@ async def test_expired_context_is_removed_before_provider_attempt(compaction, in
     durable = "\n".join(json.dumps(event.to_dict()) for event in await stream.history.get_events())
     assert "Launch target: Friday" not in durable
     assert "room_context_binding" not in durable
+
+
+@pytest.mark.parametrize("provider_api", ["responses", "completions"])
+@pytest.mark.parametrize("invocation_config", [False, True], ids=["constructor", "invocation"])
+async def test_marked_openai_attempts_revalidate_before_retry(provider_api, invocation_config):
+    now = NOW
+    task = fresh_task(now)
+    expiry = now + 1
+    for value in (task["room_context"], task["room_context_binding"]):
+        value["expires_at"] = expiry
+    _, prepared = prepare_room_context(blocks(task), clock=lambda: now)
+    requests = []
+    sdk_retries = []
+
+    async def expire(_delay):
+        nonlocal now
+        now = expiry
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        sdk_retries.append(request.headers["x-stainless-retry-count"])
+        if len(requests) in (1, 3):
+            return httpx2.Response(500, headers={"retry-after-ms": "1"}, json={"error": "retry"})
+        if provider_api == "responses":
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "resp-test",
+                    "object": "response",
+                    "model": "test-model",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg-test",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "done", "annotations": []}],
+                        }
+                    ],
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "done"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as network:
+        config_type = (
+            OpenAIResponsesConfig if provider_api == "responses" else OpenAICompletionsConfig
+        )
+        provider = config_type(
+            model="test-model", api_key="test", max_retries=1, http_client=network
+        )
+        agent = compacting_agent(
+            provider,
+            build_compaction_config(max_tokens=12000),
+            middleware=[LLMRetryMiddleware(1, base_delay=0, sleep=expire)],
+        )
+        reply = await agent.ask(
+            task["task"],
+            config=provider if invocation_config else None,
+            variables={"acp.meta": {PREPARED_META_KEY: prepared}},
+        )
+        assert reply.body == "done"
+        plain = await agent.ask("Ordinary question", config=provider if invocation_config else None)
+        assert plain.body == "done"
+
+    first, retried, unmarked, unmarked_retry = requests
+    assert sdk_retries == ["0", "0", "0", "1"]
+    assert "blue fox" in str(first)
+    assert "blue fox" not in str(retried) and "unavailable" in str(retried)
+    assert task["task"] in str(retried)
+    assert unmarked == unmarked_retry
+    assert "unavailable" not in str(unmarked)
+    if provider_api == "responses":
+        assert first["store"] is False and retried["store"] is False
+        assert "reasoning.encrypted_content" in retried["include"]
+        assert unmarked["store"] is True
 
 
 @pytest.mark.parametrize("status", ["partial", "denied", "invalid"])

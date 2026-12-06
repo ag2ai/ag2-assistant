@@ -19,8 +19,9 @@ causes no model turn. The binding is a consistency check, not authorization; the
 and authoritative producer must enforce policy.
 
 A typed, process-local prepared value carries accepted data to the model client adapter.
-The reference is untrusted model input for this turn, revalidated for every provider
-attempt after asynchronous assembly and, when enabled, again after the budget guard.
+The reference is untrusted model input for this turn, revalidated at the assistant's
+model-call boundary after asynchronous assembly and, when enabled, again after the
+budget guard.
 The adapter uses the public `ModelConfig.create()` seam for the compacting constructor
 model; AG2 1.4.0 does not expose a public post-assembly seam that also sees the
 resolved invocation client and its options. For other model selections, the adapter
@@ -28,15 +29,24 @@ wraps the client returned by `Agent._prepare_turn` without replacing native reso
 An expired packet becomes an unavailable notice while the original question survives.
 Revalidation checks the held packet's binding and expiry; it does not query live
 policy or membership, or erase information already seen in an earlier attempt.
-It never becomes a persisted ModelRequest, task instruction, or global memory
-instruction. Compaction budgets the reference alongside protected inputs but does
-not include it in checkpoint sources, summaries, or the latest saved request.
+For marked turns, OpenAI Responses requests use `store=false`, and the OpenAI
+Responses and Chat Completions SDK clients disable automatic retries so assistant
+retries revalidate the reference. Unmarked turns keep their existing settings.
+The guarantees here concern the assistant's local transcript and passive profile
+extraction. `store=false` is not a guarantee of zero provider retention, and other
+clients or infrastructure may retry below the assistant's revalidation boundary.
+The reference never becomes a persisted ModelRequest, task instruction, or global
+memory instruction. Compaction budgets it alongside protected inputs but does not
+include it in checkpoint sources, summaries, or the latest saved request.
 
 When the selected Text model is an outbound ACP agent (local or remote), it receives
 only the ordinary request, not the room context or an unavailable notice. AG2 1.4.0
 sends new `ModelRequest` events as retained ACP prompts and counts them even when the
 peer session is reused. There is no transient prompt path in that client, so room data
 is not delivered over it. The local Chat still carries the passive-learning exclusion.
+Checkpoint compaction already can shorten the request history that the outbound
+client counts by position on a reused peer session. Filtering room context does
+not change that pre-existing behavior.
 
 The model is instructed to use the briefing first and answer without extra room
 reads when it suffices. Available MCP tools may supply specific missing or fresh
@@ -50,11 +60,13 @@ profile aggregation skips that entire conversation, including model/tool output 
 later turns that may derive from room reference data. Existing compaction retains
 the marker as telemetry, and ACP storage projects it onto the Gateway's durable Event
 log, including when a previously marked ACP session resumes. Gateway also checks the
-owned ACP log for a legacy marker if one is missing from the Chat's current log.
-An already-deleted legacy log cannot establish exclusion, and the marker does not
-undo earlier learning. Ordinary unmarked conversations keep their profile behavior. This session-wide
-exclusion is intentional: a later turn or reconnected session may reuse a previous
-room-derived answer even without a new packet, so a per-turn skip could learn it.
+owned ACP log if the marker is absent from the Chat's current log. Closing an ACP
+session removes its replay history; if projection still cannot be confirmed, only
+its Chat association and content-free exclusion marker remain in the ACP log. The
+closed session cannot be loaded again. An already-deleted legacy log cannot establish
+exclusion, and the marker does not undo earlier learning. Ordinary unmarked
+conversations keep their profile behavior. The exclusion is session-wide because
+later turns may reuse a room-derived answer even without a new packet.
 A separate clean, unmarked session can still contribute to passive profile learning;
 the marker neither erases the identity's existing profile nor disables learning in
 its other sessions. Explicit memory tools continue to obey the assistant's existing
