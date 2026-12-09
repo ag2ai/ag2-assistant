@@ -525,6 +525,7 @@ class Gateway:
             exclude={
                 "builtin_tools",
                 "aggregate_model",
+                "compact_model",
                 "call_timeout_s",
                 "call_retries",
                 "silence_alert_s",
@@ -564,11 +565,13 @@ class Gateway:
 
     def _constructor_key(self, cfg: Config) -> str:
         background = self._model_key(cfg, cheap_model(cfg)) if self._memory else None
+        compact = self._model_key(cfg, cfg.llm.compact_model) if cfg.llm.compact_model else None
         return fingerprint(
             [
                 cfg.agent.name,
                 cfg.memory.model_dump(),
                 background,
+                compact,
                 cfg.llm.silence_alert_s,
                 cfg.llm.silence_halt_s,
             ]

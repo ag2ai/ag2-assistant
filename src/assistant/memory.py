@@ -373,8 +373,9 @@ def build_knowledge_config(
     compact_max_tokens: int = 50_000,
     compaction_limits: CompactionLimits | None = None,
     compaction_store: KnowledgeStore | None = None,
+    compact_config: ModelConfig | None = None,
 ) -> KnowledgeConfig:
-    """Learn profile memory with the aggregation model and compact with the Turn's model."""
+    """Learn profile memory with the aggregation model; compact with compact_config or the Turn's."""
     if store is None:
         if store_path is None:
             raise ValueError("build_knowledge_config needs a store_path when no store is given")
@@ -389,6 +390,7 @@ def build_knowledge_config(
             "compact": CheckpointCompact(
                 compaction_limits or CompactionLimits(max_tokens=compact_max_tokens),
                 compaction_store,
+                compact_config,
             ),
             "compact_trigger": CompactTrigger(),
         }
@@ -412,14 +414,15 @@ def build_compaction_config(
     *,
     store: KnowledgeStore | None = None,
     limits: CompactionLimits | None = None,
+    model: ModelConfig | None = None,
 ) -> KnowledgeConfig:
-    """Bound history with the Turn's model without persisting profile memory."""
+    """Bound history with model or the Turn's model without persisting profile memory."""
 
     return KnowledgeConfig(
         store=store if store is not None else MemoryKnowledgeStore(),
         expose_tool=False,
         write_event_log=False,
-        compact=CheckpointCompact(limits or CompactionLimits(max_tokens=max_tokens), store),
+        compact=CheckpointCompact(limits or CompactionLimits(max_tokens=max_tokens), store, model),
         compact_trigger=CompactTrigger(),
     )
 

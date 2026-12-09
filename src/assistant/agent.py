@@ -815,6 +815,12 @@ def create_agent(
     except ProviderLibraryMissing as exc:
         # The base agent still boots; the first model call reports the missing library.
         agg_config = MissingProviderModelConfig(config, agg_model, exc)
+    compact_config = None
+    if compact and config.llm.compact_model:
+        try:
+            compact_config = model_factory(config, config.llm.compact_model)
+        except ProviderLibraryMissing as exc:
+            compact_config = MissingProviderModelConfig(config, config.llm.compact_model, exc)
     if memory:
         if owner is not None and knowledge_store is None:
             knowledge_store = owned_resource(
@@ -838,6 +844,7 @@ def create_agent(
                 summary_max_tokens=config.memory.compact_summary_max_tokens,
             ),
             compaction_store=compaction_store,
+            compact_config=compact_config,
         )
         assembly = [WorkingMemoryPolicy()]
     elif compact:
@@ -851,6 +858,7 @@ def create_agent(
                 timeout_s=config.memory.compact_timeout_s,
                 summary_max_tokens=config.memory.compact_summary_max_tokens,
             ),
+            model=compact_config,
         )
 
     sandbox_factory = environment_factory or isolated_environment(config.tools.sandbox)

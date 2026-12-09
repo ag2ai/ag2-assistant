@@ -164,7 +164,7 @@ class CheckpointRecord(BaseModel):
 class CompactionLimits:
     max_tokens: int = 50_000
     max_calls: int = 8
-    timeout_s: float = 60
+    timeout_s: float = 180
     target_ratio: float = 0.5
     checkpoint_ratio: float = 0.25
     summary_max_tokens: int = 2_000
@@ -316,9 +316,15 @@ def _tool_results(events: list[BaseEvent]) -> list[ToolResultEvent]:
 class CheckpointCompact:
     """Own checkpoint creation, source archival and per-call projection."""
 
-    def __init__(self, limits: CompactionLimits, store: KnowledgeStore | None = None) -> None:
+    def __init__(
+        self,
+        limits: CompactionLimits,
+        store: KnowledgeStore | None = None,
+        model: ModelConfig | None = None,
+    ) -> None:
         self.limits = limits
         self.store = store
+        self.model = model  # summary model; None uses the Turn's model
 
     async def compact(self, events, context, store):
         """Materialize the checkpoint already validated at the model boundary."""
@@ -818,7 +824,7 @@ class CheckpointCompact:
         serializer = PydanticSerializer(
             pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False
         )
-        client = config.create()
+        client = (self.model or config).create()
         data = previous
         while fragments:
             if calls[0] >= self.limits.max_calls:
