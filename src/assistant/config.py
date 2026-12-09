@@ -11,6 +11,7 @@ process environment. A Config's path fields have no defaults — build one with
 `Config.for_paths(paths)`.
 """
 
+import math
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -447,9 +448,11 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.memory.stub_exclude_tools = [name.strip() for name in v.split(",") if name.strip()]
     if v := get("AG2ASSISTANT_COMPACT_TIMEOUT"):
         try:
-            cfg.memory.compact_timeout_s = float(v)
+            seconds = float(v)
         except ValueError:
-            pass
+            seconds = math.nan
+        if math.isfinite(seconds) and seconds > 0:  # 0 would fail every compaction
+            cfg.memory.compact_timeout_s = seconds
     if v := get("AG2ASSISTANT_COMPACT_MAX_TOKENS"):
         try:
             cfg.memory.compact_max_tokens = int(v)

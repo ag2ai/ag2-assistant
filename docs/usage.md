@@ -413,7 +413,8 @@ your main model to disable the saving.
 turn's, with the same provider, credentials and provider options. On Gemini this
 defaults to `gemini-4-hydrogen`; other providers, or a custom `base_url`, compact with
 the turn's own model unless it is set. A slow thinking model can exceed the compaction time
-limit (`memory.compact_timeout_s`, default 180 s), so pick a faster one here.
+limit (`memory.compact_timeout_s`, default 180 s, applied to each summary call; one
+compaction may make several), so pick a faster one here.
 
 `llm.call_retries` retries a failed model call after connection errors, network
 timeouts, interrupted response streams, HTTP 429 and transient HTTP 500/502/503/504

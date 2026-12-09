@@ -127,3 +127,10 @@ def test_compact_model_rebuilds_the_agent_but_not_the_main_model(paths):
     gw = Gateway(config=plain, memory=False, agent_factory=lambda cfg, **kw: None)
     assert gw._model_key(plain) == gw._model_key(named)
     assert gw._constructor_key(plain) != gw._constructor_key(named)
+
+
+def test_compact_timeout_env_ignores_non_positive_and_non_finite(paths):
+    for bad in ("0", "-5", "nan", "inf", "soon"):
+        cfg = Config.for_paths(paths)
+        apply_env_overrides(cfg, {"AG2ASSISTANT_COMPACT_TIMEOUT": bad})
+        assert cfg.memory.compact_timeout_s == 180, bad
