@@ -1405,12 +1405,13 @@ async def test_chat_pinned_to_the_active_config_still_uses_the_compact_model(con
     gateway = real_gateway(config, onboard=False, model_factory=models)
     await gateway.start()
     try:
-        await gateway.update_chat("chat", model=entry["id"])
         for index in range(32):
             await gateway.send_message(f"history {index} " + "x" * 1_000, chat_id="chat")
         config.memory.compact_max_tokens = (
             request_tokens([], models.requests[-1][1], models.requests[-1][2]) + 3_000
         )
+        await gateway.update_chat("chat", model=entry["id"])
+        assert await gateway._resolve_turn_model("chat", None) == entry["id"]
         await gateway.send_message("compact", chat_id="chat")
         history = await (await gateway.stream_for("chat")).history.get_events()
         summary = [e for e in history if isinstance(e, CompactionSummary)][-1]
