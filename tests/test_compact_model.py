@@ -3,7 +3,7 @@
 from ag2.events import ModelMessage, ModelRequest, ModelResponse
 from ag2.stream import MemoryStream
 
-from assistant.agent import create_agent
+from assistant.agent import cheap_model, compact_model, create_agent
 from assistant.compaction import CHECKPOINT_SCHEMA, CompactionLimits
 from assistant.config import Config, apply_env_overrides, resolve_config
 from assistant.gateway.core import Gateway
@@ -78,12 +78,30 @@ def test_memoryful_path_also_gets_the_compact_model(paths):
     assert knowledge.compact.model.thinking_level == "low"
 
 
-def test_no_compact_model_leaves_the_turn_model_in_charge(paths):
-    agent = create_agent(Config.for_paths(paths), memory=False, skills=False, compact=True)
+def _compact_strategy_model(cfg):
+    agent = create_agent(cfg, memory=False, skills=False, compact=True)
     knowledge = next(
         e.middleware.config for e in agent.middleware if hasattr(e.middleware, "config")
     )
-    assert knowledge.compact.model is None
+    return knowledge.compact.model
+
+
+def test_gemini_compacts_on_hydrogen_and_aggregates_on_neon_by_default(paths):
+    cfg = Config.for_paths(paths)
+    assert _compact_strategy_model(cfg).model == "gemini-4-hydrogen"
+    assert cheap_model(cfg) == "gemini-4-neon"
+
+
+def test_custom_base_url_leaves_the_turn_model_in_charge(paths):
+    cfg = Config.for_paths(paths)
+    cfg.llm.provider_options = {"gemini": {"base_url": "http://proxy.local"}}
+    assert compact_model(cfg) is None
+
+
+def test_provider_without_a_default_leaves_the_turn_model_in_charge(paths):
+    cfg = Config.for_paths(paths)
+    cfg.llm.provider = "ollama"
+    assert compact_model(cfg) is None
 
 
 def test_compact_env_overrides(paths):

@@ -82,10 +82,12 @@ from assistant.tools.mcp import build_mcp_tools
 # Default model for memory aggregation and background work, overridden by aggregate_model.
 # Ollama uses the main model because a different local model may not be installed.
 _DEFAULT_AGGREGATE_MODEL = {
-    "gemini": "gemini-3.1-flash-lite",
+    "gemini": "gemini-4-neon",
     "anthropic": "claude-haiku-4-5-20251001",
     "openai": "gpt-5-mini",
 }
+# Default model for history-compaction summaries, overridden by compact_model.
+_DEFAULT_COMPACT_MODEL = {"gemini": "gemini-4-hydrogen"}
 
 # Providers that are a coding CLI driven over ACP rather than an HTTP API: the
 # model config comes from acp_provider.BUILDERS and the per-call timeout does not
@@ -281,6 +283,16 @@ def _default_aggregate_model(config: Config) -> str | None:
     if (config.llm.provider_options.get(provider) or {}).get("base_url"):
         return None
     return _DEFAULT_AGGREGATE_MODEL.get(provider)
+
+
+def compact_model(config: Config) -> str | None:
+    """The compaction summary model; None compacts with the Turn's model."""
+    provider = config.llm.provider.lower()
+    if config.llm.compact_model or (config.llm.provider_options.get(provider) or {}).get(
+        "base_url"
+    ):
+        return config.llm.compact_model
+    return _DEFAULT_COMPACT_MODEL.get(provider)
 
 
 def cheap_model(config: Config) -> str | None:
@@ -816,11 +828,11 @@ def create_agent(
         # The base agent still boots; the first model call reports the missing library.
         agg_config = MissingProviderModelConfig(config, agg_model, exc)
     compact_config = None
-    if compact and config.llm.compact_model:
+    if compact and (summary_model := compact_model(config)):
         try:
-            compact_config = model_factory(config, config.llm.compact_model)
+            compact_config = model_factory(config, summary_model)
         except ProviderLibraryMissing as exc:
-            compact_config = MissingProviderModelConfig(config, config.llm.compact_model, exc)
+            compact_config = MissingProviderModelConfig(config, summary_model, exc)
     if memory:
         if owner is not None and knowledge_store is None:
             knowledge_store = owned_resource(

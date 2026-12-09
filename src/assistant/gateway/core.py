@@ -70,6 +70,7 @@ from assistant.agent import (
     build_skills_plugin,
     build_skills_runtime,
     cheap_model,
+    compact_model,
     create_agent,
     model_config,
     universal_turn_prompt,
@@ -565,7 +566,8 @@ class Gateway:
 
     def _constructor_key(self, cfg: Config) -> str:
         background = self._model_key(cfg, cheap_model(cfg)) if self._memory else None
-        compact = self._model_key(cfg, cfg.llm.compact_model) if cfg.llm.compact_model else None
+        summary_model = compact_model(cfg)
+        compact = self._model_key(cfg, summary_model) if summary_model else None
         return fingerprint(
             [
                 cfg.agent.name,
@@ -2131,7 +2133,7 @@ class Gateway:
                 # headroom while still bounding the doc.
                 doc["title"] = title.strip()[:200]
             if starred is not None:
-                doc["starred"] = bool(starred)
+                doc["starred"] = starred
             if model is not None:
                 # Absent key = inheriting, so clearing removes it rather than
                 # recording an empty selection.
