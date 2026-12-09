@@ -1420,6 +1420,41 @@ async def test_chat_pinned_to_the_active_config_still_uses_the_compact_model(con
         await gateway.close()
 
 
+async def test_pinned_active_follows_the_profile_override_not_the_install_wide_active(config):
+    models = ScriptedModels(script=lambda cfg, model: [checkpoint_json(model or cfg.llm.model)] * 8)
+    config.llm.compact_model = "explicit-compact"
+    config.memory.aggregate_every_n_turns = 0
+    config.memory.compact_max_tokens = 0
+    store = LlmConfigStore(config.paths)
+    install = store.save_config({"name": "install", "type": "gemini", "model": "install-model"})
+    profile = store.save_config({"name": "profile", "type": "gemini", "model": "profile-model"})
+    store.set_active(install["id"])
+    profile_settings(config.data_dir).set_llm_override(profile["id"])
+    gateway = real_gateway(config, onboard=False, model_factory=models)
+    await gateway.start()
+
+    async def goal(chat_id: str) -> str:
+        history = await (await gateway.stream_for(chat_id)).history.get_events()
+        summary = [e for e in history if isinstance(e, CompactionSummary)][-1]
+        return CheckpointData.model_validate_json(summary.summary).goal
+
+    try:
+        for index in range(32):
+            for chat_id in ("on-profile", "on-install"):
+                await gateway.send_message(f"history {index} " + "x" * 1_000, chat_id=chat_id)
+        config.memory.compact_max_tokens = (
+            request_tokens([], models.requests[-1][1], models.requests[-1][2]) + 3_000
+        )
+        await gateway.update_chat("on-profile", model=profile["id"])
+        await gateway.update_chat("on-install", model=install["id"])
+        for chat_id in ("on-profile", "on-install"):
+            await gateway.send_message("compact", chat_id=chat_id)
+        assert await goal("on-profile") == "explicit-compact"
+        assert await goal("on-install") == "install-model"
+    finally:
+        await gateway.close()
+
+
 async def test_compaction_follows_concurrent_chat_overrides_and_model_changes(config):
     models = ScriptedModels(script=lambda cfg, model: [checkpoint_json(model or cfg.llm.model)] * 8)
     config.llm.aggregate_model = "aggregate-only"
