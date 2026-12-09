@@ -1087,7 +1087,7 @@ class Gateway:
             entry = store.get_config(selected)
             if entry is not None:
                 store.derive_onto(effective, entry)
-                switched = True
+                switched = selected != store.active_id()  # pinning the Active is not a switch
         await self._refresh_subscription(effective)
         await self._refresh_subscription(profile_config)
         await self._reconcile_resources(profile_config)

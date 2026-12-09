@@ -1394,6 +1394,31 @@ async def test_explicit_compact_model_yields_to_switched_chat_and_returns_on_swi
         await gateway.close()
 
 
+async def test_chat_pinned_to_the_active_config_still_uses_the_compact_model(config):
+    models = ScriptedModels(script=lambda cfg, model: [checkpoint_json(model or cfg.llm.model)] * 8)
+    config.llm.compact_model = "explicit-compact"
+    config.memory.aggregate_every_n_turns = 0
+    config.memory.compact_max_tokens = 0
+    store = LlmConfigStore(config.paths)
+    entry = store.save_config({"name": "main", "type": "gemini", "model": "main-model"})
+    store.set_active(entry["id"])
+    gateway = real_gateway(config, onboard=False, model_factory=models)
+    await gateway.start()
+    try:
+        await gateway.update_chat("chat", model=entry["id"])
+        for index in range(32):
+            await gateway.send_message(f"history {index} " + "x" * 1_000, chat_id="chat")
+        config.memory.compact_max_tokens = (
+            request_tokens([], models.requests[-1][1], models.requests[-1][2]) + 3_000
+        )
+        await gateway.send_message("compact", chat_id="chat")
+        history = await (await gateway.stream_for("chat")).history.get_events()
+        summary = [e for e in history if isinstance(e, CompactionSummary)][-1]
+        assert CheckpointData.model_validate_json(summary.summary).goal == "explicit-compact"
+    finally:
+        await gateway.close()
+
+
 async def test_compaction_follows_concurrent_chat_overrides_and_model_changes(config):
     models = ScriptedModels(script=lambda cfg, model: [checkpoint_json(model or cfg.llm.model)] * 8)
     config.llm.aggregate_model = "aggregate-only"
