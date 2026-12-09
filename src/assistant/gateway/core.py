@@ -80,7 +80,7 @@ from assistant.card_instances import CardInstances
 from assistant.card_sources.service import CardSources
 from assistant.codex_auth import CodexAuth, CodexAuthError
 from assistant.coding.detect import parse_bridge
-from assistant.compaction import event_ref
+from assistant.compaction import ChatModelOverride, event_ref
 from assistant.config import Config, load_config
 from assistant.events import (
     A2UISurface,
@@ -1081,17 +1081,21 @@ class Gateway:
         profile_config = copy.deepcopy(self._config)
         effective = copy.deepcopy(self._config)
         selected = await self._resolve_turn_model(chat_id, llm_config_id, chat_model)
+        switched = False
         if selected:
             store = LlmConfigStore(effective.paths)
             entry = store.get_config(selected)
             if entry is not None:
                 store.derive_onto(effective, entry)
+                switched = True
         await self._refresh_subscription(effective)
         await self._refresh_subscription(profile_config)
         await self._reconcile_resources(profile_config)
         agent = await self._select_agent(profile_config, lease)
         task_id = task_id or await self._task_for_stream(chat_id)
         extra = self._ask_kwargs(asker, chat_id, task_id or "", config=effective)
+        if switched:
+            extra["dependencies"][ChatModelOverride] = ChatModelOverride()
         sandbox_key = _sandbox_key(effective)
         sandbox_factory = self._environment_factory or isolated_environment(effective.tools.sandbox)
 

@@ -291,6 +291,10 @@ async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent])
     return sorted(unique.values(), key=lambda event: event.created_at)
 
 
+class ChatModelOverride:
+    """Turn dependency marker: the chat runs on a named llm-config, not the profile's."""
+
+
 @dataclass
 class CompactionSession:
     strategy: "CheckpointCompact"
@@ -824,7 +828,9 @@ class CheckpointCompact:
         serializer = PydanticSerializer(
             pydantic_config={"arbitrary_types_allowed": True}, use_fastdepends_errors=False
         )
-        client = (self.model or config).create()
+        # A chat on its own llm-config never sends history to the profile-built model.
+        own = ChatModelOverride in context.dependencies
+        client = (config if own else self.model or config).create()
         data = previous
         while fragments:
             if calls[0] >= self.limits.max_calls:

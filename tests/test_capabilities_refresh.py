@@ -1327,7 +1327,7 @@ async def test_cancelled_turn_keeps_work_when_another_gateway_changes_the_chat_l
         await fresh.close()
 
 
-async def test_changed_compaction_threshold_emits_compaction_and_uses_chat_model(config):
+async def test_changed_compaction_threshold_emits_compaction_and_uses_compact_model(config):
     models = ScriptedModels(script=lambda cfg, model: [checkpoint_json(model or cfg.llm.model)] * 8)
     config.memory.aggregate_every_n_turns = 0
     config.memory.compact_max_tokens = 0
@@ -1351,11 +1351,45 @@ async def test_changed_compaction_threshold_emits_compaction_and_uses_chat_model
         assert events and events[-1].events_before > events[-1].events_after
         history = await (await gateway.stream_for("existing")).history.get_events()
         summary = next(event for event in history if isinstance(event, CompactionSummary))
-        assert CheckpointData.model_validate_json(summary.summary).goal == config.llm.model
+        # An unswitched Gemini chat compacts on the provider-default compact model.
+        assert CheckpointData.model_validate_json(summary.summary).goal == "gemini-4-hydrogen"
         assert any(
             message["text"].startswith("history turn 0")
             for message in await gateway.transcript("existing")
         )
+    finally:
+        await gateway.close()
+
+
+async def test_explicit_compact_model_yields_to_switched_chat_and_returns_on_switch_back(config):
+    models = ScriptedModels(script=lambda cfg, model: [checkpoint_json(model or cfg.llm.model)] * 8)
+    config.llm.compact_model = "explicit-compact"
+    config.memory.aggregate_every_n_turns = 0
+    config.memory.compact_max_tokens = 0
+    entry = LlmConfigStore(config.paths).save_config(
+        {"name": "other", "type": "gemini", "model": "other-model"}
+    )
+    gateway = real_gateway(config, onboard=False, model_factory=models)
+    await gateway.start()
+
+    async def goal() -> str:
+        history = await (await gateway.stream_for("chat")).history.get_events()
+        summary = [e for e in history if isinstance(e, CompactionSummary)][-1]
+        return CheckpointData.model_validate_json(summary.summary).goal
+
+    try:
+        for index in range(32):
+            await gateway.send_message(f"history {index} " + "x" * 1_000, chat_id="chat")
+        config.memory.compact_max_tokens = (
+            request_tokens([], models.requests[-1][1], models.requests[-1][2]) + 3_000
+        )
+        await gateway.update_chat("chat", model=entry["id"])
+        await gateway.send_message("switched", chat_id="chat")
+        assert await goal() == "other-model"
+        await gateway.update_chat("chat", model="")
+        for index in range(12):
+            await gateway.send_message(f"back {index} " + "x" * 1_000, chat_id="chat")
+        assert await goal() == "explicit-compact"
     finally:
         await gateway.close()
 
