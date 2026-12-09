@@ -86,10 +86,10 @@ def _compact_strategy_model(cfg):
     return knowledge.compact.model
 
 
-def test_gemini_compacts_on_hydrogen_and_aggregates_on_neon_by_default(paths):
+def test_gemini_compacts_and_aggregates_on_hydrogen_by_default(paths):
     cfg = Config.for_paths(paths)
     assert _compact_strategy_model(cfg).model == "gemini-4-hydrogen"
-    assert cheap_model(cfg) == "gemini-4-neon"
+    assert cheap_model(cfg) == "gemini-4-hydrogen"
 
 
 def test_custom_base_url_leaves_the_turn_model_in_charge(paths):

@@ -82,7 +82,7 @@ from assistant.tools.mcp import build_mcp_tools
 # Default model for memory aggregation and background work, overridden by aggregate_model.
 # Ollama uses the main model because a different local model may not be installed.
 _DEFAULT_AGGREGATE_MODEL = {
-    "gemini": "gemini-4-neon",
+    "gemini": "gemini-4-hydrogen",
     "anthropic": "claude-haiku-4-5-20251001",
     "openai": "gpt-5-mini",
 }

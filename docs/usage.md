@@ -406,7 +406,7 @@ memory:
 
 `aggregate_model` (optional) runs the passive memory-distillation pass on a
 cheaper model than your main one — handy on long chats. On Gemini this
-defaults to `gemini-4-neon`; set it explicitly to override, or set it to
+defaults to `gemini-4-hydrogen`; set it explicitly to override, or set it to
 your main model to disable the saving.
 
 `compact_model` (optional) summarises long history on a different model than the
