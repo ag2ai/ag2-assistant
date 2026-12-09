@@ -11,6 +11,7 @@ process environment. A Config's path fields have no defaults — build one with
 `Config.for_paths(paths)`.
 """
 
+import math
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -72,6 +73,9 @@ class LLMConfig(BaseModel):
     # the main model. Aggregation is a background summarisation, so a smaller/
     # cheaper model is usually fine and saves cost on long chats.
     aggregate_model: str | None = None
+    # Optional model for history-compaction summaries (same provider and options).
+    # None → compact with the Turn's model.
+    compact_model: str | None = None
     # Per-provider advanced options, keyed by provider name; each entry is extra
     # constructor kwargs for that provider's AG2 config, merged in last (so they
     # can also override model/api_key/streaming). This is how the OpenAI and
@@ -200,7 +204,7 @@ class MemoryConfig(BaseModel):
     # Budget the estimated full model input; zero disables new compaction.
     compact_max_tokens: int = 50_000
     compact_max_calls: int = Field(default=8, gt=0)
-    compact_timeout_s: float = Field(default=60, gt=0)
+    compact_timeout_s: float = Field(default=180, gt=0)
     compact_summary_max_tokens: int = Field(default=2_000, gt=0)
     # Seconds idle before old tool results are stubbed in the model's view; zero is off.
     stub_tool_results_after_idle_s: float = Field(default=0, ge=0)
@@ -384,6 +388,8 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
             pass
     if v := get("AG2ASSISTANT_AGGREGATE_MODEL"):
         cfg.llm.aggregate_model = v
+    if v := get("AG2ASSISTANT_COMPACT_MODEL"):
+        cfg.llm.compact_model = v
     if v := get("AG2ASSISTANT_LLM_TIMEOUT"):
         try:
             cfg.llm.call_timeout_s = float(v)
@@ -440,6 +446,13 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
                 pass
     if v := get("AG2ASSISTANT_TRIM_EXCLUDE_TOOLS"):
         cfg.memory.stub_exclude_tools = [name.strip() for name in v.split(",") if name.strip()]
+    if v := get("AG2ASSISTANT_COMPACT_TIMEOUT"):
+        try:
+            seconds = float(v)
+        except ValueError:
+            seconds = math.nan
+        if math.isfinite(seconds) and seconds > 0:  # 0 would fail every compaction
+            cfg.memory.compact_timeout_s = seconds
     if v := get("AG2ASSISTANT_COMPACT_MAX_TOKENS"):
         try:
             cfg.memory.compact_max_tokens = int(v)

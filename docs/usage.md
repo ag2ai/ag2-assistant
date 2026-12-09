@@ -390,6 +390,7 @@ llm:
   model: gemini-3.6-flash
   api_key_env: GEMINI_API_KEY
   aggregate_model: gemini-2.5-flash
+  compact_model: gemini-3.6-flash
   call_timeout_s: 180
   call_retries: 2
 agent:
@@ -405,8 +406,15 @@ memory:
 
 `aggregate_model` (optional) runs the passive memory-distillation pass on a
 cheaper model than your main one — handy on long chats. On Gemini this
-defaults to `gemini-2.5-flash-lite`; set it explicitly to override, or set it to
+defaults to `gemini-4-hydrogen`; set it explicitly to override, or set it to
 your main model to disable the saving.
+
+`compact_model` (optional) summarises long history on a different model than the
+turn's, with the same provider, credentials and provider options. On Gemini this
+defaults to `gemini-4-hydrogen`; other providers, or a custom `base_url`, compact with
+the turn's own model unless it is set. A slow thinking model can exceed the compaction time
+limit (`memory.compact_timeout_s`, default 180 s, applied to each summary call; one
+compaction may make several), so pick a faster one here.
 
 `llm.call_retries` retries a failed model call after connection errors, network
 timeouts, interrupted response streams, HTTP 429 and transient HTTP 500/502/503/504
@@ -425,6 +433,7 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_MODEL` | `llm.model` |
 | `AG2ASSISTANT_API_KEY_ENV` | `llm.api_key_env` |
 | `AG2ASSISTANT_AGGREGATE_MODEL` | `llm.aggregate_model` |
+| `AG2ASSISTANT_COMPACT_MODEL` | `llm.compact_model` |
 | `AG2ASSISTANT_LLM_TIMEOUT` | `llm.call_timeout_s` |
 | `AG2ASSISTANT_LLM_RETRIES` | `llm.call_retries` |
 | `AG2ASSISTANT_LOCATION` | `agent.location` |
@@ -438,6 +447,7 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_WEB_FETCH_ALLOW_PRIVATE` | `tools.web_fetch_allow_private` (default `false`; `true` lets `web_fetch` and `fetch_page` reach loopback, private and link-local hosts, such as a dev server on `localhost`) |
 | `AG2ASSISTANT_DOCKER_IMAGE` / `AG2ASSISTANT_DOCKER_NETWORK` | Docker sandbox |
 | `AG2ASSISTANT_AGGREGATE_EVERY_N` | `memory.aggregate_every_n_turns` |
+| `AG2ASSISTANT_COMPACT_TIMEOUT` | `memory.compact_timeout_s` (seconds per compaction model call, default `180`) |
 | `AG2ASSISTANT_TRIM_IDLE_SECONDS` | `memory.stub_tool_results_after_idle_s` (default `0` = off; see [Trimming old tool results](#trimming-old-tool-results)) |
 | `AG2ASSISTANT_TRIM_KEEP_CHARS` | `memory.stub_keep_result_chars` (default `30000`) |
 | `AG2ASSISTANT_TRIM_MIN_CHARS` | `memory.stub_min_result_chars` (default `300`) |

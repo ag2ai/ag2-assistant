@@ -70,6 +70,7 @@ from assistant.agent import (
     build_skills_plugin,
     build_skills_runtime,
     cheap_model,
+    compact_model,
     create_agent,
     model_config,
     universal_turn_prompt,
@@ -79,7 +80,7 @@ from assistant.card_instances import CardInstances
 from assistant.card_sources.service import CardSources
 from assistant.codex_auth import CodexAuth, CodexAuthError
 from assistant.coding.detect import parse_bridge
-from assistant.compaction import event_ref
+from assistant.compaction import ChatModelOverride, event_ref
 from assistant.config import Config, load_config
 from assistant.events import (
     A2UISurface,
@@ -525,6 +526,7 @@ class Gateway:
             exclude={
                 "builtin_tools",
                 "aggregate_model",
+                "compact_model",
                 "call_timeout_s",
                 "call_retries",
                 "silence_alert_s",
@@ -564,11 +566,14 @@ class Gateway:
 
     def _constructor_key(self, cfg: Config) -> str:
         background = self._model_key(cfg, cheap_model(cfg)) if self._memory else None
+        summary_model = compact_model(cfg)
+        compact = self._model_key(cfg, summary_model) if summary_model else None
         return fingerprint(
             [
                 cfg.agent.name,
                 cfg.memory.model_dump(),
                 background,
+                compact,
                 cfg.llm.silence_alert_s,
                 cfg.llm.silence_halt_s,
             ]
@@ -1076,17 +1081,23 @@ class Gateway:
         profile_config = copy.deepcopy(self._config)
         effective = copy.deepcopy(self._config)
         selected = await self._resolve_turn_model(chat_id, llm_config_id, chat_model)
+        switched = False
         if selected:
             store = LlmConfigStore(effective.paths)
             entry = store.get_config(selected)
             if entry is not None:
                 store.derive_onto(effective, entry)
+                switched = (
+                    selected != self._active_model_id()
+                )  # pinning this profile's Active is not a switch
         await self._refresh_subscription(effective)
         await self._refresh_subscription(profile_config)
         await self._reconcile_resources(profile_config)
         agent = await self._select_agent(profile_config, lease)
         task_id = task_id or await self._task_for_stream(chat_id)
         extra = self._ask_kwargs(asker, chat_id, task_id or "", config=effective)
+        if switched:
+            extra["dependencies"][ChatModelOverride] = ChatModelOverride()
         sandbox_key = _sandbox_key(effective)
         sandbox_factory = self._environment_factory or isolated_environment(effective.tools.sandbox)
 
@@ -2128,7 +2139,7 @@ class Gateway:
                 # headroom while still bounding the doc.
                 doc["title"] = title.strip()[:200]
             if starred is not None:
-                doc["starred"] = bool(starred)
+                doc["starred"] = starred
             if model is not None:
                 # Absent key = inheriting, so clearing removes it rather than
                 # recording an empty selection.
