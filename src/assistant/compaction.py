@@ -174,6 +174,16 @@ class ContextBudgetError(ValueError):
     """The model input cannot be prepared within its configured limits."""
 
 
+class CompactionTimeout(TimeoutError):
+    """A checkpoint summarizer call passed its configured deadline."""
+
+
+TRUNCATED_NOTICE = (
+    "Earlier messages in this conversation were left out because summarizing them "
+    "took too long. Ask the user if you need something from them."
+)
+
+
 def _json_value(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return asdict(value)
@@ -304,6 +314,8 @@ class CompactionSession:
     required_skills: set[str] = field(default_factory=set)
     excerpt_sources: set[str] = field(default_factory=set)
     excerpts: dict[str, tuple[int, ToolResultEvent]] = field(default_factory=dict)
+    # Set once a summary times out, so later model calls of the Turn truncate at once.
+    summary_timed_out: bool = False
     # Applied to the guarded events just before the provider call, never to checkpoint sources.
     trim: Callable[[Sequence[BaseEvent]], list[BaseEvent]] | None = None
 
@@ -550,6 +562,7 @@ class CheckpointCompact:
             return [*protected, *projected]
         spent: list[UsageEvent] = []
         calls = [0]
+        reduced = projected
         try:
             if available <= 0:
                 raise ContextBudgetError("Instructions and tool schemas exceed the input budget")
@@ -559,6 +572,10 @@ class CheckpointCompact:
                 <= budget
             ):
                 return [*protected, *reduced]
+            if session.summary_timed_out:
+                fallback = self.truncate(reduced, session, context, tools, response_schema)
+                if fallback is not None:
+                    return fallback
             await context.send(
                 CompactionStarted(
                     agent=session.actor, strategy=type(self).__name__, event_count=len(original)
@@ -599,6 +616,11 @@ class CheckpointCompact:
                     error=error,
                 )
             )
+            if isinstance(exc, CompactionTimeout):
+                session.summary_timed_out = True
+                fallback = self.truncate(reduced, session, context, tools, response_schema)
+                if fallback is not None:
+                    return fallback
             if isinstance(exc, TimeoutError):
                 raise ContextBudgetError(error) from exc
             raise
@@ -618,6 +640,28 @@ class CheckpointCompact:
             )
         )
         return [*protected, *reduced]
+
+    def truncate(self, events, session, context, tools, response_schema):
+        """The newest replayable tail within budget, for this call only; None if none fits."""
+        head = [e for e in events[:1] if isinstance(e, CompactionSummary)]
+        body = list(events[len(head) :])
+        latest = next((e for e in reversed(body) if isinstance(e, ModelRequest)), None)
+        for requested in range(1, len(body)):
+            cut = snap(body, requested)
+            if cut >= len(body):
+                break
+            tail = body[cut:]
+            if latest is not None and event_ref(latest) not in {event_ref(e) for e in tail}:
+                tail = [latest, *tail]
+            notice = head or [CompactionSummary(summary=TRUNCATED_NOTICE, event_count=cut)]
+            candidate = [*notice, *tail]
+            protected = self.skill_events(candidate, session)
+            if (
+                stamped_tokens([*protected, *candidate], context.prompt, tools, response_schema)
+                <= self.limits.max_tokens
+            ):
+                return [*protected, *candidate]
+        return None
 
     async def checkpoint(
         self,
@@ -875,7 +919,7 @@ class CheckpointCompact:
             except TimeoutError as exc:
                 if not deadline.expired():
                     raise
-                raise TimeoutError(
+                raise CompactionTimeout(
                     f"A compaction model call timed out after {self.limits.timeout_s:g} seconds"
                 ) from exc
             usage = UsageEvent(

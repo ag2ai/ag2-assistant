@@ -445,6 +445,12 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
             cfg.memory.compact_max_tokens = int(v)
         except ValueError:
             pass
+    if v := get("AG2ASSISTANT_COMPACT_TIMEOUT_S"):
+        try:
+            if (timeout := float(v)) > 0:
+                cfg.memory.compact_timeout_s = timeout
+        except ValueError:
+            pass
     # AG2ASSISTANT_LLM_PROVIDER may have just moved the provider: re-derive the model
     # and key env var unless this layering (or an earlier one) named them.
     apply_provider_defaults(cfg.llm)
