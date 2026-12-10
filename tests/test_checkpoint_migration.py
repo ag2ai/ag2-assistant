@@ -112,7 +112,7 @@ async def stored_summary(config):
 async def test_gateway_uses_the_checkpoint_the_log_starts_with(paths, newest_in):
     config = Config.for_paths(paths)
     chat, profile = seed(config)
-    stores = (profile, chat) if newest_in == "profile" else (chat, profile)
+    stores = (chat, profile) if newest_in == "profile" else (profile, chat)
     _, newest, events = await two_generations(*stores)
     await persist_log(chat, events)
     chat.close(), profile.close()
