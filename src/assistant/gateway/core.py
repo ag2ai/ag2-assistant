@@ -19,7 +19,6 @@ import copy
 import hashlib
 import json
 import logging
-import re
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
@@ -96,7 +95,8 @@ from assistant.events import (
 )
 from assistant.folders import FolderStore
 from assistant.gateway.chat_activity import ChatActivity
-from assistant.gateway.history import ChatEventLog
+from assistant.gateway.checkpoint_migration import migrate_checkpoints
+from assistant.gateway.history import DROPPED_SEGMENT_RE, ChatEventLog
 from assistant.gateway.repair import MAX_HITL_PAUSE, repair_stream_history, wait_reply
 from assistant.gateway.tasks_service import TaskService
 from assistant.gateway.wire import as_drawn, is_binary_event
@@ -155,8 +155,6 @@ logger = logging.getLogger("ag2assistant.gateway")
 # returned). Truncation is logged, never silent.
 _MENTIONS_STREAM_CAP = 2000
 _MENTIONS_RESULT_CAP = 50
-# An event-log segment file is ``{stream_id}.jsonl`` or ``{stream_id}.dropped-N.jsonl``.
-_DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 
 _ISOLATED = frozenset({"docker", "jailed"})
@@ -177,7 +175,7 @@ def _log_stream_id(entry: str) -> str:
     (``task-run:r1.dropped-2.jsonl`` → ``task-run:r1``). Non-log entries → ""."""
     if not entry.endswith(".jsonl"):
         return ""
-    return _DROPPED_SEGMENT_RE.sub("", entry[: -len(".jsonl")])
+    return DROPPED_SEGMENT_RE.sub("", entry[: -len(".jsonl")])
 
 
 def _task_summary(t: dict) -> str:
@@ -669,16 +667,7 @@ class Gateway:
                 "memory",
                 lambda: OwnedSqliteStore(build_profile_store(self._config.data_dir / "profile.db")),
             ).value
-        async with self._resources.lease() as lease:
-            await self._select_agent(self._config, lease)
-        # Install-wide persistent grant store (config.root_dir holds global files) —
-        # grants are global, not per-profile.
-        self._permissions = PermissionStore(self._config.root_dir / "permissions.json")
-
-        # Install-wide Folder registry (ADR 0006); Grants are per-profile/per-chat,
-        # resolved at check time with this profile's id + the turn's chat_id.
-        self._folders = FolderStore(self._config.root_dir / "folders.json")
-
+        # The chat store exists before the first agent so every agent compacts into it.
         if self._persist:
             self._config.data_dir.mkdir(parents=True, exist_ok=True)
             self._event_store = SerialStore(
@@ -691,6 +680,18 @@ class Gateway:
                 ).value
             )
             self._writer = self._chat_log_factory(self._event_store)
+        legacy = self._knowledge_store or self._chat_archive()
+        if self._event_store is not None and legacy is not None:
+            await migrate_checkpoints(self._config.data_dir, self._event_store, legacy)
+        async with self._resources.lease() as lease:
+            await self._select_agent(self._config, lease)
+        # Install-wide persistent grant store (config.root_dir holds global files) —
+        # grants are global, not per-profile.
+        self._permissions = PermissionStore(self._config.root_dir / "permissions.json")
+
+        # Install-wide Folder registry (ADR 0006); Grants are per-profile/per-chat,
+        # resolved at check time with this profile's id + the turn's chat_id.
+        self._folders = FolderStore(self._config.root_dir / "folders.json")
 
     async def refresh(self) -> None:
         """Refresh runtime configuration and retire obsolete owned resources."""

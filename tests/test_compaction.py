@@ -28,6 +28,7 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.knowledge import MemoryKnowledgeStore
+from ag2.knowledge.log import EventLogWriter
 from ag2.middleware import Middleware
 from ag2.stream import MemoryStream
 from ag2.tools.skills import LocalRuntime, SkillPlugin
@@ -850,3 +851,166 @@ async def test_trimming_with_compaction_keeps_tool_history_paired_and_the_log_wh
     ]
     assert stored
     assert all(len(text) == 1_500 for text in stored)
+
+
+def _long_history():
+    events = []
+    for index in range(8):
+        events.extend(
+            [
+                ModelRequest.ensure_request([f"history {index}: " + "x" * 4_000]),
+                ModelResponse(ModelMessage(f"reply {index}")),
+            ]
+        )
+    return events
+
+
+def _answer_calls(config):
+    return [r for r in config.requests if r[2].get("response_schema") is not CHECKPOINT_SCHEMA]
+
+
+async def test_stale_checkpoint_absent_from_history_is_ignored_not_fatal(caplog):
+    store = MemoryKnowledgeStore()
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    stream = MemoryStream()
+    await stream.history.replace(_long_history())
+    await compacting_agent(CheckpointTestConfig("first"), knowledge).ask("go", stream=stream)
+    assert await load_checkpoint(store, stream.id) is not None
+
+    other = MemoryStream(id=stream.id)
+    await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
+    config = CheckpointTestConfig("fine")
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        await compacting_agent(config, knowledge).ask("again", stream=other)
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
+    assert [r.getMessage() for r in caplog.records if "stale compaction" in r.getMessage()]
+    assert str(stream.id) in caplog.text
+    assert "unrelated" not in caplog.text
+
+
+async def test_checkpoint_with_boundary_in_history_is_still_applied(caplog):
+    store = MemoryKnowledgeStore()
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    stream = MemoryStream()
+    original = _long_history()
+    await stream.history.replace(original)
+    with pytest.raises(RuntimeError, match="provider failed"):
+        await compacting_agent(
+            CheckpointTestConfig(RuntimeError("provider failed")), knowledge
+        ).ask("go", stream=stream)
+    assert await load_checkpoint(store, stream.id) is not None
+    assert original[0] in await stream.history.get_events()
+
+    config = CheckpointTestConfig("recovered")
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        await compacting_agent(config, knowledge).ask("resume", stream=stream)
+    assert isinstance(_answer_calls(config)[0][0][0], CompactionSummary)
+    assert not [r for r in config.requests if r[2].get("response_schema") is CHECKPOINT_SCHEMA]
+    assert "stale compaction" not in caplog.text
+
+
+async def _checkpointed_stream(store):
+    stream = MemoryStream()
+    await stream.history.replace(_long_history())
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(CheckpointTestConfig("first"), knowledge).ask("go", stream=stream)
+    assert await load_checkpoint(store, stream.id) is not None
+    return stream
+
+
+async def test_load_current_does_not_resurrect_a_stale_checkpoint(caplog):
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    writer = ChatEventLog(store)
+    await writer.persist(stale.id, [ModelRequest.ensure_request(["unrelated"])])
+    restored = MemoryStream(id=stale.id)
+    await restored.history.replace(await writer.load_current(stale.id))
+    assert len(await restored.history.get_events()) == 1
+    config = CheckpointTestConfig("fine")
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(config, knowledge).ask("again", stream=restored)
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
+
+
+async def test_load_current_restores_the_snapshot_for_an_empty_log():
+    store = MemoryKnowledgeStore()
+    stream = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stream.id)
+    snapshot = await EventLogWriter(store).load(record.source_log)
+    writer = ChatEventLog(store)
+    await writer.persist(stream.id, [])
+    assert len(await writer.load_current(stream.id)) == len(snapshot)
+
+
+async def test_load_current_ignores_checkpoint_when_log_starts_with_a_newer_summary():
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stale.id)
+    snapshot = await EventLogWriter(store).load(record.source_log)
+    newer = CompactionSummary(summary="newer", event_count=1)
+    writer = ChatEventLog(store)
+    await writer.persist(stale.id, [newer, snapshot[0]])
+    current = await writer.load_current(stale.id)
+    assert [type(e) for e in current] == [CompactionSummary, ModelRequest]
+    assert current[0].summary == "newer"
+
+
+async def test_stale_checkpoint_is_retired_once_and_keeps_its_data(caplog):
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stale.id)
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    other = MemoryStream(id=stale.id)
+    await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
+    agent = compacting_agent(CheckpointTestConfig("fine", "again"), knowledge)
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        await agent.ask("one", stream=other)
+        first = caplog.text.count("stale compaction")
+        await agent.ask("two", stream=other)
+    root = checkpoint_root(stale.id)
+    assert first == 1 and caplog.text.count("stale compaction") == 1
+    assert not await store.exists(root + "active.json")
+    assert await store.exists(root + f"retired-{record.revision}.json")
+    assert await store.exists(root + f"checkpoints/{record.revision}.json")
+
+
+class RetireRace(MemoryKnowledgeStore):
+    """Replaces active.json with another revision right after its first read."""
+
+    def __init__(self, other):
+        super().__init__()
+        self.other, self.reads = other, 0
+
+    async def read(self, path):
+        text = await super().read(path)
+        if path.endswith("/active.json"):
+            self.reads += 1
+            if self.reads == 1:
+                await self.write(path, self.other)
+        return text
+
+
+async def test_stale_retirement_skips_a_pointer_replaced_underneath():
+    store = RetireRace("")
+    stale = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stale.id)
+    store.other = record.model_copy(update={"revision": "newer"}).model_dump_json()
+    store.reads = 0
+    other = MemoryStream(id=stale.id)
+    await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(CheckpointTestConfig("fine"), knowledge).ask("go", stream=other)
+    root = checkpoint_root(stale.id)
+    assert json.loads(await store.read(root + "active.json"))["revision"] == "newer"
+    assert not await store.exists(root + f"retired-{record.revision}.json")
+
+
+async def test_empty_history_ignores_the_record_without_retiring_it():
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    empty = MemoryStream(id=stale.id)
+    config = CheckpointTestConfig("fine")
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(config, knowledge).ask("go", stream=empty)
+    assert await store.exists(checkpoint_root(stale.id) + "active.json")
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
