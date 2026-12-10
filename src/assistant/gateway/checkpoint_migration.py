@@ -1,8 +1,11 @@
 """One-time move of compaction checkpoints from the profile store into the chat store."""
 
+import json
 import logging
+import sqlite3
 from pathlib import Path
 
+from ag2.compact import CompactionSummary
 from ag2.events import is_conversational
 from ag2.knowledge import KnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
@@ -16,7 +19,7 @@ from assistant.compaction import (
     load_checkpoint,
     snapshot_recoverable,
 )
-from assistant.gateway.history import ChatEventLog
+from assistant.gateway.history import DROPPED_SEGMENT_RE, ChatEventLog
 
 logger = logging.getLogger(__name__)
 
@@ -47,71 +50,95 @@ async def _copy_missing(src: KnowledgeStore, dst: KnowledgeStore, paths: list[st
     return copied
 
 
-async def _rank(
-    record: CheckpointRecord | None, store: KnowledgeStore, keys: set[str], log: list
-) -> int:
-    """3 summary in the log, 2 boundary in the log, 1 recoverable by snapshot, 0 unusable."""
-    if record is None:
-        return 0
+ATTEMPT_LIMIT = 3
+_TRANSIENT = (sqlite3.OperationalError, OSError)
+
+
+async def _judge(
+    record: CheckpointRecord, store: KnowledgeStore, keys: set[str], log: list
+) -> tuple[int, set[str]]:
+    """Rank 3 summary in the log, 2 boundary in it, 1 recoverable by snapshot, else 0.
+
+    The set holds the source snapshot refs, loaded only when the log does not match."""
     if match := checkpoint_match(record, keys):
-        return match + 1
+        return match + 1, set()
     source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-    return int(snapshot_recoverable(source, log))
+    return int(snapshot_recoverable(source, log)), {event_ref(e) for e in source}
 
 
 async def _migrate_chat(chat: KnowledgeStore, legacy: KnowledgeStore, stream_id: str) -> int:
     root = checkpoint_root(stream_id)
-    log = await ChatEventLog(chat).read_current(stream_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-    keys = {event_ref(e) for e in log if is_conversational(e)}
-    old = await load_checkpoint(legacy, stream_id)
-    current = await load_checkpoint(chat, stream_id)
+    active = root + "active.json"
     copied = 0
-    if old is not None and await _rank(old, legacy, keys, log) > await _rank(
-        current, chat, keys, log
-    ):
-        paths = [p for p in await _walk(legacy, root) if p != root + "active.json"]
-        paths.append(f"{LOG_PREFIX}{old.source_log}.jsonl")
-        copied += await _copy_missing(legacy, chat, paths)
-        await chat.write(root + "active.json", old.model_dump_json())
-        copied += 1
-    sources = [p for p in await _walk(legacy, root + "sources/")]
-    return copied + await _copy_missing(legacy, chat, sources)
+    old = await load_checkpoint(legacy, stream_id)
+    if old is not None:
+        log = await ChatEventLog(chat).read_current(stream_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        keys = {event_ref(e) for e in log if is_conversational(e)}
+        before = await chat.read(active)
+        current = CheckpointRecord.model_validate_json(before) if before else None
+        old_rank, _ = await _judge(old, legacy, keys, log)
+        rank, snapshot = await _judge(current, chat, keys, log) if current else (0, set())
+        newer = rank == 1 and event_ref(CompactionSummary.from_dict(old.summary)) in snapshot
+        if old_rank > rank and not newer:
+            paths = [p for p in await _walk(legacy, root) if p != active]
+            paths.append(f"{LOG_PREFIX}{old.source_log}.jsonl")
+            copied += await _copy_missing(legacy, chat, paths)
+            if await chat.read(active) == before:
+                await chat.write(active, old.model_dump_json())
+                copied += 1
+    return copied + await _copy_missing(legacy, chat, await _walk(legacy, root + "sources/"))
+
+
+def _record(marker: Path, failed: list[str]) -> None:
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"failed": failed}) + "\n")
 
 
 async def migrate_checkpoints(data_dir: Path, chat: KnowledgeStore, legacy: KnowledgeStore) -> None:
-    """Adopt each chat's profile-store checkpoint once; a failed chat leaves no marker."""
+    """Adopt each chat's profile-store checkpoint once.
+
+    A chat that fails for good is named in the marker; transient failures retry up to
+    ``ATTEMPT_LIMIT`` starts."""
     marker = checkpoint_marker(data_dir)
     if marker.exists():
         return
-    failed = copied = chats = 0
+    attempts = marker.with_name(marker.name + ".attempts")
+    failed: list[str] = []
+    transient = 0
+    copied = chats = 0
     try:
         entries = [
-            e for e in await chat.list(LOG_PREFIX) if e.endswith(".jsonl") and ".dropped-" not in e
+            e
+            for e in await chat.list(LOG_PREFIX)
+            if e.endswith(".jsonl") and not DROPPED_SEGMENT_RE.search(e.removesuffix(".jsonl"))
         ]
-    except Exception as exc:
+    except _TRANSIENT as exc:
         logger.warning(
             "Compaction checkpoint migration could not list chats: %s", type(exc).__name__
         )
-        return
+        entries, transient = [], 1
     for entry in entries:
         stream_id = entry.removesuffix(".jsonl")
         try:
             copied += await _migrate_chat(chat, legacy, stream_id)
             chats += 1
         except Exception as exc:
-            failed += 1
+            failed.append(stream_id)
+            transient += isinstance(exc, _TRANSIENT)
             logger.warning(
                 "Compaction checkpoint migration skipped a chat: stream=%s error=%s",
                 stream_id,
                 type(exc).__name__,
             )
     logger.info(
-        "Compaction checkpoint migration: chats=%d files=%d failed=%d", chats, copied, failed
+        "Compaction checkpoint migration: chats=%d files=%d failed=%d", chats, copied, len(failed)
     )
-    if failed:
-        return
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text("1\n")
-    except OSError as exc:
+        tried = int(attempts.read_text()) + 1 if attempts.exists() else 1
+        if transient and tried < ATTEMPT_LIMIT:
+            attempts.parent.mkdir(parents=True, exist_ok=True)
+            attempts.write_text(str(tried))
+            return
+        _record(marker, failed)
+    except (OSError, ValueError) as exc:
         logger.warning("Compaction checkpoint migration marker not written: %s", type(exc).__name__)

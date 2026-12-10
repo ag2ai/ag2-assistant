@@ -972,3 +972,45 @@ async def test_stale_checkpoint_is_retired_once_and_keeps_its_data(caplog):
     assert not await store.exists(root + "active.json")
     assert await store.exists(root + f"retired-{record.revision}.json")
     assert await store.exists(root + f"checkpoints/{record.revision}.json")
+
+
+class RetireRace(MemoryKnowledgeStore):
+    """Replaces active.json with another revision right after its first read."""
+
+    def __init__(self, other):
+        super().__init__()
+        self.other, self.reads = other, 0
+
+    async def read(self, path):
+        text = await super().read(path)
+        if path.endswith("/active.json"):
+            self.reads += 1
+            if self.reads == 1:
+                await self.write(path, self.other)
+        return text
+
+
+async def test_stale_retirement_skips_a_pointer_replaced_underneath():
+    store = RetireRace("")
+    stale = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stale.id)
+    store.other = record.model_copy(update={"revision": "newer"}).model_dump_json()
+    store.reads = 0
+    other = MemoryStream(id=stale.id)
+    await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(CheckpointTestConfig("fine"), knowledge).ask("go", stream=other)
+    root = checkpoint_root(stale.id)
+    assert json.loads(await store.read(root + "active.json"))["revision"] == "newer"
+    assert not await store.exists(root + f"retired-{record.revision}.json")
+
+
+async def test_empty_history_ignores_the_record_without_retiring_it():
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    empty = MemoryStream(id=stale.id)
+    config = CheckpointTestConfig("fine")
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(config, knowledge).ask("go", stream=empty)
+    assert await store.exists(checkpoint_root(stale.id) + "active.json")
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])

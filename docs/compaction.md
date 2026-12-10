@@ -86,6 +86,17 @@ tail become current history. Gateway persistence on failure and cancellation is
 unchanged. After a restart, a current log that predates materialization is
 reconciled with the committed source snapshot before using the checkpoint.
 
+Checkpoints live in the chat store (`chats.db`) beside the chat log, for every
+agent a profile builds. Installs that wrote them to `profile.db` are adopted once at
+startup: each chat's newer checkpoint, its source log and its archived sources are
+copied into the chat store, nothing is deleted from `profile.db`, and
+`.migrations/compaction-checkpoint-store` records the run (and any chat that could not
+be adopted). Transient storage errors retry for up to three starts.
+
+A checkpoint whose boundary and summary are both absent from the chat's history is
+stale: the turn ignores it and its `active.json` is renamed `retired-<revision>.json`.
+The data stays on disk.
+
 The event archive retains original messages, tool results and Cards for complete
 UI replay. Chat deletion removes both archive segments and checkpoint data.
 Checkpoints are isolated by Chat, including Chats sharing one Profile Agent.

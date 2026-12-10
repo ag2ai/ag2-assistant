@@ -316,8 +316,11 @@ async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent])
 
 async def retire_checkpoint(store: KnowledgeStore, stream_id: object, record: CheckpointRecord):
     """Move a stale active pointer aside, keeping its data."""
-    logger.warning("Retiring stale compaction checkpoint absent from history: stream=%s", stream_id)
     root = checkpoint_root(stream_id)
+    raw = await store.read(root + "active.json")
+    if not raw or CheckpointRecord.model_validate_json(raw).revision != record.revision:
+        return
+    logger.warning("Retiring stale compaction checkpoint absent from history: stream=%s", stream_id)
     await store.write(root + f"retired-{record.revision}.json", record.model_dump_json())
     await store.delete(root + "active.json")
 
@@ -963,7 +966,9 @@ class CheckpointMiddleware(BaseMiddleware):
                 for e in await context.stream.history.get_events()
                 if is_conversational(e)
             }
-            if not checkpoint_match(record, keys):
+            if not keys:
+                record = None
+            elif not checkpoint_match(record, keys):
                 await retire_checkpoint(store, context.stream.id, record)
                 record = None
         session = CompactionSession(self.strategy, store, self.actor, record=record, trim=self.trim)

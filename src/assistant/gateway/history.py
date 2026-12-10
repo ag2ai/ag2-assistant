@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -13,6 +14,9 @@ from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 
 from assistant.compaction import checkpoint_root, recover_checkpoint_history
+
+# An event-log segment file is ``{stream_id}.jsonl`` or ``{stream_id}.dropped-N.jsonl``.
+DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 
 class ChatEventLog(EventLogWriter):

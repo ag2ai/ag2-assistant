@@ -1,12 +1,15 @@
 """Compaction checkpoints move once from the profile store into the chat store."""
 
+import json
+import sqlite3
+
 import pytest
 from ag2.compact import CompactionSummary
 from ag2.events import ModelMessage, ModelRequest, ModelResponse
 from ag2.knowledge import MemoryKnowledgeStore, SqliteKnowledgeStore
 from ag2.stream import MemoryStream
 
-from assistant.compaction import CHECKPOINT_SCHEMA, checkpoint_root, load_checkpoint
+from assistant.compaction import CHECKPOINT_SCHEMA, checkpoint_root, event_ref, load_checkpoint
 from assistant.config import Config
 from assistant.gateway.checkpoint_migration import checkpoint_marker, migrate_checkpoints
 from assistant.gateway.core import Gateway
@@ -160,18 +163,66 @@ async def test_migration_runs_once_then_is_skipped(tmp_path):
     assert not await chat.exists(root + "sources/" + "cd" * 32 + ".txt")
 
 
-async def test_failed_chat_leaves_no_marker_and_next_start_resumes(tmp_path):
-    chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+class FlakyLegacy(MemoryKnowledgeStore):
+    """A profile store whose reads fail while ``broken`` is set."""
+
+    broken = True
+
+    async def read(self, path):
+        if self.broken and path.startswith("/compaction/"):
+            raise sqlite3.OperationalError("database is locked")
+        return await super().read(path)
+
+
+def marker_failed(data_dir):
+    return json.loads(checkpoint_marker(data_dir).read_text())["failed"]
+
+
+async def test_transient_failure_retries_then_resumes_on_a_later_start(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), FlakyLegacy()
     await persist_log(chat, long_history())
-    root = checkpoint_root(CHAT)
-    await legacy.write(root + "sources/" + "ab" * 32 + ".txt", "one")
-    await legacy.write(root + "active.json", "{not json")
+    source = checkpoint_root(CHAT) + "sources/" + "ab" * 32 + ".txt"
+    await MemoryKnowledgeStore.write(legacy, source, "one")
     await migrate_checkpoints(tmp_path, chat, legacy)
     assert not checkpoint_marker(tmp_path).exists()
-    await legacy.delete(root + "active.json")
+    legacy.broken = False
     await migrate_checkpoints(tmp_path, chat, legacy)
-    assert checkpoint_marker(tmp_path).exists()
-    assert await chat.exists(root + "sources/" + "ab" * 32 + ".txt")
+    assert marker_failed(tmp_path) == []
+    assert await chat.read(source) == "one"
+
+
+async def test_transient_failure_is_retried_only_a_few_starts(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), FlakyLegacy()
+    await persist_log(chat, long_history())
+    await MemoryKnowledgeStore.write(legacy, checkpoint_root(CHAT) + "sources/x.txt", "one")
+    for _ in range(2):
+        await migrate_checkpoints(tmp_path, chat, legacy)
+        assert not checkpoint_marker(tmp_path).exists()
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert marker_failed(tmp_path) == [CHAT]
+
+
+async def test_chat_that_never_heals_is_recorded_and_not_retried(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    stream = await compact(legacy, long_history())
+    await chat.write(f"/log/{CHAT}.jsonl", "{not json")
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert marker_failed(tmp_path) == [CHAT]
+    later = checkpoint_root(CHAT) + "sources/" + "ab" * 32 + ".txt"
+    await legacy.write(later, "late")
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert not await chat.exists(later)
+    assert stream is not None
+
+
+async def test_without_a_legacy_record_the_chat_log_is_never_read(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    await chat.write(f"/log/{CHAT}.jsonl", "{not json")
+    source = checkpoint_root(CHAT) + "sources/" + "ab" * 32 + ".txt"
+    await legacy.write(source, "kept")
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert marker_failed(tmp_path) == []
+    assert await chat.read(source) == "kept"
 
 
 async def test_corrupt_legacy_record_blocks_neither_start_nor_turn(paths):
@@ -183,7 +234,7 @@ async def test_corrupt_legacy_record_blocks_neither_start_nor_turn(paths):
     model = CheckpointTestConfig("fine")
     await run_turn(config, model)
     assert answer_calls(model)
-    assert not checkpoint_marker(config.data_dir).exists()
+    assert marker_failed(config.data_dir) == [CHAT]
 
 
 async def test_sources_without_a_checkpoint_are_copied(tmp_path):
@@ -242,6 +293,76 @@ async def test_matching_chat_record_is_kept_and_nothing_is_overwritten(tmp_path)
     assert await load_checkpoint(chat, CHAT) == record
     assert not await chat.exists(root + "skills/x.txt")
     assert await chat.read(root + "sources/" + "ab" * 32 + ".txt") == "chat copy"
+
+
+class RacingStore(MemoryKnowledgeStore):
+    """Rewrites active.json right after its first read, as a concurrent writer would."""
+
+    def __init__(self, raced):
+        super().__init__()
+        self.raced, self.reads = raced, 0
+
+    async def read(self, path):
+        text = await super().read(path)
+        if path.endswith("/active.json"):
+            self.reads += 1
+            if self.reads == 1:
+                await self.write(path, self.raced)
+        return text
+
+
+async def test_migration_skips_a_chat_pointer_that_changed_underneath(tmp_path):
+    chat, legacy = RacingStore("raced"), MemoryKnowledgeStore()
+    stream = await compact(legacy, long_history())
+    await persist_log(chat, list(await stream.history.get_events()))
+    chat.reads = 0
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert await chat.read(checkpoint_root(CHAT) + "active.json") == "raced"
+
+
+async def test_chat_checkpoint_of_an_interrupted_newer_compaction_is_kept(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    first = await compact(legacy, long_history())
+    log = list(await first.history.get_events())
+    old = await load_checkpoint(legacy, CHAT)
+    await compact(chat, [*log, *long_history("more")])
+    newer = await load_checkpoint(chat, CHAT)
+    assert newer.boundary not in {event_ref(e) for e in log}
+    await persist_log(chat, log)
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert await load_checkpoint(chat, CHAT) == newer
+    assert newer != old
+
+
+async def test_log_ids_that_merely_contain_dropped_are_chats_but_segments_are_not(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    await persist_log(chat, [ModelRequest.ensure_request(["hi"])], "project.dropped-notes")
+    await chat.write(f"/log/{CHAT}.dropped-1.jsonl", "")
+    name = "ab" * 32 + ".txt"
+    for stream_id in ("project.dropped-notes", f"{CHAT}.dropped-1"):
+        await legacy.write(checkpoint_root(stream_id) + "sources/" + name, "x")
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert await chat.exists(checkpoint_root("project.dropped-notes") + "sources/" + name)
+    assert not await chat.exists(checkpoint_root(f"{CHAT}.dropped-1") + "sources/" + name)
+
+
+async def test_memory_off_profile_still_adopts_its_leftover_profile_store(paths):
+    config = Config.for_paths(paths)
+    chat, profile = seed(config)
+    await persist_log(chat, [ModelRequest.ensure_request(["hi"])])
+    source = checkpoint_root(CHAT) + "sources/" + "ab" * 32 + ".txt"
+    await profile.write(source, "leftover")
+    chat.close(), profile.close()
+    gateway = Gateway(
+        config, memory=False, agent_factory=checkpoint_factory(CheckpointTestConfig("x"))
+    )
+    await gateway.start()
+    await gateway.close()
+    chat, _ = seed(config)
+    try:
+        assert await chat.read(source) == "leftover"
+    finally:
+        chat.close()
 
 
 if __name__ == "__main__":
