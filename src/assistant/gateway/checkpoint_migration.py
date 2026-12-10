@@ -112,7 +112,8 @@ async def migrate_checkpoints(data_dir: Path, chat: KnowledgeStore, legacy: Know
             for e in await chat.list(LOG_PREFIX)
             if e.endswith(".jsonl") and not DROPPED_SEGMENT_RE.search(e.removesuffix(".jsonl"))
         ]
-    except _TRANSIENT as exc:
+    except Exception as exc:
+        # A failed listing never stops start; it retries like a transient error.
         logger.warning(
             "Compaction checkpoint migration could not list chats: %s", type(exc).__name__
         )

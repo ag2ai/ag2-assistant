@@ -202,6 +202,19 @@ async def test_transient_failure_is_retried_only_a_few_starts(tmp_path):
     assert marker_failed(tmp_path) == [CHAT]
 
 
+class BrokenListing(MemoryKnowledgeStore):
+    async def list(self, prefix):
+        raise RuntimeError("listing failed")
+
+
+async def test_a_failed_chat_listing_never_stops_start_and_is_retried(tmp_path):
+    await migrate_checkpoints(tmp_path, BrokenListing(), MemoryKnowledgeStore())
+    assert not checkpoint_marker(tmp_path).exists()
+    for _ in range(2):
+        await migrate_checkpoints(tmp_path, BrokenListing(), MemoryKnowledgeStore())
+    assert marker_failed(tmp_path) == []
+
+
 async def test_chat_that_never_heals_is_recorded_and_not_retried(tmp_path):
     chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
     stream = await compact(legacy, long_history())

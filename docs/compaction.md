@@ -91,7 +91,10 @@ agent a profile builds. Installs that wrote them to `profile.db` are adopted onc
 startup: each chat's newer checkpoint, its source log and its archived sources are
 copied into the chat store, nothing is deleted from `profile.db`, and
 `.migrations/compaction-checkpoint-store` records the run (and any chat that could not
-be adopted). Transient storage errors retry for up to three starts.
+be adopted). Transient storage errors retry for up to three starts. A chat listed as
+failed keeps its chat-store checkpoint; if that checkpoint is stale, the turn retires it
+(below) instead of failing. Each failure is logged as `Compaction checkpoint migration
+skipped a chat: stream=...`, so search the runtime log for that line to find them.
 
 A checkpoint whose boundary and summary are both absent from the chat's history is
 stale: the turn ignores it and its `active.json` is renamed `retired-<revision>.json`.
