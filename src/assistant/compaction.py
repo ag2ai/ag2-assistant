@@ -292,10 +292,12 @@ async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent])
         return current
     source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
     snapshot = {event_ref(event) for event in source}
-    summaries = [event for event in current if isinstance(event, CompactionSummary)]
-    # Merge only a log that predates this checkpoint; a newer summary means it is stale.
-    if not any(event_ref(e) in snapshot for e in current if is_conversational(e)) or any(
-        event_ref(e) not in snapshot for e in summaries
+    conversation = [event for event in current if is_conversational(event)]
+    summaries = [event for event in conversation if isinstance(event, CompactionSummary)]
+    # Merge only an empty log or one that predates this checkpoint; a newer summary means stale.
+    if conversation and (
+        not any(event_ref(e) in snapshot for e in conversation)
+        or any(event_ref(e) not in snapshot for e in summaries)
     ):
         return current
     unique = {event_ref(event): event for event in [*source, *current]}

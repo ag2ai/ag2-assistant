@@ -937,6 +937,16 @@ async def test_load_current_does_not_resurrect_a_stale_checkpoint(caplog):
     assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
 
 
+async def test_load_current_restores_the_snapshot_for_an_empty_log():
+    store = MemoryKnowledgeStore()
+    stream = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stream.id)
+    snapshot = await EventLogWriter(store).load(record.source_log)
+    writer = ChatEventLog(store)
+    await writer.persist(stream.id, [])
+    assert len(await writer.load_current(stream.id)) == len(snapshot)
+
+
 async def test_load_current_ignores_checkpoint_when_log_starts_with_a_newer_summary():
     store = MemoryKnowledgeStore()
     stale = await _checkpointed_stream(store)
