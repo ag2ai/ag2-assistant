@@ -87,7 +87,7 @@ unchanged. After a restart, a current log that predates materialization is
 reconciled with the committed source snapshot before using the checkpoint.
 
 Checkpoints live in the chat store (`chats.db`) beside the chat log, for every
-agent a profile builds. Installs that wrote them to `profile.db` are adopted once at
+chat agent a profile builds (ACP agents keep their own streams). Installs that wrote them to `profile.db` are adopted once at
 startup: each chat's newer checkpoint, its source log and its archived sources are
 copied into the chat store, nothing is deleted from `profile.db`, and
 `.migrations/compaction-checkpoint-store` records the run (and any chat that could not

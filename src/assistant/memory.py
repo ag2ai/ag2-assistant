@@ -418,8 +418,9 @@ def build_compaction_config(
 ) -> KnowledgeConfig:
     """Bound history with model or the Turn's model without persisting profile memory."""
 
+    # store holds checkpoints only; the plugin keeps a scratch store so its writes never fail a turn.
     return KnowledgeConfig(
-        store=store if store is not None else MemoryKnowledgeStore(),
+        store=MemoryKnowledgeStore(),
         expose_tool=False,
         write_event_log=False,
         compact=CheckpointCompact(limits or CompactionLimits(max_tokens=max_tokens), store, model),

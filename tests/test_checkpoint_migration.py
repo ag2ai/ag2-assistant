@@ -207,12 +207,27 @@ class BrokenListing(MemoryKnowledgeStore):
         raise RuntimeError("listing failed")
 
 
-async def test_a_failed_chat_listing_never_stops_start_and_is_retried(tmp_path):
-    await migrate_checkpoints(tmp_path, BrokenListing(), MemoryKnowledgeStore())
+async def test_a_failed_chat_listing_never_stops_start_and_never_writes_the_marker(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    stream = await compact(legacy, long_history())
+    await persist_log(chat, list(await stream.history.get_events()))
+    for _ in range(4):
+        await migrate_checkpoints(tmp_path, BrokenListing(), legacy)
     assert not checkpoint_marker(tmp_path).exists()
-    for _ in range(2):
-        await migrate_checkpoints(tmp_path, BrokenListing(), MemoryKnowledgeStore())
-    assert marker_failed(tmp_path) == []
+    await migrate_checkpoints(tmp_path, chat, legacy)
+    assert await chat.exists(checkpoint_root(CHAT) + "active.json")
+
+
+async def test_an_unreadable_attempt_count_still_lets_the_marker_be_written(tmp_path):
+    chat, legacy = MemoryKnowledgeStore(), FlakyLegacy()
+    await persist_log(chat, long_history())
+    await MemoryKnowledgeStore.write(legacy, checkpoint_root(CHAT) + "sources/x.txt", "one")
+    attempts = checkpoint_marker(tmp_path).with_name(checkpoint_marker(tmp_path).name + ".attempts")
+    attempts.parent.mkdir(parents=True)
+    attempts.write_text("garbage")
+    for _ in range(3):
+        await migrate_checkpoints(tmp_path, chat, legacy)
+    assert marker_failed(tmp_path) == [CHAT]
 
 
 async def test_chat_that_never_heals_is_recorded_and_not_retried(tmp_path):

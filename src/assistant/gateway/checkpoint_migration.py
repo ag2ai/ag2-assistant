@@ -89,6 +89,13 @@ async def _migrate_chat(chat: KnowledgeStore, legacy: KnowledgeStore, stream_id:
     return copied + await _copy_missing(legacy, chat, await _walk(legacy, root + "sources/"))
 
 
+def _attempts(path: Path) -> int:
+    try:
+        return int(path.read_text())
+    except OSError, ValueError:
+        return 0
+
+
 def _record(marker: Path, failed: list[str]) -> None:
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"failed": failed}) + "\n")
@@ -113,11 +120,11 @@ async def migrate_checkpoints(data_dir: Path, chat: KnowledgeStore, legacy: Know
             if e.endswith(".jsonl") and not DROPPED_SEGMENT_RE.search(e.removesuffix(".jsonl"))
         ]
     except Exception as exc:
-        # A failed listing never stops start; it retries like a transient error.
+        # A failed listing examined nothing: write no marker, so a later start adopts.
         logger.warning(
             "Compaction checkpoint migration could not list chats: %s", type(exc).__name__
         )
-        entries, transient = [], 1
+        return
     for entry in entries:
         stream_id = entry.removesuffix(".jsonl")
         try:
@@ -135,7 +142,7 @@ async def migrate_checkpoints(data_dir: Path, chat: KnowledgeStore, legacy: Know
         "Compaction checkpoint migration: chats=%d files=%d failed=%d", chats, copied, len(failed)
     )
     try:
-        tried = int(attempts.read_text()) + 1 if attempts.exists() else 1
+        tried = _attempts(attempts) + 1
         if transient and tried < ATTEMPT_LIMIT:
             attempts.parent.mkdir(parents=True, exist_ok=True)
             attempts.write_text(str(tried))
