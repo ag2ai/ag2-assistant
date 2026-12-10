@@ -34,6 +34,7 @@ from ag2.a2ui.events import A2UIMessageEvent
 from ag2.agent import AgentRun
 from ag2.context import ConversationContext
 from ag2.events import (
+    BaseEvent,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
@@ -60,6 +61,7 @@ from assistant.a2ui import (
     tolerant_a2ui_middleware,
 )
 from assistant.a2ui_skill import a2ui_available
+from assistant.acp.chats import purge_history_for_chat, stored_room_context_marker
 from assistant.activity import Activity, ActivityMiddleware
 from assistant.agent import (
     ACP_PROVIDERS,
@@ -124,6 +126,7 @@ from assistant.resources import (
     SharedEnvironment,
     fingerprint,
 )
+from assistant.room_context import RoomContextSession
 from assistant.secrets import KEY_ENV, OLLAMA_BASE_ENV, SecretStore
 from assistant.self_tools import build_self_tools
 from assistant.settings import profile_settings
@@ -803,25 +806,33 @@ class Gateway:
         async with self._event_commit_lock:
             yield self._emit_event
 
-    async def emit_event(self, chat_id: str, event) -> None:
-        """Publish and persist an external event on the Chat's typed stream."""
+    async def emit_event(self, chat_id: str, event) -> bool:
+        """Publish an external event and acknowledge durable persistence."""
         async with self.event_transaction() as emit:
-            await emit(chat_id, event)
+            return await emit(chat_id, event)
 
-    async def _emit_event(self, chat_id: str, event) -> None:
+    async def _emit_event(self, chat_id: str, event) -> bool:
         """Publish one event while the caller holds the event transaction."""
         stream = await self.stream_for(chat_id)
-        try:
-            await ConversationContext(stream=stream).send(event)
-        except Exception as exc:
-            log_suppressed("external stream event emit", exc, chat_id=chat_id)
-            return
-        if self._writer is not None:
+        marker = isinstance(event, RoomContextSession)
+        if not marker or not any(
+            isinstance(saved, RoomContextSession) for saved in await stream.history.get_events()
+        ):
             try:
-                await self._persist_log(chat_id, stream)
+                await ConversationContext(stream=stream).send(event)
             except Exception as exc:
-                log_suppressed("external stream event persist", exc, chat_id=chat_id)
-                # Persistence is best-effort; the live event still went out.
+                log_suppressed("external stream event emit", exc, chat_id=chat_id)
+                return False
+        if self._writer is None:
+            return False
+        try:
+            saved_events = await self._persist_log(chat_id, stream)
+        except Exception as exc:
+            log_suppressed("external stream event persist", exc, chat_id=chat_id)
+            return False
+        if marker:
+            return any(isinstance(saved, RoomContextSession) for saved in saved_events)
+        return event in saved_events
 
     async def _get_stream(self, chat_id: str):
         """Hydrate one stream and its activity projection without concurrent replacements."""
@@ -980,12 +991,14 @@ class Gateway:
         assert self._event_store is not None
         return await self._event_store.read(f"{LOG_PREFIX}{chat_id}.jsonl")
 
-    async def _persist_log(self, chat_id: str, stream) -> None:
+    async def _persist_log(self, chat_id: str, stream) -> list[BaseEvent]:
         """Write the stream's events as the chat's log and remember the stored text."""
         assert self._writer is not None
         async with self._log_locks.setdefault(chat_id, asyncio.Lock()):
-            await self._writer.persist(chat_id, list(await stream.history.get_events()))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            events = list(await stream.history.get_events())
+            await self._writer.persist(chat_id, events)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             self._synced[chat_id] = await self._log_fingerprint(chat_id)
+            return events
 
     async def _log_fingerprint(self, chat_id: str) -> str | None:
         """The sha256 of the chat's stored log, hashed in a worker thread."""
@@ -1820,11 +1833,16 @@ class Gateway:
         profile is saved."""
         store = self._knowledge_store
         assert store is not None
+        events = list(await stream.history.get_events())
+        if any(isinstance(event, RoomContextSession) for event in events):
+            return
+        if self._event_store is not None and await stored_room_context_marker(
+            self._event_store, config.paths, chat_id, profile=config.data_dir.name
+        ):
+            return
         path = bookmark_path(chat_id)
         bookmark = await store.read(path)
-        unread, start = unread_events(
-            await stream.history.get_events(), bookmark, config.memory.aggregate_every_n_turns
-        )
+        unread, start = unread_events(events, bookmark, config.memory.aggregate_every_n_turns)
         if not unread:
             return
         if start and start != bookmark:
@@ -2062,8 +2080,6 @@ class Gateway:
         The ACP history has to go with it: it carries this chat's id, so a session
         resumed after the delete would rehydrate that id and write the Chat back.
         """
-        from assistant.acp.chats import purge_history_for_chat
-
         if self._event_store is None:
             return False
         async with self._chat_lock(chat_id), self.event_transaction():

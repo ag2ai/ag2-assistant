@@ -16,6 +16,7 @@ from assistant.compaction import (
 )
 from assistant.gateway.history import ChatEventLog
 from assistant.memory import build_compaction_config
+from assistant.room_context import TransientRoomContextInput
 from tests.support.apps import compacting_agent
 from tests.support.fakes import CheckpointTestConfig
 
@@ -68,6 +69,19 @@ def test_a_retained_skill_request_is_neither_stamped_nor_compared():
     ]
     assert texts(stamp_requests(events)) == [
         ["skill text"],
+        ["one", "[Sent: Thu 5 Mar 2026 23:14 UTC]"],
+        ["two"],
+    ]
+
+
+def test_transient_room_context_is_neither_stamped_nor_compared():
+    events = [
+        request("room reference", at(23, 14), kind=TransientRoomContextInput),
+        request("one", at(23, 14)),
+        request("two", at(23, 14, 30)),
+    ]
+    assert texts(stamp_requests(events)) == [
+        ["room reference"],
         ["one", "[Sent: Thu 5 Mar 2026 23:14 UTC]"],
         ["two"],
     ]

@@ -8,12 +8,16 @@ from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal
+from functools import partial
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
+import httpx2
 from ag2 import Agent, tool
+from ag2.acp.client import ACPClient
 from ag2.annotations import Context
 from ag2.compact import CompactionSummary, snap
 from ag2.config import ModelConfig
+from ag2.config.client import LLMClient
 from ag2.context import ConversationContext
 from ag2.events import (
     BaseEvent,
@@ -45,6 +49,30 @@ from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict
 
+from assistant.room_context import (
+    TransientRoomContextInput,
+    call_room_model,
+    room_context_for,
+    room_context_input,
+)
+
+if TYPE_CHECKING:
+    from ag2.config.anthropic.config import AnthropicConfig
+    from ag2.config.gemini.config import GeminiConfig, VertexAIConfig
+    from ag2.config.ollama.config import OllamaConfig
+    from ag2.config.openai.config import OpenAICompletionsConfig, OpenAIResponsesConfig
+else:
+    from ag2.config import (
+        AnthropicConfig,
+        GeminiConfig,
+        OllamaConfig,
+        OpenAICompletionsConfig,
+        OpenAIResponsesConfig,
+        VertexAIConfig,
+    )
+
+RoomInput = Callable[[], TransientRoomContextInput]
+
 
 def event_ref(event: BaseEvent) -> str:
     payload = [f"{type(event).__module__}.{type(event).__qualname__}", event.to_dict()]
@@ -71,7 +99,9 @@ def stamp_requests(events: Sequence[BaseEvent]) -> list[BaseEvent]:
     stamped: list[BaseEvent] = []
     previous = ""
     for event in events:
-        if isinstance(event, ModelRequest) and not isinstance(event, RetainedSkillRequest):
+        if isinstance(event, ModelRequest) and not isinstance(
+            event, (RetainedSkillRequest, TransientRoomContextInput)
+        ):
             sent = _sent_at(event)
             if sent != previous:
                 request = copy(event)
@@ -197,8 +227,18 @@ def request_tokens(
     fixed = "\n".join(prompt) + json.dumps(
         [list(tools), response_schema], default=_json_value, sort_keys=True
     )
-    conversation = [event for event in events if is_conversational(event)]
-    return (len(fixed) + 3) // 4 + sum(estimated_tokens(event, 4) + 8 for event in conversation)
+    conversation = [
+        event
+        for event in events
+        if is_conversational(event) or isinstance(event, TransientRoomContextInput)
+    ]
+    return (len(fixed) + 3) // 4 + sum(
+        estimated_tokens(
+            ModelRequest(event.parts) if isinstance(event, TransientRoomContextInput) else event, 4
+        )
+        + 8
+        for event in conversation
+    )
 
 
 def stamped_tokens(
@@ -523,7 +563,20 @@ class CheckpointCompact:
             projected.append(duplicate)
         return projected
 
-    async def guard(self, events, context, config, *, tools, response_schema):
+    def protected_events(self, events, session, room_input: RoomInput | None, *, needed=None):
+        skills = self.skill_events(events, session, needed)
+        return skills if room_input is None else [room_input(), *skills]
+
+    async def guard(
+        self,
+        events,
+        context,
+        config,
+        *,
+        tools,
+        response_schema,
+        room_input: RoomInput | None = None,
+    ):
         session = context.dependencies[CompactionSession]
         await self.hydrate(session, context)
         raw = list(await context.stream.history.get_events())
@@ -546,13 +599,13 @@ class CheckpointCompact:
             raw = list(await context.stream.history.get_events())
         original = self.project(events, session.record)
         source = self.deduplicate(original, session)
-        protected = self.skill_events(source, session)
+        protected = self.protected_events(source, session, room_input)
         budget = self.limits.max_tokens
         if budget <= 0:
             return [*protected, *source]
-        fixed = request_tokens(protected, context.prompt, tools, response_schema)
-        available = budget - fixed
+        available = budget - request_tokens(protected, context.prompt, tools, response_schema)
         projected = await self.excerpt(source, session, context, available, cached_only=True)
+        protected = self.protected_events(projected, session, room_input)
         if (
             stamped_tokens([*protected, *projected], context.prompt, tools, response_schema)
             <= budget
@@ -561,9 +614,11 @@ class CheckpointCompact:
         spent: list[UsageEvent] = []
         calls = [0]
         try:
+            available = budget - request_tokens(protected, context.prompt, tools, response_schema)
             if available <= 0:
                 raise ContextBudgetError("Instructions and tool schemas exceed the input budget")
             reduced = await self.excerpt(source, session, context, available)
+            protected = self.protected_events(reduced, session, room_input)
             if (
                 stamped_tokens([*protected, *reduced], context.prompt, tools, response_schema)
                 <= budget
@@ -574,27 +629,38 @@ class CheckpointCompact:
                     agent=session.actor, strategy=type(self).__name__, event_count=len(original)
                 )
             )
-            reduced = await self.checkpoint(
-                original,
-                reduced,
-                raw,
-                session,
-                context,
-                config,
-                available,
-                spent,
-                calls,
-                tools,
-                response_schema,
-            )
-            protected = self.skill_events(reduced, session)
-            if (
+            protected = self.protected_events(reduced, session, room_input)
+            while (
                 stamped_tokens([*protected, *reduced], context.prompt, tools, response_schema)
                 > budget
             ):
-                raise ContextBudgetError(
-                    "The latest request and protected context exceed the input budget"
-                )
+                fixed = request_tokens(protected, context.prompt, tools, response_schema)
+                try:
+                    reduced = await self.checkpoint(
+                        original,
+                        reduced,
+                        raw,
+                        session,
+                        context,
+                        config,
+                        budget - fixed,
+                        spent,
+                        calls,
+                        tools,
+                        response_schema,
+                        room_input,
+                    )
+                except ContextBudgetError:
+                    protected = self.protected_events(reduced, session, room_input)
+                    if (
+                        room_input is None
+                        or request_tokens(protected, context.prompt, tools, response_schema)
+                        >= fixed
+                    ):
+                        raise
+                else:
+                    protected = self.protected_events(reduced, session, room_input)
+                    break
         except BaseException as exc:
             error = str(exc) or (
                 "Compaction cancelled"
@@ -642,10 +708,31 @@ class CheckpointCompact:
         calls,
         tools,
         response_schema,
+        room_input: RoomInput | None,
     ):
         target_budget = max(1, int(available * self.limits.target_ratio))
         checkpoint_allowance = max(1, int(available * self.limits.checkpoint_ratio))
-        checkpoint_budget = max(1, min(self.limits.summary_max_tokens, checkpoint_allowance))
+
+        def source_fits() -> bool:
+            if room_input is None:
+                return False
+            protected = self.protected_events(reduced, session, room_input)
+            return (
+                stamped_tokens([*protected, *reduced], context.prompt, tools, response_schema)
+                <= self.limits.max_tokens
+            )
+
+        def summary_budget() -> int:
+            current = available
+            if room_input is not None:
+                protected = self.protected_events(reduced, session, room_input)
+                current = self.limits.max_tokens - request_tokens(
+                    protected, context.prompt, tools, response_schema
+                )
+            return max(
+                1, min(self.limits.summary_max_tokens, int(current * self.limits.checkpoint_ratio))
+            )
+
         latest = next((e for e in reversed(original) if isinstance(e, ModelRequest)), None)
         latest_size = estimated_tokens(latest, 4) + 8 if latest else 0
         count = tokens = 0
@@ -666,12 +753,16 @@ class CheckpointCompact:
             tail = [latest, *tail]
         previous = session.record.data if session.record else None
         data = await self.summarize(
-            prefix, previous, session, context, config, checkpoint_budget, spent, calls, latest
+            prefix, previous, session, context, config, summary_budget, spent, calls, latest
         )
         while True:
+            if source_fits():
+                return reduced
             summary = CompactionSummary(summary=data.model_dump_json(), event_count=len(prefix))
             candidate = [summary, *tail]
-            protected = self.skill_events(candidate, session, set(data.needed_skills))
+            protected = self.protected_events(
+                candidate, session, room_input, needed=set(data.needed_skills)
+            )
             if (
                 stamped_tokens([*protected, *candidate], context.prompt, tools, response_schema)
                 <= self.limits.max_tokens
@@ -688,7 +779,7 @@ class CheckpointCompact:
                 session,
                 context,
                 config,
-                checkpoint_budget,
+                summary_budget,
                 spent,
                 calls,
                 latest,
@@ -734,15 +825,25 @@ class CheckpointCompact:
         await EventLogWriter(session.store).persist(source_log, raw)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         root = checkpoint_root(context.stream.id)
         await session.store.write(root + f"checkpoints/{revision}.json", record.model_dump_json())
+        if source_fits():
+            return reduced
         await session.store.write(root + "active.json", record.model_dump_json())
         session.record = record
         session.changed = True
         return candidate
 
     async def summarize(
-        self, prefix, previous, session, context, config, target, spent, calls, latest
+        self,
+        prefix,
+        previous,
+        session,
+        context,
+        config,
+        budget: Callable[[], int],
+        spent,
+        calls,
+        latest,
     ):
-        target = min(target, self.limits.summary_max_tokens)
         resolver = context.dependencies.get(SkillResolver)
         available_skills = sorted(
             {
@@ -781,10 +882,11 @@ class CheckpointCompact:
             "resource_refs must be exact entries from available_resources, or []. "
             "Do not put artifact paths, tool names or inferred resources in resource_refs. "
             "Evidence refs must come from source_ref, source_refs or previous evidence refs. "
-            f"Aim for {max(1, target // 2)} output tokens; the hard limit is {target}. "
         )
         fragments = []
-        projected = await self.excerpt(self.deduplicate(prefix, session), session, context, target)
+        projected = await self.excerpt(
+            self.deduplicate(prefix, session), session, context, budget()
+        )
         grouped = {ref for event in prefix for ref in summary_refs(event)[1:]}
         for event, excerpt in zip(prefix, projected, strict=True):
             if event_ref(event) in grouped:
@@ -836,7 +938,11 @@ class CheckpointCompact:
             if calls[0] >= self.limits.max_calls:
                 raise ContextBudgetError("Compaction exceeded its configured model-call limit")
             state = data.model_dump() if data else None
-            header = instructions + json.dumps(
+            target = budget()
+            header = (
+                instructions
+                + f"Aim for {max(1, target // 2)} output tokens; the hard limit is {target}. "
+            ) + json.dumps(
                 {
                     "available_skills": available_skills,
                     "available_resources": available_resources,
@@ -899,7 +1005,7 @@ class CheckpointCompact:
                 raise ValueError("Checkpoint summarizer returned tool calls")
             data = CheckpointData.model_validate_json(response.content or "")
             data.needed_skills = sorted(set(data.needed_skills) | session.required_skills)
-            if len(data.model_dump_json()) // 4 > target:
+            if len(data.model_dump_json()) // 4 > budget():
                 raise ContextBudgetError("Checkpoint exceeds its configured token allowance")
             if not set(data.needed_skills) <= set(available_skills):
                 raise ValueError("Checkpoint refers to a Skill absent from the held catalog")
@@ -950,8 +1056,16 @@ class CheckpointMiddleware(BaseMiddleware):
 class BudgetedModelConfig:
     """Adapt the resolved configuration without wrapping maintenance calls."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(
+        self,
+        config: ModelConfig,
+        *,
+        room_context_supported: bool = True,
+        make_room_http_client: Callable[[], httpx2.AsyncClient] | None = None,
+    ) -> None:
         self.config = config
+        self.room_context_supported = room_context_supported
+        self.make_room_http_client = make_room_http_client
 
     @property
     def model(self):
@@ -962,21 +1076,49 @@ class BudgetedModelConfig:
         return self.config.provider
 
     def copy(self):
-        return BudgetedModelConfig(self.config.copy())
+        return BudgetedModelConfig(
+            self.config.copy(),
+            room_context_supported=self.room_context_supported,
+            make_room_http_client=self.make_room_http_client,
+        )
 
     def create_files_client(self):
         return self.config.create_files_client()
 
     def create(self):
-        return BudgetedClient(self.config.create(), self.config)
+        model = self.config
+        client: LLMClient
+        if (
+            self.room_context_supported
+            and self.make_room_http_client is not None
+            and _is_room_http_config(model)
+            and model.http_client is None
+        ):
+            client = partial(
+                call_room_model,
+                lambda network: model.copy(http_client=network).create(),
+                self.make_room_http_client,
+            )
+        else:
+            client = model.create()
+        return BudgetedClient(client, model, room_context_supported=self.room_context_supported)
 
 
 class BudgetedClient:
-    def __init__(self, client, config) -> None:
+    def __init__(self, client, config, *, room_context_supported: bool = True) -> None:
         self.client, self.config = client, config
+        self.room_context_supported = room_context_supported
 
     async def __call__(self, messages, context, **options):
         session = context.dependencies.get(CompactionSession)
+        prepared = room_context_for(context)
+        room_input: RoomInput | None = None
+        if prepared is not None:
+            messages = [e for e in messages if not isinstance(e, TransientRoomContextInput)]
+            if not isinstance(self.client, ACPClient):
+                room_input = partial(
+                    room_context_input, prepared, supported=self.room_context_supported
+                )
         if session is not None:
             options["tools"] = tuple(options.get("tools", ()))
             messages = await session.strategy.guard(
@@ -985,26 +1127,72 @@ class BudgetedClient:
                 self.config,
                 tools=options["tools"],
                 response_schema=options.get("response_schema"),
+                room_input=room_input,
             )
-        if session is not None and session.trim is not None:
-            messages = session.trim(messages)
-        return await self.client(stamp_requests(messages), context, **options)
+            if session.trim is not None:
+                messages = session.trim(messages)
+        if room_input is not None:
+            messages = [
+                room_input(),
+                *(e for e in messages if not isinstance(e, TransientRoomContextInput)),
+            ]
+        if session is not None:
+            messages = stamp_requests(messages)
+        return await self.client(messages, context, **options)
 
 
-class CompactingAgent(Agent):
-    """Wrap constructor and invocation configurations at the public run boundary."""
+def _is_room_http_config(
+    model: ModelConfig,
+) -> TypeGuard[GeminiConfig | OpenAICompletionsConfig | OpenAIResponsesConfig]:
+    types = (GeminiConfig, OpenAICompletionsConfig, OpenAIResponsesConfig)
+    return any(isinstance(cls, type) and isinstance(model, cls) for cls in types)
 
-    def run(self, *messages, **options):
-        config = options.get("config")
-        if config is not None and not isinstance(config, BudgetedModelConfig):
-            options["config"] = BudgetedModelConfig(config)
-        return super().run(*messages, **options)
 
-    async def ask(self, *messages, **options):
-        config = options.get("config")
-        if config is not None and not isinstance(config, BudgetedModelConfig):
-            options["config"] = BudgetedModelConfig(config)
-        return await super().ask(*messages, **options)
+def _room_model_config(model: ModelConfig) -> tuple[ModelConfig, bool]:
+    """Set marked-turn provider options and whether the client can take a packet."""
+    suppressed = (AnthropicConfig, OllamaConfig, VertexAIConfig)
+    if any(isinstance(cls, type) and isinstance(model, cls) for cls in suppressed):
+        return model, False
+    if isinstance(OpenAIResponsesConfig, type) and isinstance(model, OpenAIResponsesConfig):
+        model = model.copy(store=False, max_retries=0)
+    elif isinstance(OpenAICompletionsConfig, type) and isinstance(model, OpenAICompletionsConfig):
+        model = model.copy(max_retries=0)
+    elif isinstance(GeminiConfig, type) and isinstance(model, GeminiConfig):
+        model = model.copy(automatic_continuation=False)
+    if _is_room_http_config(model) and model.http_client is not None:
+        return model, not model.http_client.follow_redirects
+    return model, True
+
+
+class RoomContextAgent(Agent):
+    """Prepare marked turns for per-attempt room context validation."""
+
+    def _make_room_http_client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient()
+
+    async def _prepare_turn(self, trigger, context, config):
+        if room_context_for(context) is not None:
+            resolved = config or self.config
+            model = resolved.config if isinstance(resolved, BudgetedModelConfig) else resolved
+            if model is not None:
+                restricted, supported = _room_model_config(model)
+                config = BudgetedModelConfig(
+                    restricted,
+                    room_context_supported=supported,
+                    make_room_http_client=self._make_room_http_client,
+                )
+
+        return await super()._prepare_turn(trigger, context, config)
+
+
+class CompactingAgent(RoomContextAgent):
+    """Budget the model selected for a compacting Turn."""
+
+    async def _prepare_turn(self, trigger, context, config):
+        client = await super()._prepare_turn(trigger, context, config)
+        if isinstance(client, BudgetedClient):
+            return client
+        return BudgetedClient(client, context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY])
 
 
 @tool

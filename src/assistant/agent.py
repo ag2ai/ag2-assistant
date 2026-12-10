@@ -34,6 +34,7 @@ from assistant.compaction import (
     CheckpointMiddleware,
     CompactingAgent,
     CompactionLimits,
+    RoomContextAgent,
     SkillCatalogMiddleware,
     SkillResolver,
     read_compaction_source,
@@ -62,6 +63,7 @@ from assistant.observability import agent_logging_middleware, log_suppressed
 from assistant.observers import build_observers
 from assistant.permissions import PermissionManager, PermissionStore
 from assistant.resources import OwnedSqliteStore, ProfileResources, SharedEnvironment, fingerprint
+from assistant.room_context import RoomContextMiddleware
 from assistant.screen_skill import ScreenSkillRuntime
 from assistant.secrets import DEFAULT_OLLAMA_BASE, KEY_ENV, OLLAMA_BASE_ENV
 from assistant.self_tools import build_self_tools
@@ -255,6 +257,7 @@ class RefreshingModelConfig:
 def _build_middleware(config: Config) -> list[MiddlewareFactory]:
     """The per-agent LLM middleware stack for this provider."""
     middleware: list[MiddlewareFactory] = [
+        Middleware(RoomContextMiddleware),
         agent_logging_middleware(),  # per-turn LLM/tool logs → ag2assistant.log
         CitationMarkerMiddleware(),
         # Retry a failed call before it kills the attempt/task. Listed BEFORE
@@ -996,7 +999,7 @@ def create_agent(
         assert knowledge is not None
         if selected_model is not None:
             selected_model = BudgetedModelConfig(selected_model)
-    agent_cls = CompactingAgent if compact else Agent
+    agent_cls = CompactingAgent if compact else RoomContextAgent
     agent = agent_cls(
         config.agent.name,
         prompt=BEHAVIOR_GUIDANCE if invocation_only else config.agent.system_prompt,

@@ -33,10 +33,12 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from uuid import UUID
 
+from acp.schema import PromptResponse
 from ag2.acp.agent import _ConnectionScope
+from ag2.acp.mappers import block_to_input
 from ag2.acp.sessions import UnknownSessionError
 from ag2.context import ConversationContext
-from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput, UnknownEvent
+from ag2.events import BaseEvent, BinaryInput, ModelRequest, ModelResponse, TextInput, UnknownEvent
 from ag2.events._serialization import import_event_class, qualified_name
 from ag2.knowledge import SqliteKnowledgeStore
 
@@ -45,6 +47,7 @@ from assistant.acp.outbound import Outbound, destination_of, wants_delivery
 from assistant.activity import Activity
 from assistant.paths import Paths
 from assistant.peers import PeerStore
+from assistant.room_context import PREPARED_META_KEY, RoomContextSession, prepare_room_context
 from assistant.storage import SerialStore, now_iso
 
 if TYPE_CHECKING:
@@ -93,18 +96,27 @@ def _load_event(record: dict[str, Any]) -> BaseEvent:
     return UnknownEvent(type_name=type_name, data=data)
 
 
+def _encode_history(chat_id: str | None, events: Iterable[BaseEvent], *, closed=False) -> str:
+    header: dict[str, str | bool | None] = {"chat": chat_id}
+    if closed:
+        header["closed"] = True
+    lines = [json.dumps(header)] if chat_id is not None else []
+    lines.extend(_event_record(event) for event in events)
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _history_records(lines: Iterable[str]) -> Iterable[dict[str, Any]]:
+    for line in lines:
+        with contextlib.suppress(ValueError):
+            record = json.loads(line)
+            if isinstance(record, dict):
+                yield record
+
+
 def _history_chat_id(raw: str) -> str | None:
-    """The Chat a stored history belongs to — the last ``{"chat": ...}`` line, same
-    rule ``_rehydrate`` applies."""
-    chat_id: str | None = None
-    for line in raw.splitlines():
-        if not line.startswith('{"chat"'):
-            continue
-        try:
-            chat_id = json.loads(line)["chat"]
-        except ValueError, KeyError:
-            continue
-    return chat_id
+    """Read the last Chat header in the replay log."""
+    headers = (line for line in reversed(raw.splitlines()) if line.startswith('{"chat"'))
+    return next((record["chat"] for record in _history_records(headers) if "chat" in record), None)
 
 
 async def purge_history_for_chat(store: Any, chat_id: str) -> bool:
@@ -123,6 +135,29 @@ async def purge_history_for_chat(store: Any, chat_id: str) -> bool:
             await store.delete(path)
             removed = True
     return removed
+
+
+async def stored_room_context_marker(
+    store: SerialStore, paths: Paths, chat_id: str, *, profile: str
+) -> bool:
+    """Find the exclusion marker in the ACP replay log or its closed marker-only form."""
+    if not chat_id.startswith("acp-"):
+        return False
+    marker_type = qualified_name(RoomContextSession())
+    for peer in PeerStore(paths).list_peers():
+        if peer.platform != "acp" or peer.profile != profile or chat_id not in peer.chats:
+            continue
+        try:
+            stream_id = UUID(peer.chat_id)
+        except ValueError:
+            continue
+        raw = await store.read(_history_path(stream_id))
+        if not raw or _history_chat_id(raw) != chat_id:
+            continue
+        marker_lines = (line for line in raw.splitlines() if marker_type in line)
+        if any(record.get("type") == marker_type for record in _history_records(marker_lines)):
+            return True
+    return False
 
 
 def _request_text(event: ModelRequest) -> str:
@@ -147,7 +182,14 @@ class _StreamState:
     the durable history, so each flush appends only what is new.
     """
 
-    __slots__ = ("events", "chat_id", "pending_user_text", "persisted", "persisted_chat_id")
+    __slots__ = (
+        "events",
+        "chat_id",
+        "pending_user_text",
+        "persisted",
+        "persisted_chat_id",
+        "room_context_marker",
+    )
 
     def __init__(self) -> None:
         self.events: list[BaseEvent] = []
@@ -155,6 +197,7 @@ class _StreamState:
         self.pending_user_text: list[str] = []
         self.persisted: int = 0
         self.persisted_chat_id: str | None = None
+        self.room_context_marker: RoomContextSession | None = None
 
 
 class _SessionContext:
@@ -231,13 +274,15 @@ class ChatBackedStorage:
         paths: Paths,
         data_dir: Path,
         profile: str,
-        mirror: "Callable[[str, BaseEvent], Awaitable[None]] | None" = None,
+        mirror: Callable[[str, BaseEvent], Awaitable[bool | None]] | None = None,
+        store: SerialStore | None = None,
     ) -> None:
         self._peers = PeerStore(paths)
-        self._store = SerialStore(SqliteKnowledgeStore(str(data_dir / "chats.db")))
+        self._store = (
+            store if store is not None else SerialStore(SqliteKnowledgeStore(data_dir / "chats.db"))
+        )
         self._profile = profile
-        # Best-effort push of user/final-reply events onto the gateway's own chat
-        # stream (Gateway.emit_event), so the web UI replays and live-streams them.
+        # The Gateway mirrors UI events and can acknowledge a durable exclusion marker.
         self._mirror = mirror
         self._streams: dict[UUID, _StreamState] = {}
         self._sessions: dict[UUID, _SessionContext] = {}
@@ -269,6 +314,13 @@ class ChatBackedStorage:
         state = self._streams.setdefault(stream_id, _StreamState())
         state.events.append(event)
 
+        if isinstance(event, RoomContextSession):
+            state.room_context_marker = event
+            if state.chat_id is not None:
+                await self._flush(stream_id, state)
+                await self._project_room_context_marker(state)
+            return
+
         if isinstance(event, ModelRequest):
             text = _request_text(event)
             if text:
@@ -277,8 +329,9 @@ class ChatBackedStorage:
                 state.chat_id = await self._birth_chat(
                     stream_id, "\n".join(state.pending_user_text)
                 )
-            await self._mirror_event(state.chat_id, event)
             await self._flush(stream_id, state)
+            await self._project_room_context_marker(state)
+            await self._mirror_event(state.chat_id, event)
             return
 
         if isinstance(event, ModelResponse):
@@ -304,12 +357,24 @@ class ChatBackedStorage:
         return list(state.events) if state is not None else []
 
     async def set_history(self, stream_id: UUID, events: Iterable[BaseEvent]) -> None:
-        state = self._streams.setdefault(stream_id, _StreamState())
-        state.events = list(events)
-        state.persisted = 0
-        state.persisted_chat_id = None
-        await self._store.delete(_history_path(stream_id))
-        await self._flush(stream_id, state)
+        state = self._streams.get(stream_id) or await self._rehydrate(stream_id) or _StreamState()
+        replacement = list(events)
+        before = next((e for e in state.events if isinstance(e, RoomContextSession)), None)
+        after = next((e for e in replacement if isinstance(e, RoomContextSession)), None)
+        if before is not None and after is None:
+            replacement.append(before)
+        encoded = _encode_history(state.chat_id, replacement)
+        path = _history_path(stream_id)
+        if encoded:
+            await self._store.write(path, encoded)
+        else:
+            await self._store.delete(path)
+        if before is None and after is not None:
+            state.room_context_marker = after
+        state.events = replacement
+        state.persisted = len(replacement)
+        state.persisted_chat_id = state.chat_id
+        self._streams[stream_id] = state
 
     async def detach(self, stream_id: UUID) -> None:
         """Let go of a stream's live slice, leaving its stored history to be loaded.
@@ -325,13 +390,20 @@ class ChatBackedStorage:
         self._sessions.pop(stream_id, None)
 
     async def drop_history(self, stream_id: UUID) -> None:
-        """Detach and forget the replay history; leave the Chat and transcript alone.
-
-        With ``retain_history=True`` upstream reaches here only for an explicit
-        ``SessionStore.close`` — the deliberate "this conversation is over" act.
-        """
-        await self.detach(stream_id)
-        await self._store.delete(_history_path(stream_id))
+        """Forget replay on explicit close and retain only the exclusion marker."""
+        state = self._streams.get(stream_id) or await self._rehydrate(stream_id)
+        try:
+            if state is None:
+                return
+            marker = next((e for e in state.events if isinstance(e, RoomContextSession)), None)
+            await self._project_room_context_marker(state)
+            path = _history_path(stream_id)
+            if state.chat_id is not None and marker is not None:
+                await self._store.write(path, _encode_history(state.chat_id, [marker], closed=True))
+            else:
+                await self._store.delete(path)
+        finally:
+            await self.detach(stream_id)
 
     async def _flush(self, stream_id: UUID, state: _StreamState) -> None:
         """Append whatever of ``state`` has not reached storage yet.
@@ -339,13 +411,11 @@ class ChatBackedStorage:
         The Chat id rides the same log as a ``{"chat": ...}`` line so a cold reader
         recovers it without a second lookup; the last such line wins.
         """
-        lines: list[str] = []
-        if state.chat_id is not None and state.chat_id != state.persisted_chat_id:
-            lines.append(json.dumps({"chat": state.chat_id}))
-        lines.extend(_event_record(event) for event in state.events[state.persisted :])
-        if not lines:
+        chat_id = state.chat_id if state.chat_id != state.persisted_chat_id else None
+        encoded = _encode_history(chat_id, state.events[state.persisted :])
+        if not encoded:
             return
-        await self._store.append(_history_path(stream_id), "\n".join(lines) + "\n")
+        await self._store.append(_history_path(stream_id), encoded)
         state.persisted = len(state.events)
         state.persisted_chat_id = state.chat_id
 
@@ -359,17 +429,16 @@ class ChatBackedStorage:
         if not raw:
             return None
         state = _StreamState()
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
+        for record in _history_records(raw.splitlines()):
             if "chat" in record:
+                if record.get("closed") is True:
+                    return None
                 state.chat_id = record["chat"]
                 continue
-            state.events.append(_load_event(record))
+            event = _load_event(record)
+            state.events.append(event)
+            if isinstance(event, RoomContextSession):
+                state.room_context_marker = event
         if not state.events and state.chat_id is None:
             return None
         state.persisted = len(state.events)
@@ -377,13 +446,18 @@ class ChatBackedStorage:
         self._streams[stream_id] = state
         return state
 
-    async def _mirror_event(self, chat_id: str | None, event: BaseEvent) -> None:
+    async def _project_room_context_marker(self, state: _StreamState) -> None:
+        marker = state.room_context_marker
+        if marker is not None and await self._mirror_event(state.chat_id, marker):
+            state.room_context_marker = None
+
+    async def _mirror_event(self, chat_id: str | None, event: BaseEvent) -> bool:
         if self._mirror is None or chat_id is None:
-            return
+            return False
         try:
-            await self._mirror(chat_id, event)
+            return await self._mirror(chat_id, event) is True
         except Exception:
-            return  # a UI mirror must never fail the served turn
+            return False
 
     async def _birth_chat(self, stream_id: UUID, first_text: str) -> str:
         corr = self._sessions.get(stream_id)
@@ -536,6 +610,22 @@ class ChatTrackingACPAgent(AssistantACPAgent):
         return scope
 
 
+def _usable_prompt(blocks: list) -> tuple[list, bool]:
+    """Keep mappable user blocks and require some nonblank text, bytes, or a URI."""
+    kept = []
+    usable = False
+    for block in blocks:
+        try:
+            part = block_to_input(block)
+        except ValueError:
+            continue
+        if part is None or isinstance(part, BinaryInput) and not part.data:
+            continue
+        kept.append(block)
+        usable |= not isinstance(part, TextInput) or bool(part.content.strip())
+    return kept, usable
+
+
 class _LinkedScope(NegotiatedAuthScope):
     """Attach declared ACP receivers during initialization and detach them on close."""
 
@@ -563,7 +653,16 @@ class _LinkedScope(NegotiatedAuthScope):
         # request so a host never sees idle while the reply is still on its way.
         activity: Activity = getattr(self._owner, "activity", None) or Activity()
         with activity.track("acp_prompt"):
-            return await super().prompt(session_id, prompt, **kwargs)
+            cleaned, prepared = prepare_room_context(prompt)
+            kwargs.pop(PREPARED_META_KEY, None)
+            if prepared is not None:
+                cleaned, usable = _usable_prompt(cleaned)
+                if not usable:
+                    self._require_session_scope()
+                    await self._get_session(session_id)
+                    return PromptResponse(stop_reason="end_turn")
+                kwargs[PREPARED_META_KEY] = prepared
+            return await super().prompt(session_id, cleaned, **kwargs)
 
     async def aclose(self) -> None:
         outbound = getattr(self._owner, "outbound", None)
