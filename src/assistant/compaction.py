@@ -38,6 +38,7 @@ from ag2.events import (
     is_conversational,
 )
 from ag2.knowledge import KnowledgeStore
+from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 from ag2.middleware import BaseMiddleware
 from ag2.response import ResponseProto, ResponseSchema
@@ -290,8 +291,47 @@ async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent])
     if event_ref(summary) in keys:
         return current
     source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    snapshot = {event_ref(event) for event in source}
+    summaries = [event for event in current if isinstance(event, CompactionSummary)]
+    # Merge only a log that predates this checkpoint; a newer summary means it is stale.
+    if not any(event_ref(e) in snapshot for e in current if is_conversational(e)) or any(
+        event_ref(e) not in snapshot for e in summaries
+    ):
+        return current
     unique = {event_ref(event): event for event in [*source, *current]}
     return sorted(unique.values(), key=lambda event: event.created_at)
+
+
+def _in_history(record: CheckpointRecord, keys: set[str]) -> bool:
+    summary_ref = event_ref(CompactionSummary.from_dict(record.summary))
+    return record.boundary in keys or summary_ref in keys
+
+
+async def _walk(store: KnowledgeStore, prefix: str) -> list[str]:
+    paths: list[str] = []
+    for entry in await store.list(prefix):
+        paths.extend(
+            await _walk(store, prefix + entry) if entry.endswith("/") else [prefix + entry]
+        )
+    return paths
+
+
+async def _migrate_checkpoint(
+    legacy: KnowledgeStore, primary: KnowledgeStore, stream_id: object, keys: set[str]
+) -> CheckpointRecord | None:
+    """Copy a history-matching checkpoint from the legacy store into the chat store."""
+    record = await load_checkpoint(legacy, stream_id)
+    if record is None or not _in_history(record, keys):
+        return None
+    root = checkpoint_root(stream_id)
+    log = f"{LOG_PREFIX}{record.source_log}.jsonl"
+    for path in [log, *(p for p in await _walk(legacy, root) if p != root + "active.json")]:
+        text = await legacy.read(path)
+        if text is not None:
+            await primary.write(path, text)
+    await primary.write(root + "active.json", record.model_dump_json())
+    logger.info("Migrated compaction checkpoint to the chat store: stream=%s", stream_id)
+    return record
 
 
 class ChatModelOverride:
@@ -928,20 +968,18 @@ class CheckpointMiddleware(BaseMiddleware):
         if isinstance(model, BudgetedModelConfig):
             context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model.config
         store = self.strategy.store or self.store
+        keys = {
+            event_ref(e) for e in await context.stream.history.get_events() if is_conversational(e)
+        }
         record = await load_checkpoint(store, context.stream.id)
-        if record is not None:
-            keys = {
-                event_ref(e)
-                for e in await context.stream.history.get_events()
-                if is_conversational(e)
-            }
-            summary_ref = event_ref(CompactionSummary.from_dict(record.summary))
-            if record.boundary not in keys and summary_ref not in keys:
-                logger.warning(
-                    "Ignoring stale compaction checkpoint absent from history: stream=%s",
-                    context.stream.id,
-                )
-                record = None
+        if record is not None and not _in_history(record, keys):
+            logger.warning(
+                "Ignoring stale compaction checkpoint absent from history: stream=%s",
+                context.stream.id,
+            )
+            record = None
+        if record is None and self.store is not store:
+            record = await _migrate_checkpoint(self.store, store, context.stream.id, keys)
         session = CompactionSession(self.strategy, store, self.actor, record=record, trim=self.trim)
         session.excerpt_sources = {
             entry.removesuffix(".txt")

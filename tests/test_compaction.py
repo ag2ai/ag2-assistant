@@ -28,6 +28,7 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.knowledge import MemoryKnowledgeStore
+from ag2.knowledge.log import EventLogWriter
 from ag2.middleware import Middleware
 from ag2.stream import MemoryStream
 from ag2.tools.skills import LocalRuntime, SkillPlugin
@@ -906,3 +907,99 @@ async def test_checkpoint_with_boundary_in_history_is_still_applied(caplog):
     assert isinstance(_answer_calls(config)[0][0][0], CompactionSummary)
     assert not [r for r in config.requests if r[2].get("response_schema") is CHECKPOINT_SCHEMA]
     assert "stale compaction" not in caplog.text
+
+
+async def _checkpointed_stream(store):
+    stream = MemoryStream()
+    await stream.history.replace(_long_history())
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(CheckpointTestConfig("first"), knowledge).ask("go", stream=stream)
+    assert await load_checkpoint(store, stream.id) is not None
+    return stream
+
+
+def _split_agent(config, chat_store, legacy_store):
+    knowledge = build_compaction_config(max_tokens=4_000, store=chat_store)
+    return compacting_agent(config, knowledge, fallback_store=legacy_store)
+
+
+async def test_load_current_does_not_resurrect_a_stale_checkpoint(caplog):
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    writer = ChatEventLog(store)
+    await writer.persist(stale.id, [ModelRequest.ensure_request(["unrelated"])])
+    restored = MemoryStream(id=stale.id)
+    await restored.history.replace(await writer.load_current(stale.id))
+    assert len(await restored.history.get_events()) == 1
+    config = CheckpointTestConfig("fine")
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    await compacting_agent(config, knowledge).ask("again", stream=restored)
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
+
+
+async def test_load_current_ignores_checkpoint_when_log_starts_with_a_newer_summary():
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stale.id)
+    snapshot = await EventLogWriter(store).load(record.source_log)
+    newer = CompactionSummary(summary="newer", event_count=1)
+    writer = ChatEventLog(store)
+    await writer.persist(stale.id, [newer, snapshot[0]])
+    current = await writer.load_current(stale.id)
+    assert [type(e) for e in current] == [CompactionSummary, ModelRequest]
+    assert current[0].summary == "newer"
+
+
+async def test_checkpoint_only_in_legacy_store_is_migrated_and_applied(caplog):
+    legacy, chat = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    stream = await _checkpointed_stream(legacy)
+    source = "ab" * 32
+    root = checkpoint_root(stream.id)
+    await legacy.write(root + f"sources/{source}.txt", "archived output")
+    config = CheckpointTestConfig(
+        ToolCallEvent(
+            name="read_compaction_source",
+            arguments=json.dumps({"source": source}),
+        ),
+        "read",
+    )
+    with caplog.at_level("INFO", logger="assistant.compaction"):
+        await _split_agent(config, chat, legacy).ask("resume", stream=stream)
+    record = await load_checkpoint(chat, stream.id)
+    assert record is not None
+    assert not [r for r in config.requests if r[2].get("response_schema") is CHECKPOINT_SCHEMA]
+    assert isinstance(_answer_calls(config)[0][0][0], CompactionSummary)
+    read = [
+        e
+        for e in await stream.history.get_events()
+        if isinstance(e, ToolResultEvent) and e.name == "read_compaction_source"
+    ]
+    assert "archived output" in read[-1].result.parts[0].content
+    assert await chat.exists(f"/log/{record.source_log}.jsonl")
+    assert await load_checkpoint(legacy, stream.id) is not None
+    assert "Migrated compaction checkpoint" in caplog.text
+
+
+async def test_matching_chat_store_checkpoint_wins_over_legacy_copy():
+    legacy, chat = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    stream = await _checkpointed_stream(chat)
+    root = checkpoint_root(stream.id)
+    for entry in ("active.json",):
+        await legacy.write(root + entry, await chat.read(root + entry))
+    before = await load_checkpoint(chat, stream.id)
+    marker = checkpoint_root(stream.id) + "sources/" + "cd" * 32 + ".txt"
+    await legacy.write(marker, "legacy only")
+    await _split_agent(CheckpointTestConfig("ok"), chat, legacy).ask("resume", stream=stream)
+    assert await load_checkpoint(chat, stream.id) == before
+    assert not await chat.exists(marker)
+
+
+async def test_stale_legacy_checkpoint_is_not_migrated():
+    legacy, chat = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(legacy)
+    other = MemoryStream(id=stale.id)
+    await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
+    config = CheckpointTestConfig("fine")
+    await _split_agent(config, chat, legacy).ask("again", stream=other)
+    assert await load_checkpoint(chat, stale.id) is None
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
