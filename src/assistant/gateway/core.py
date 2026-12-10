@@ -669,16 +669,7 @@ class Gateway:
                 "memory",
                 lambda: OwnedSqliteStore(build_profile_store(self._config.data_dir / "profile.db")),
             ).value
-        async with self._resources.lease() as lease:
-            await self._select_agent(self._config, lease)
-        # Install-wide persistent grant store (config.root_dir holds global files) —
-        # grants are global, not per-profile.
-        self._permissions = PermissionStore(self._config.root_dir / "permissions.json")
-
-        # Install-wide Folder registry (ADR 0006); Grants are per-profile/per-chat,
-        # resolved at check time with this profile's id + the turn's chat_id.
-        self._folders = FolderStore(self._config.root_dir / "folders.json")
-
+        # The chat store exists before the first agent so every agent compacts into it.
         if self._persist:
             self._config.data_dir.mkdir(parents=True, exist_ok=True)
             self._event_store = SerialStore(
@@ -691,6 +682,15 @@ class Gateway:
                 ).value
             )
             self._writer = self._chat_log_factory(self._event_store)
+        async with self._resources.lease() as lease:
+            await self._select_agent(self._config, lease)
+        # Install-wide persistent grant store (config.root_dir holds global files) —
+        # grants are global, not per-profile.
+        self._permissions = PermissionStore(self._config.root_dir / "permissions.json")
+
+        # Install-wide Folder registry (ADR 0006); Grants are per-profile/per-chat,
+        # resolved at check time with this profile's id + the turn's chat_id.
+        self._folders = FolderStore(self._config.root_dir / "folders.json")
 
     async def refresh(self) -> None:
         """Refresh runtime configuration and retire obsolete owned resources."""

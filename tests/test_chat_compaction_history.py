@@ -128,3 +128,20 @@ async def test_delete_chat_removes_its_archived_segments_only(paths):
         assert len(await gw.replay_events("c2")) == 1
     finally:
         await gw.close()
+
+
+@pytest.mark.parametrize("memory", [False, True])
+async def test_every_agent_compacts_into_the_chat_store_including_the_first(paths, memory):
+    seen = []
+
+    def build(config, **kwargs):
+        seen.append(kwargs["compaction_store"])
+        return fake_agent_factory()(config, **kwargs)
+
+    gw = Gateway(Config.for_paths(paths), memory=memory, agent_factory=build)
+    await gw.start()
+    try:
+        assert seen and gw._event_store is not None
+        assert all(store is gw._event_store for store in seen)
+    finally:
+        await gw.close()

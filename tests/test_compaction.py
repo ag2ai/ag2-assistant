@@ -850,3 +850,59 @@ async def test_trimming_with_compaction_keeps_tool_history_paired_and_the_log_wh
     ]
     assert stored
     assert all(len(text) == 1_500 for text in stored)
+
+
+def _long_history():
+    events = []
+    for index in range(8):
+        events.extend(
+            [
+                ModelRequest.ensure_request([f"history {index}: " + "x" * 4_000]),
+                ModelResponse(ModelMessage(f"reply {index}")),
+            ]
+        )
+    return events
+
+
+def _answer_calls(config):
+    return [r for r in config.requests if r[2].get("response_schema") is not CHECKPOINT_SCHEMA]
+
+
+async def test_stale_checkpoint_absent_from_history_is_ignored_not_fatal(caplog):
+    store = MemoryKnowledgeStore()
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    stream = MemoryStream()
+    await stream.history.replace(_long_history())
+    await compacting_agent(CheckpointTestConfig("first"), knowledge).ask("go", stream=stream)
+    assert await load_checkpoint(store, stream.id) is not None
+
+    other = MemoryStream(id=stream.id)
+    await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
+    config = CheckpointTestConfig("fine")
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        await compacting_agent(config, knowledge).ask("again", stream=other)
+    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
+    assert [r.getMessage() for r in caplog.records if "stale compaction" in r.getMessage()]
+    assert str(stream.id) in caplog.text
+    assert "unrelated" not in caplog.text
+
+
+async def test_checkpoint_with_boundary_in_history_is_still_applied(caplog):
+    store = MemoryKnowledgeStore()
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
+    stream = MemoryStream()
+    original = _long_history()
+    await stream.history.replace(original)
+    with pytest.raises(RuntimeError, match="provider failed"):
+        await compacting_agent(
+            CheckpointTestConfig(RuntimeError("provider failed")), knowledge
+        ).ask("go", stream=stream)
+    assert await load_checkpoint(store, stream.id) is not None
+    assert original[0] in await stream.history.get_events()
+
+    config = CheckpointTestConfig("recovered")
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        await compacting_agent(config, knowledge).ask("resume", stream=stream)
+    assert isinstance(_answer_calls(config)[0][0][0], CompactionSummary)
+    assert not [r for r in config.requests if r[2].get("response_schema") is CHECKPOINT_SCHEMA]
+    assert "stale compaction" not in caplog.text

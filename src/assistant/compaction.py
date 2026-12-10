@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable, Sequence
 from copy import copy
@@ -44,6 +45,8 @@ from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 def event_ref(event: BaseEvent) -> str:
@@ -925,13 +928,21 @@ class CheckpointMiddleware(BaseMiddleware):
         if isinstance(model, BudgetedModelConfig):
             context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model.config
         store = self.strategy.store or self.store
-        session = CompactionSession(
-            self.strategy,
-            store,
-            self.actor,
-            record=await load_checkpoint(store, context.stream.id),
-            trim=self.trim,
-        )
+        record = await load_checkpoint(store, context.stream.id)
+        if record is not None:
+            keys = {
+                event_ref(e)
+                for e in await context.stream.history.get_events()
+                if is_conversational(e)
+            }
+            summary_ref = event_ref(CompactionSummary.from_dict(record.summary))
+            if record.boundary not in keys and summary_ref not in keys:
+                logger.warning(
+                    "Ignoring stale compaction checkpoint absent from history: stream=%s",
+                    context.stream.id,
+                )
+                record = None
+        session = CompactionSession(self.strategy, store, self.actor, record=record, trim=self.trim)
         session.excerpt_sources = {
             entry.removesuffix(".txt")
             for entry in await store.list(checkpoint_root(context.stream.id) + "sources/")
