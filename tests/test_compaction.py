@@ -918,11 +918,6 @@ async def _checkpointed_stream(store):
     return stream
 
 
-def _split_agent(config, chat_store, legacy_store):
-    knowledge = build_compaction_config(max_tokens=4_000, store=chat_store)
-    return compacting_agent(config, knowledge, fallback_store=legacy_store)
-
-
 async def test_load_current_does_not_resurrect_a_stale_checkpoint(caplog):
     store = MemoryKnowledgeStore()
     stale = await _checkpointed_stream(store)
@@ -960,56 +955,20 @@ async def test_load_current_ignores_checkpoint_when_log_starts_with_a_newer_summ
     assert current[0].summary == "newer"
 
 
-async def test_checkpoint_only_in_legacy_store_is_migrated_and_applied(caplog):
-    legacy, chat = MemoryKnowledgeStore(), MemoryKnowledgeStore()
-    stream = await _checkpointed_stream(legacy)
-    source = "ab" * 32
-    root = checkpoint_root(stream.id)
-    await legacy.write(root + f"sources/{source}.txt", "archived output")
-    config = CheckpointTestConfig(
-        ToolCallEvent(
-            name="read_compaction_source",
-            arguments=json.dumps({"source": source}),
-        ),
-        "read",
-    )
-    with caplog.at_level("INFO", logger="assistant.compaction"):
-        await _split_agent(config, chat, legacy).ask("resume", stream=stream)
-    record = await load_checkpoint(chat, stream.id)
-    assert record is not None
-    assert not [r for r in config.requests if r[2].get("response_schema") is CHECKPOINT_SCHEMA]
-    assert isinstance(_answer_calls(config)[0][0][0], CompactionSummary)
-    read = [
-        e
-        for e in await stream.history.get_events()
-        if isinstance(e, ToolResultEvent) and e.name == "read_compaction_source"
-    ]
-    assert "archived output" in read[-1].result.parts[0].content
-    assert await chat.exists(f"/log/{record.source_log}.jsonl")
-    assert await load_checkpoint(legacy, stream.id) is not None
-    assert "Migrated compaction checkpoint" in caplog.text
-
-
-async def test_matching_chat_store_checkpoint_wins_over_legacy_copy():
-    legacy, chat = MemoryKnowledgeStore(), MemoryKnowledgeStore()
-    stream = await _checkpointed_stream(chat)
-    root = checkpoint_root(stream.id)
-    for entry in ("active.json",):
-        await legacy.write(root + entry, await chat.read(root + entry))
-    before = await load_checkpoint(chat, stream.id)
-    marker = checkpoint_root(stream.id) + "sources/" + "cd" * 32 + ".txt"
-    await legacy.write(marker, "legacy only")
-    await _split_agent(CheckpointTestConfig("ok"), chat, legacy).ask("resume", stream=stream)
-    assert await load_checkpoint(chat, stream.id) == before
-    assert not await chat.exists(marker)
-
-
-async def test_stale_legacy_checkpoint_is_not_migrated():
-    legacy, chat = MemoryKnowledgeStore(), MemoryKnowledgeStore()
-    stale = await _checkpointed_stream(legacy)
+async def test_stale_checkpoint_is_retired_once_and_keeps_its_data(caplog):
+    store = MemoryKnowledgeStore()
+    stale = await _checkpointed_stream(store)
+    record = await load_checkpoint(store, stale.id)
+    knowledge = build_compaction_config(max_tokens=4_000, store=store)
     other = MemoryStream(id=stale.id)
     await other.history.replace([ModelRequest.ensure_request(["unrelated"])])
-    config = CheckpointTestConfig("fine")
-    await _split_agent(config, chat, legacy).ask("again", stream=other)
-    assert await load_checkpoint(chat, stale.id) is None
-    assert not any(isinstance(e, CompactionSummary) for e in _answer_calls(config)[0][0])
+    agent = compacting_agent(CheckpointTestConfig("fine", "again"), knowledge)
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        await agent.ask("one", stream=other)
+        first = caplog.text.count("stale compaction")
+        await agent.ask("two", stream=other)
+    root = checkpoint_root(stale.id)
+    assert first == 1 and caplog.text.count("stale compaction") == 1
+    assert not await store.exists(root + "active.json")
+    assert await store.exists(root + f"retired-{record.revision}.json")
+    assert await store.exists(root + f"checkpoints/{record.revision}.json")

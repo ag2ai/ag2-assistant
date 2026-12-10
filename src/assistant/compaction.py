@@ -38,7 +38,6 @@ from ag2.events import (
     is_conversational,
 )
 from ag2.knowledge import KnowledgeStore
-from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 from ag2.middleware import BaseMiddleware
 from ag2.response import ResponseProto, ResponseSchema
@@ -281,59 +280,46 @@ async def load_checkpoint(store: KnowledgeStore, stream_id: object) -> Checkpoin
     return CheckpointRecord.model_validate_json(raw) if raw else None
 
 
+def snapshot_recoverable(source: Sequence[BaseEvent], current: Sequence[BaseEvent]) -> bool:
+    """Whether a log is empty or predates the checkpoint whose source snapshot is ``source``."""
+    snapshot = {event_ref(event) for event in source}
+    conversation = [event for event in current if is_conversational(event)]
+    if not conversation:
+        return True
+    newer = any(
+        event_ref(e) not in snapshot for e in conversation if isinstance(e, CompactionSummary)
+    )
+    return not newer and any(event_ref(e) in snapshot for e in conversation)
+
+
+def checkpoint_match(record: CheckpointRecord, keys: set[str]) -> int:
+    """2 when the record's summary is in the history, 1 when only its boundary is, else 0."""
+    if event_ref(CompactionSummary.from_dict(record.summary)) in keys:
+        return 2
+    return int(record.boundary in keys)
+
+
 async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent]) -> list[BaseEvent]:
     """Recover the committed source snapshot when the current log predates its boundary."""
     record = await load_checkpoint(store, stream_id)
     if record is None:
         return current
-    summary = CompactionSummary.from_dict(record.summary)
     keys = {event_ref(event) for event in current}
-    if event_ref(summary) in keys:
+    if checkpoint_match(record, keys) == 2:
         return current
     source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-    snapshot = {event_ref(event) for event in source}
-    conversation = [event for event in current if is_conversational(event)]
-    summaries = [event for event in conversation if isinstance(event, CompactionSummary)]
-    # Merge only an empty log or one that predates this checkpoint; a newer summary means stale.
-    if conversation and (
-        not any(event_ref(e) in snapshot for e in conversation)
-        or any(event_ref(e) not in snapshot for e in summaries)
-    ):
+    if not snapshot_recoverable(source, current):
         return current
     unique = {event_ref(event): event for event in [*source, *current]}
     return sorted(unique.values(), key=lambda event: event.created_at)
 
 
-def _in_history(record: CheckpointRecord, keys: set[str]) -> bool:
-    summary_ref = event_ref(CompactionSummary.from_dict(record.summary))
-    return record.boundary in keys or summary_ref in keys
-
-
-async def _walk(store: KnowledgeStore, prefix: str) -> list[str]:
-    paths: list[str] = []
-    for entry in await store.list(prefix):
-        paths.extend(
-            await _walk(store, prefix + entry) if entry.endswith("/") else [prefix + entry]
-        )
-    return paths
-
-
-async def _migrate_checkpoint(
-    legacy: KnowledgeStore, primary: KnowledgeStore, stream_id: object, keys: set[str]
-) -> CheckpointRecord | None:
-    """Copy a history-matching checkpoint from the legacy store into the chat store."""
-    record = await load_checkpoint(legacy, stream_id)
-    if record is None or not _in_history(record, keys):
-        return None
+async def retire_checkpoint(store: KnowledgeStore, stream_id: object, record: CheckpointRecord):
+    """Move a stale active pointer aside, keeping its data."""
+    logger.warning("Retiring stale compaction checkpoint absent from history: stream=%s", stream_id)
     root = checkpoint_root(stream_id)
-    log = f"{LOG_PREFIX}{record.source_log}.jsonl"
-    for path in [log, *(p for p in await _walk(legacy, root) if p != root + "active.json")]:
-        text = await legacy.read(path)
-        if text is not None:
-            await primary.write(path, text)
-    await primary.write(root + "active.json", record.model_dump_json())
-    logger.info("Migrated compaction checkpoint to the chat store: stream=%s", stream_id)
-    return record
+    await store.write(root + f"retired-{record.revision}.json", record.model_dump_json())
+    await store.delete(root + "active.json")
 
 
 class ChatModelOverride:
@@ -970,18 +956,16 @@ class CheckpointMiddleware(BaseMiddleware):
         if isinstance(model, BudgetedModelConfig):
             context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model.config
         store = self.strategy.store or self.store
-        keys = {
-            event_ref(e) for e in await context.stream.history.get_events() if is_conversational(e)
-        }
         record = await load_checkpoint(store, context.stream.id)
-        if record is not None and not _in_history(record, keys):
-            logger.warning(
-                "Ignoring stale compaction checkpoint absent from history: stream=%s",
-                context.stream.id,
-            )
-            record = None
-        if record is None and self.store is not store:
-            record = await _migrate_checkpoint(self.store, store, context.stream.id, keys)
+        if record is not None:
+            keys = {
+                event_ref(e)
+                for e in await context.stream.history.get_events()
+                if is_conversational(e)
+            }
+            if not checkpoint_match(record, keys):
+                await retire_checkpoint(store, context.stream.id, record)
+                record = None
         session = CompactionSession(self.strategy, store, self.actor, record=record, trim=self.trim)
         session.excerpt_sources = {
             entry.removesuffix(".txt")

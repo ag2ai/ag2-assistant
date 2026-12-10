@@ -39,7 +39,7 @@ from tests.support.fakes import (
 )
 
 
-def compacting_agent(config, knowledge, *, tools=(), trim=None, fallback_store=None, **options):
+def compacting_agent(config, knowledge, *, tools=(), trim=None, **options):
     agent = CompactingAgent(
         "chat",
         config=BudgetedModelConfig(config),
@@ -51,7 +51,7 @@ def compacting_agent(config, knowledge, *, tools=(), trim=None, fallback_store=N
         Middleware(
             CheckpointMiddleware,
             strategy=knowledge.compact,
-            store=fallback_store or knowledge.store,
+            store=knowledge.store,
             actor="chat",
             trim=trim,
         )

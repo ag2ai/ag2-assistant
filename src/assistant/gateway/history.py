@@ -18,8 +18,12 @@ from assistant.compaction import checkpoint_root, recover_checkpoint_history
 class ChatEventLog(EventLogWriter):
     """Read current context separately from archived events used for display."""
 
+    async def read_current(self, stream_id: StreamId) -> list[BaseEvent]:
+        """The chat's current log file alone, without checkpoint recovery."""
+        return await self._load_file(f"{LOG_PREFIX}{stream_id}.jsonl")
+
     async def load_current(self, stream_id: StreamId) -> list[BaseEvent]:
-        current = await self._load_file(f"{LOG_PREFIX}{stream_id}.jsonl")
+        current = await self.read_current(stream_id)
         return await recover_checkpoint_history(self._store, stream_id, current)
 
     async def replay(

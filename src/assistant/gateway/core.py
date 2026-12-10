@@ -96,6 +96,7 @@ from assistant.events import (
 )
 from assistant.folders import FolderStore
 from assistant.gateway.chat_activity import ChatActivity
+from assistant.gateway.checkpoint_migration import migrate_checkpoints
 from assistant.gateway.history import ChatEventLog
 from assistant.gateway.repair import MAX_HITL_PAUSE, repair_stream_history, wait_reply
 from assistant.gateway.tasks_service import TaskService
@@ -682,6 +683,10 @@ class Gateway:
                 ).value
             )
             self._writer = self._chat_log_factory(self._event_store)
+        if self._event_store is not None and self._knowledge_store is not None:
+            await migrate_checkpoints(
+                self._config.data_dir, self._event_store, self._knowledge_store
+            )
         async with self._resources.lease() as lease:
             await self._select_agent(self._config, lease)
         # Install-wide persistent grant store (config.root_dir holds global files) —
