@@ -247,7 +247,8 @@ ag2-assistant acp-bridge --port 8801 \
   --token "$(grep AG2ASSISTANT_ACP_BRIDGE_TOKEN .env | cut -d= -f2)"
 ```
 
-Keep it running; it prints the coding agents it can see on this host.
+Keep it running; it prints the coding agents it can see on this host. For Claude Code
+or Codex, [keep the npm ACP adapter up to date on the host](../README.md#keep-acp-adapters-up-to-date).
 
 **3. Bind-mount the repo you want edited at the SAME absolute path** it has on the
 host, so folder approval, the daemon's `cwd` check, and diffs all line up. In
