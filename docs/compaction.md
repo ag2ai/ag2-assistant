@@ -76,8 +76,13 @@ provider failure, timeout, cancellation and exhausted call budgets fail the
 attempt while retaining source history. CompactionStarted, CompactionCompleted,
 CompactionFailed and UsageEvent(kind="compaction") report lifecycle and cost;
 the model-call count remains accurate when a provider omits usage.
-Deadline failures report the configured timeout explicitly and stop the Turn
-without entering the provider's automatic retry loop.
+Deadline failures report the configured timeout explicitly and are not retried
+by the provider's automatic retry loop. Instead of stopping the Turn, that model
+call (and every later call of the same Turn) is sent the newest replayable tail
+that fits the budget, behind a short notice that earlier messages were left out.
+Nothing is checkpointed and stored history is unchanged, so the next Turn tries
+the summary again. `AG2ASSISTANT_COMPACT_TIMEOUT_S` overrides
+`compact_timeout_s`.
 
 Source snapshots and the versioned candidate are saved before writing the active
 checkpoint pointer. During a Turn only the model projection is shortened; raw
