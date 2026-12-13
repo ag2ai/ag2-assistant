@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ag2.a2ui.incoming import A2UIIncomingAction
 from ag2.events import ModelMessageChunk, TextInput, ToolCallsEvent
+from ag2.tools.tool import Tool
 
 from assistant import connections
 from assistant import pairing as pairing_mod
@@ -1135,9 +1136,9 @@ class ChannelRouter:
         progress=None,
         stream=None,
         cards: bool = False,
+        turn_tools: tuple[Tool, ...] = (),
     ) -> Outcome:
-        """Run ``inbound`` and return what the adapter should render; ``progress``,
-        ``stream`` and ``cards`` opt into the Tool trace, streamed text and drawn Cards."""
+        """Run ``inbound`` and return its reply, with optional client projections and tools."""
         if not should_respond(inbound):
             return NOTHING
         if not self.paired(inbound):
@@ -1197,6 +1198,7 @@ class ChannelRouter:
                 # run the unforwarded path.
                 on_event=fan_out(trace if progress is not None else None, drawn),
                 on_text=TextStream(stream) if stream is not None else None,
+                turn_tools=turn_tools,
             )
         except Exception as exc:  # surface failures to the user
             return Reply(f"Sorry, something went wrong: {exc}")

@@ -50,6 +50,7 @@ from ag2.plugin import Plugin
 from ag2.stream import MemoryStream
 from ag2.tools import LocalEnvironment
 from ag2.tools.sandbox.local import LocalSandbox
+from ag2.tools.tool import Tool
 
 from assistant import onboarding, turn_summary
 from assistant import title as title_mod
@@ -1077,6 +1078,7 @@ class Gateway:
         asker=None,
         task_id=None,
         surface: str = "",
+        turn_tools: tuple[Tool, ...] = (),
     ):
         self._config = self._config_factory()
         profile_config = copy.deepcopy(self._config)
@@ -1136,6 +1138,7 @@ class Gateway:
         settings = profile_settings(effective.data_dir, voice_provider=effective.voice_provider)
         tools.extend(build_self_tools(effective, settings))
         tools.extend(self._system_tools(effective))
+        tools.extend(turn_tools)
         skill_runtime = build_skills_runtime(effective)
         tools.extend(build_skills_install_tools(effective, build_skills_runtime(effective)))
         if effective.tools.disable_native:
@@ -1186,6 +1189,8 @@ class Gateway:
         chat_model: str = "",
         on_text=None,
         request_id: str = "",
+        *,
+        turn_tools: tuple[Tool, ...] = (),
     ) -> str:
         """Run a message with Profile shutdown and invocation scope ownership."""
         if self._closing:
@@ -1209,6 +1214,7 @@ class Gateway:
                     chat_model,
                     on_text,
                     request_id,
+                    turn_tools=turn_tools,
                 )
                 self._schedule_memory_update(chat_id)
             return reply
@@ -1231,6 +1237,8 @@ class Gateway:
         chat_model: str = "",
         on_text=None,
         request_id: str = "",
+        *,
+        turn_tools: tuple[Tool, ...] = (),
     ) -> str:
         """Send a user message to the universal agent and return its reply.
 
@@ -1303,7 +1311,14 @@ class Gateway:
                     )
                     async with self._preparation_lock:
                         effective, agent, extra, a2ui_runtime = await self._prepare_turn(
-                            lease, chat_id, llm_config_id, chat_model, asker, task_id, surface
+                            lease,
+                            chat_id,
+                            llm_config_id,
+                            chat_model,
+                            asker,
+                            task_id,
+                            surface,
+                            turn_tools=turn_tools,
                         )
                     a2ui_handle = None
                     if a2ui_runtime is not None:

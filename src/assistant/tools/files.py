@@ -1,9 +1,13 @@
 """Permission-gated file reads, block edits, writes and folder listings."""
 
-from collections.abc import Iterator
+import asyncio
+import os
+import stat
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 from ag2 import Context, DocumentInput, ImageInput, ToolResult, tool
+from ag2.tools.tool import Tool
 
 from assistant.permissions import PermissionManager
 from assistant.tools.file_edits import FileEdit, apply_edits, edit_details, normalize_newlines
@@ -32,6 +36,52 @@ def _file_target(path: str, permissions: PermissionManager) -> Path:
     if resolved.is_symlink():
         raise ValueError(f"Can't resolve {path}: symlink loop")
     return resolved
+
+
+def _read_upload(target: Path, limit: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(target, flags), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Only regular files can be sent.")
+        if info.st_size > limit or len(data := file.read(limit + 1)) > limit:
+            raise ValueError(
+                f"The file exceeds this chat's upload limit of {limit // 1_000_000} MB."
+            )
+        if not data:
+            raise ValueError("The file is empty.")
+        return data
+
+
+def build_send_file_tool(
+    upload: Callable[[str, bytes, bool], Awaitable[str]], *, max_bytes: int
+) -> Tool:
+    """Bind a permission-gated file delivery tool to one conversation."""
+
+    @tool
+    async def send_file(path: str, context: Context, as_document: bool = False) -> str:
+        """Attach a local file to this chat when the user asks for it. Use this instead of
+        a path or Markdown link. Only say it was sent if this tool confirms success.
+
+        Args:
+            path: Workspace-relative, absolute, or ~-relative file path.
+            as_document: Send the original file as a document instead of inline media.
+        """
+        permissions = context.dependencies.get(PermissionManager) or PermissionManager()
+        try:
+            target = _file_target(path, permissions)
+            if not target.is_file():
+                return "No regular file found at that path. Nothing was sent."
+            if not await permissions.check(target):
+                return "Permission to read the file was denied. Nothing was sent."
+            data = await asyncio.to_thread(_read_upload, target, max_bytes)
+        except ValueError as exc:
+            return f"Nothing was sent: {exc}"
+        except OSError:
+            return "The file could not be opened. Nothing was sent."
+        return await upload(target.name, data, as_document)
+
+    return send_file
 
 
 def _text_lines(target: Path) -> Iterator[tuple[str | None, int, int, bool]]:

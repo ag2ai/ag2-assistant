@@ -280,6 +280,12 @@ ag2-assistant telegram
 
 4. Message your bot on Telegram.
 
+**Receiving files:** Ask the bot to send a file and it uploads it to the same chat.
+JPEG and PNG appear as photos, and supported MP4s play in the chat. Other formats
+and media Telegram rejects arrive as documents. To keep the original file, ask
+for it as a document. The upload limit is 50 MB per file, and the bot needs read
+access to the file.
+
 **In DMs:** the agent responds to every message.
 
 **In groups:** the agent only responds when you `@mention` it (or reply to one of its
