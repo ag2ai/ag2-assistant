@@ -4,9 +4,11 @@ import asyncio
 import os
 import stat
 from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from ag2 import Context, DocumentInput, ImageInput, ToolResult, tool
+from ag2.events import BaseEvent, Field
 from ag2.tools.tool import Tool
 
 from assistant.permissions import PermissionManager
@@ -53,20 +55,60 @@ def _read_upload(target: Path, limit: int) -> bytes:
         return data
 
 
-def build_send_file_tool(
-    upload: Callable[[str, bytes, bool], Awaitable[str]], *, max_bytes: int
-) -> Tool:
-    """Bind a permission-gated file delivery tool to one conversation."""
+_Upload = Callable[[str, bytes, bool], Awaitable[str]]
+_UNCONFIRMED = "Delivery was not confirmed. Do not say the file was sent."
+
+
+@dataclass(frozen=True)
+class FileDeliveryTarget:
+    """The conversation and topic that may share a file delivery tool."""
+
+    connection: str
+    chat_id: str
+    thread_id: int | None
+
+
+class FileDeliveryRequested(BaseEvent):
+    """A live upload request with a payload and receipt excluded from the wire."""
+
+    __transient__ = True
+    __conversational__ = False
+
+    filename: str
+    as_document: bool
+    _data: bytes = Field(default=b"", repr=False, compare=False)
+    _receipt: str = Field(default=_UNCONFIRMED, repr=False, compare=False)
+
+    async def deliver(self, upload: _Upload) -> None:
+        data, self._data = self._data, b""
+        if data:
+            self._receipt = await upload(self.filename, data, self.as_document)
+
+    @property
+    def receipt(self) -> str:
+        return self._receipt
+
+
+@dataclass(frozen=True)
+class FileDelivery:
+    """A turn's upload observer and its delivery limits."""
+
+    target: FileDeliveryTarget
+    max_bytes: int
+    upload: _Upload
+
+    async def observe(self, event: BaseEvent) -> None:
+        if isinstance(event, FileDeliveryRequested):
+            await event.deliver(self.upload)
+
+
+def build_send_file_tool(max_bytes: int) -> Tool:
+    """Build a permission-gated tool that requests a file upload on the stream."""
 
     @tool
     async def send_file(path: str, context: Context, as_document: bool = False) -> str:
-        """Attach a local file to this chat when the user asks for it. Use this instead of
-        a path or Markdown link. Only say it was sent if this tool confirms success.
-
-        Args:
-            path: Workspace-relative, absolute, or ~-relative file path.
-            as_document: Send the original file as a document instead of inline media.
-        """
+        """Attach a local file to this chat on request, not a path or link.
+        Set as_document to send the original file. Report success only when confirmed."""
         permissions = context.dependencies.get(PermissionManager) or PermissionManager()
         try:
             target = _file_target(path, permissions)
@@ -79,7 +121,9 @@ def build_send_file_tool(
             return f"Nothing was sent: {exc}"
         except OSError:
             return "The file could not be opened. Nothing was sent."
-        return await upload(target.name, data, as_document)
+        request = FileDeliveryRequested(filename=target.name, as_document=as_document, _data=data)
+        await context.send(request)
+        return request.receipt
 
     return send_file
 

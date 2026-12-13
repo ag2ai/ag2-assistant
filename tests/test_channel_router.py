@@ -115,10 +115,12 @@ class FakeGateway:
     def is_running(self, chat_id: str = "default") -> bool:
         return chat_id in self.running
 
-    def can_feed_message(self, chat_id: str = "default") -> bool:
+    def can_feed_message(self, chat_id: str = "default", *, delivery_target=None) -> bool:
         return chat_id in self.running and chat_id not in self.saving
 
-    async def feed_message(self, text: str, chat_id: str = "default", attachments=None) -> bool:
+    async def feed_message(
+        self, text: str, chat_id: str = "default", attachments=None, *, delivery_target=None
+    ) -> bool:
         if not self.can_feed_message(chat_id):
             return False
         self.fed.append({"text": text, "chat_id": chat_id, "attachments": attachments})
