@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -14,12 +15,19 @@ from ag2.knowledge.log import EventLogWriter
 
 from assistant.compaction import checkpoint_root, recover_checkpoint_history
 
+# An event-log segment file is ``{stream_id}.jsonl`` or ``{stream_id}.dropped-N.jsonl``.
+DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
+
 
 class ChatEventLog(EventLogWriter):
     """Read current context separately from archived events used for display."""
 
+    async def read_current(self, stream_id: StreamId) -> list[BaseEvent]:
+        """The chat's current log file alone, without checkpoint recovery."""
+        return await self._load_file(f"{LOG_PREFIX}{stream_id}.jsonl")
+
     async def load_current(self, stream_id: StreamId) -> list[BaseEvent]:
-        current = await self._load_file(f"{LOG_PREFIX}{stream_id}.jsonl")
+        current = await self.read_current(stream_id)
         return await recover_checkpoint_history(self._store, stream_id, current)
 
     async def replay(

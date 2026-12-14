@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable, Sequence
 from copy import copy
@@ -44,6 +45,8 @@ from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 def event_ref(event: BaseEvent) -> str:
@@ -277,18 +280,49 @@ async def load_checkpoint(store: KnowledgeStore, stream_id: object) -> Checkpoin
     return CheckpointRecord.model_validate_json(raw) if raw else None
 
 
+def snapshot_recoverable(source: Sequence[BaseEvent], current: Sequence[BaseEvent]) -> bool:
+    """Whether a log is empty or predates the checkpoint whose source snapshot is ``source``."""
+    snapshot = {event_ref(event) for event in source}
+    conversation = [event for event in current if is_conversational(event)]
+    if not conversation:
+        return True
+    newer = any(
+        event_ref(e) not in snapshot for e in conversation if isinstance(e, CompactionSummary)
+    )
+    return not newer and any(event_ref(e) in snapshot for e in conversation)
+
+
+def checkpoint_match(record: CheckpointRecord, keys: set[str]) -> int:
+    """2 when the record's summary is in the history, 1 when only its boundary is, else 0."""
+    if event_ref(CompactionSummary.from_dict(record.summary)) in keys:
+        return 2
+    return int(record.boundary in keys)
+
+
 async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent]) -> list[BaseEvent]:
     """Recover the committed source snapshot when the current log predates its boundary."""
     record = await load_checkpoint(store, stream_id)
     if record is None:
         return current
-    summary = CompactionSummary.from_dict(record.summary)
     keys = {event_ref(event) for event in current}
-    if event_ref(summary) in keys:
+    if checkpoint_match(record, keys) == 2:
         return current
     source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    if not snapshot_recoverable(source, current):
+        return current
     unique = {event_ref(event): event for event in [*source, *current]}
     return sorted(unique.values(), key=lambda event: event.created_at)
+
+
+async def retire_checkpoint(store: KnowledgeStore, stream_id: object, record: CheckpointRecord):
+    """Move a stale active pointer aside, keeping its data."""
+    root = checkpoint_root(stream_id)
+    raw = await store.read(root + "active.json")
+    if not raw or CheckpointRecord.model_validate_json(raw).revision != record.revision:
+        return
+    logger.warning("Retiring stale compaction checkpoint absent from history: stream=%s", stream_id)
+    await store.write(root + f"retired-{record.revision}.json", record.model_dump_json())
+    await store.delete(root + "active.json")
 
 
 class ChatModelOverride:
@@ -925,13 +959,19 @@ class CheckpointMiddleware(BaseMiddleware):
         if isinstance(model, BudgetedModelConfig):
             context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = model.config
         store = self.strategy.store or self.store
-        session = CompactionSession(
-            self.strategy,
-            store,
-            self.actor,
-            record=await load_checkpoint(store, context.stream.id),
-            trim=self.trim,
-        )
+        record = await load_checkpoint(store, context.stream.id)
+        if record is not None:
+            keys = {
+                event_ref(e)
+                for e in await context.stream.history.get_events()
+                if is_conversational(e)
+            }
+            if not keys:
+                record = None
+            elif not checkpoint_match(record, keys):
+                await retire_checkpoint(store, context.stream.id, record)
+                record = None
+        session = CompactionSession(self.strategy, store, self.actor, record=record, trim=self.trim)
         session.excerpt_sources = {
             entry.removesuffix(".txt")
             for entry in await store.list(checkpoint_root(context.stream.id) + "sources/")
