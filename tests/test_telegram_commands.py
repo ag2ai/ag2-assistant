@@ -177,7 +177,7 @@ class _RecordingRouter:
         self._paired = paired
         self._steering = steering
 
-    def steers(self, inbound) -> bool:
+    def steers(self, inbound, *, delivery_target=None) -> bool:
         return self._steering
 
     async def answer(self, inbound, inquiry, text):
@@ -708,11 +708,11 @@ async def test_the_reply_so_far_is_shown_as_one_draft():
     clock = _Clock()
     draft, started = _draft(bot, clock)
 
-    await draft("Hel")
-    clock.now += telegram_mod.DRAFT_INTERVAL
     await draft("Hello")
+    clock.now += telegram_mod.DRAFT_INTERVAL
+    await draft("Hello there")
 
-    assert [text for _, _, text in bot.drafts] == ["Hel", "Hello"]
+    assert [text for _, _, text in bot.drafts] == ["Hello", "Hello there"]
     assert len({draft_id for _, draft_id, _ in bot.drafts}) == 1  # same draft, animated
     assert started == ["start"]  # the placeholder is dropped once, at the first draft
 
@@ -721,10 +721,10 @@ async def test_a_chunk_inside_the_throttle_window_is_not_shown():
     bot = _DraftBot()
     draft, _ = _draft(bot)
 
-    await draft("Hel")
     await draft("Hello")
+    await draft("Hello there")
 
-    assert [text for _, _, text in bot.drafts] == ["Hel"]
+    assert [text for _, _, text in bot.drafts] == ["Hello"]
 
 
 async def test_a_refused_draft_ends_streaming_for_the_turn():
@@ -732,9 +732,9 @@ async def test_a_refused_draft_ends_streaming_for_the_turn():
     clock = _Clock()
     draft, started = _draft(bot, clock)
 
-    await draft("Hel")
-    clock.now += telegram_mod.DRAFT_INTERVAL
     await draft("Hello")
+    clock.now += telegram_mod.DRAFT_INTERVAL
+    await draft("Hello there")
 
     assert bot.drafts == [] and started == [] and draft.started is False
 

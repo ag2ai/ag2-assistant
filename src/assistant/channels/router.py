@@ -22,6 +22,7 @@ from assistant.observability import log_suppressed
 from assistant.pairing import PairingStore
 from assistant.paths import Paths
 from assistant.peers import Peer, PeerStore
+from assistant.tools.files import FileDelivery, FileDeliveryTarget
 from assistant.transcription import transcribe_audio
 from assistant.workspace import write_upload
 
@@ -622,7 +623,9 @@ class ChannelRouter:
         feedback. An unpaired account never opens it; its message still goes to ``handle``."""
         return should_respond(inbound) and self.paired(inbound)
 
-    def steers(self, inbound: InboundMessage) -> bool:
+    def steers(
+        self, inbound: InboundMessage, *, delivery_target: FileDeliveryTarget | None = None
+    ) -> bool:
         """Whether this message will be fed into the turn already running in this
         Peer's Chat rather than starting one — the adapter's gate for acknowledging it
         instead of showing a placeholder the running turn's answer will not land in."""
@@ -632,7 +635,11 @@ class ChannelRouter:
             return False
         chat = self._attached_chat(inbound)
         runtime = self._runtime(inbound)
-        return chat is not None and isinstance(runtime, tuple) and runtime[1].can_feed_message(chat)
+        return (
+            chat is not None
+            and isinstance(runtime, tuple)
+            and runtime[1].can_feed_message(chat, delivery_target=delivery_target)
+        )
 
     # ---- who may be served (ADR 0021) ----
 
@@ -1135,9 +1142,9 @@ class ChannelRouter:
         progress=None,
         stream=None,
         cards: bool = False,
+        file_delivery: FileDelivery | None = None,
     ) -> Outcome:
-        """Run ``inbound`` and return what the adapter should render; ``progress``,
-        ``stream`` and ``cards`` opt into the Tool trace, streamed text and drawn Cards."""
+        """Run ``inbound`` with optional client projections and file delivery."""
         if not should_respond(inbound):
             return NOTHING
         if not self.paired(inbound):
@@ -1178,9 +1185,13 @@ class ChannelRouter:
             # A wordless file speaks for itself, or says it arrived unreadable.
             text = ATTACHMENT_ONLY_PROMPT if attachments else ATTACHMENT_UNREADABLE
 
-        # Sent while a turn is in flight? Feed that turn instead of queueing a second
-        # one behind it — the answer comes back in the first message's place.
-        if await gateway.feed_message(text, chat_id, attachments or []):
+        # Only messages with the same delivery target can share a running turn.
+        if await gateway.feed_message(
+            text,
+            chat_id,
+            attachments or [],
+            delivery_target=file_delivery.target if file_delivery else None,
+        ):
             return Ack()
 
         trace = ToolTrace(progress)
@@ -1197,6 +1208,7 @@ class ChannelRouter:
                 # run the unforwarded path.
                 on_event=fan_out(trace if progress is not None else None, drawn),
                 on_text=TextStream(stream) if stream is not None else None,
+                file_delivery=file_delivery,
             )
         except Exception as exc:  # surface failures to the user
             return Reply(f"Sorry, something went wrong: {exc}")

@@ -16,15 +16,20 @@ import warnings
 from collections.abc import Callable
 from copy import copy
 from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
 
 from telegram import (
     Bot,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputFile,
     MaybeInaccessibleMessage,
     Message,
     Update,
 )
+from telegram.constants import FileSizeLimit
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -59,6 +64,7 @@ from assistant.events import A2UISurface
 from assistant.hitl.base import Asker, PendingGuard, Question
 from assistant.hitl.channel import PendingAsks
 from assistant.observability import log_suppressed
+from assistant.tools.files import FileDelivery, FileDeliveryTarget
 
 WORKING_PLACEHOLDER = "⏳ Sorting that out…"
 # The least time between two Tool trace edits — nothing paces an edit for us, and
@@ -750,6 +756,40 @@ class TelegramChannel(Channel):
             raw=update,
         )
 
+    async def _upload_file(
+        self,
+        inbound: InboundMessage,
+        target: FileDeliveryTarget,
+        bot: Bot,
+        filename: str,
+        data: bytes,
+        as_document: bool,
+    ) -> str:
+        """Send the file to the chat and topic that requested it."""
+        if not self._require_router().paired(inbound):
+            return "This account is no longer paired. Nothing was sent."
+        chat_id, thread_id = int(target.chat_id), target.thread_id
+        upload = InputFile(data, filename=filename)
+        suffix = Path(filename).suffix.lower()
+        try:
+            if not as_document:
+                try:
+                    if suffix == ".mp4":
+                        await bot.send_video(chat_id, upload, message_thread_id=thread_id)
+                        return f"Sent {filename} as a video to this Telegram chat."
+                    if suffix in {".jpg", ".jpeg", ".png"} and (
+                        len(data) <= FileSizeLimit.PHOTOSIZE_UPLOAD
+                    ):
+                        await bot.send_photo(chat_id, upload, message_thread_id=thread_id)
+                        return f"Sent {filename} as a photo to this Telegram chat."
+                except BadRequest, Forbidden:
+                    pass  # Telegram rejected the native media; try as a document.
+            await bot.send_document(chat_id, upload, message_thread_id=thread_id)
+        except TelegramError as exc:
+            log_suppressed("telegram file upload", exc)
+            return "Telegram did not confirm delivery. Do not say the file was sent."
+        return f"Sent {filename} as a document to this Telegram chat."
+
     async def _on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.message
         if msg is None:
@@ -777,10 +817,11 @@ class TelegramChannel(Channel):
             if not self._require_router().accepts(inbound):
                 return
 
-            # Immediate, always-visible feedback: a placeholder we edit into the reply. A
-            # message fed into a running turn gets none — its answer lands in the
-            # placeholder of the message that started that turn.
-            steering = self._require_router().steers(inbound)
+            target = FileDeliveryTarget(
+                inbound.connection, inbound.chat_id, _thread_of(msg).get("message_thread_id")
+            )
+            # A steered message uses the active turn's placeholder in the same topic.
+            steering = self._require_router().steers(inbound, delivery_target=target)
             placeholder = None if steering else await msg.reply_text(WORKING_PLACEHOLDER)
 
             # The placeholder doubles as the turn's Tool trace while it runs; a steered
@@ -806,6 +847,11 @@ class TelegramChannel(Channel):
                 progress=tracer,
                 stream=draft,
                 cards=True,
+                file_delivery=FileDelivery(
+                    target,
+                    FileSizeLimit.FILESIZE_UPLOAD,
+                    partial(self._upload_file, inbound, target, context.bot),
+                ),
             )
             if tracer is None:  # exactly the steered case: no placeholder to land in
                 await self._acknowledge(outcome, msg)

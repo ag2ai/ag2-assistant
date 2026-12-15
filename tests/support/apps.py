@@ -9,14 +9,19 @@ import contextlib
 import json
 import socket
 import time
+from dataclasses import dataclass
+from types import SimpleNamespace
 
 from ag2 import Agent
 from ag2.acp import SessionConfig
 from ag2.middleware import Middleware
 from ag2.testing import TestConfig
+from httpx import ASGITransport, AsyncClient
+from telegram import Bot
 
 from assistant.acp.chats import ChatBackedStorage, ChatTrackingACPAgent
 from assistant.agent import create_agent
+from assistant.channels.telegram import TelegramChannel
 from assistant.codex_auth import CodexAuthError
 from assistant.compaction import (
     BudgetedModelConfig,
@@ -25,18 +30,24 @@ from assistant.compaction import (
     read_compaction_source,
 )
 from assistant.config import load_config
+from assistant.connections import ConnectionStore
 from assistant.gateway.app import create_app
 from assistant.gateway.core import Gateway
 from assistant.gateway.profile_manager import ProfileManager, resolve_active_profile
 from assistant.memory import knowledge_plugin
+from assistant.pairing import PairingStore
 from assistant.paths import Paths
+from assistant.peers import PeerStore
 from assistant.profiles import ProfileRegistry
 from tests.support.fakes import (
+    ScriptedModels,
+    TelegramPrompts,
     fake_agent_factory,
     fake_channel_factory,
     fake_summary_factory,
     fake_title_factory,
 )
+from tests.support.http import TelegramUploadAPI
 
 
 def compacting_agent(config, knowledge, *, tools=(), trim=None, **options):
@@ -110,6 +121,60 @@ def make_manager(
         voice_factory=voice_factory,
         local_timed_tasks=local_timed_tasks,
     )
+
+
+@dataclass
+class PairedTelegram:
+    gateway: Gateway
+    channel: TelegramChannel
+    prompts: TelegramPrompts
+    bot: Bot
+    browser: AsyncClient
+    profile_id: str
+    chat_id: str
+
+    @property
+    def workspace(self):
+        return self.gateway.config.workspace_dir
+
+    async def send(self, text: str, *, thread_id: int | None = None) -> None:
+        message = self.prompts.incoming(text)
+        message.message_thread_id, message.is_topic_message = thread_id, thread_id is not None
+        await self.channel._on_message(
+            SimpleNamespace(message=message), SimpleNamespace(bot=self.bot)
+        )
+
+    def chat_route(self, suffix: str) -> str:
+        return api(self.profile_id, f"/chats/{self.chat_id}/{suffix}")
+
+
+@contextlib.asynccontextmanager
+async def paired_telegram(paths: Paths, models: ScriptedModels, uploads: TelegramUploadAPI):
+    registry = ProfileRegistry(paths)
+    profile = registry.create_profile("Channel", "#109e91")
+    connection = ConnectionStore(paths).create_connection(
+        "telegram", tokens={"TELEGRAM_BOT_TOKEN": "123:fake"}
+    )
+    registry.set_connection_default(connection.id, profile.id)
+    PairingStore(paths).add_account(connection.id, "7", platform="telegram")
+    chat_id = "shared-chat"
+    PeerStore(paths).attach(connection.id, "42", chat_id, platform="telegram", sender="7")
+    manager = make_manager(paths, model_factory=models, persist=True)
+    app = create_app(manager)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as browser,
+        uploads.bot() as bot,
+    ):
+        runtime = manager.get(profile.id)
+        assert runtime is not None
+        gateway = runtime.require_gateway()
+        gateway.config.workspace_dir.mkdir(parents=True, exist_ok=True)
+        channel = TelegramChannel(token="fake-token", connection=connection.id)
+        prompts = TelegramPrompts()
+        channel._app = SimpleNamespace(bot=prompts)
+        channel._router = manager.router
+        yield PairedTelegram(gateway, channel, prompts, bot, browser, profile.id, chat_id)
 
 
 def make_profile_app(

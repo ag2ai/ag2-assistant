@@ -7,10 +7,15 @@ same code path production does, without patching anything.
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
+from email import policy
+from email.parser import BytesParser
 
 import httpx
 import httpx2
 from ag2.tools.skills.skill_search.client import SkillsClient
+from telegram import Bot
+from telegram.request import HTTPXRequest
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -119,6 +124,57 @@ def recording_responder(payload: Mapping, status_code: int = 200) -> tuple[Handl
         return httpx.Response(status_code, json=dict(payload))
 
     return handle, sent
+
+
+class TelegramUploadAPI:
+    """Record multipart uploads at the HTTP boundary and return Bot API responses."""
+
+    def __init__(self, *, media_status: int = 200, document_status: int = 200) -> None:
+        self.media_status = media_status
+        self.document_status = document_status
+        self.attempts: list[str] = []
+        self.uploads: list[tuple[str, int, int | None, str, bytes]] = []
+
+    @asynccontextmanager
+    async def bot(self):
+        transport = httpx.MockTransport(self.respond)
+        async with HTTPXRequest(httpx_kwargs={"transport": transport}) as request:
+            yield Bot("123:fake", request=request, get_updates_request=request)
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        method = request.url.path.split("/")[-1]
+        if method == "sendMessageDraft":
+            return httpx.Response(200, json={"ok": True, "result": True})
+        kind = {"sendPhoto": "photo", "sendVideo": "video", "sendDocument": "document"}[method]
+        self.attempts.append(kind)
+        content_type = request.headers["content-type"]
+        body = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
+        )
+        parts = {
+            part.get_param("name", header="Content-Disposition"): part for part in body.iter_parts()
+        }
+        chat_id = int(parts["chat_id"].get_content())
+        thread = parts.get("message_thread_id")
+        thread_id = int(thread.get_content()) if thread is not None else None
+        file = parts[kind]
+        status = self.document_status if kind == "document" else self.media_status
+        if status != 200:
+            return httpx.Response(status, json={"ok": False, "description": "Upload rejected"})
+        self.uploads.append(
+            (kind, chat_id, thread_id, file.get_filename(), file.get_payload(decode=True))
+        )
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "message_id": 100,
+                    "date": 1,
+                    "chat": {"id": chat_id, "type": "private"},
+                },
+            },
+        )
 
 
 class ScriptedSkillsClient(SkillsClient):

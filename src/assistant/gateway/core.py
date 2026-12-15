@@ -130,6 +130,7 @@ from assistant.settings import profile_settings
 from assistant.storage import SerialStore, new_id
 from assistant.system_tools import build_system_tools
 from assistant.tools import build_agent_tools, isolated_environment
+from assistant.tools.files import FileDelivery, FileDeliveryTarget, build_send_file_tool
 from assistant.tools.mcp import build_mcp_tools
 from assistant.usage import UsageLedger
 from assistant.voice import build_voice_agent
@@ -254,6 +255,7 @@ class _ActiveTurn:
     run: AgentRun | None
     task: "asyncio.Task"
     invocation: "asyncio.Task"
+    delivery_target: FileDeliveryTarget | None = None
     cancelled: bool = False
     reason: str = "Stopped"
 
@@ -757,12 +759,40 @@ class Gateway:
         active = self._active.get(chat_id)
         return active is None or active.task.done()
 
-    def can_feed_message(self, chat_id: str = "default") -> bool:
-        """Whether the current model run can still accept another message."""
+    async def wait_for_file_delivery_turn(self, chat_id: str) -> None:
+        """Wait to start a browser turn if the active turn can upload to a channel."""
         active = self._active.get(chat_id)
-        return active is not None and active.run is not None and not active.task.done()
+        if active is not None and active.delivery_target is not None:
+            async with self._chat_lock(chat_id):
+                pass
 
-    async def feed_message(self, text: str, chat_id: str = "default", attachments=None) -> bool:
+    def _feedable_turn(
+        self, chat_id: str, delivery_target: FileDeliveryTarget | None
+    ) -> _ActiveTurn | None:
+        active = self._active.get(chat_id)
+        if (
+            active is not None
+            and active.run is not None
+            and not active.task.done()
+            and active.delivery_target == delivery_target
+        ):
+            return active
+        return None
+
+    def can_feed_message(
+        self, chat_id: str = "default", *, delivery_target: FileDeliveryTarget | None = None
+    ) -> bool:
+        """Whether this destination can steer the current model run."""
+        return self._feedable_turn(chat_id, delivery_target) is not None
+
+    async def feed_message(
+        self,
+        text: str,
+        chat_id: str = "default",
+        attachments=None,
+        *,
+        delivery_target: FileDeliveryTarget | None = None,
+    ) -> bool:
         """Feed a message into the turn already running on this chat.
 
         AG2's ``AgentRun.enqueue`` appends to the turn's inbox; the agent loop drains
@@ -772,10 +802,10 @@ class Gateway:
         re-emitted on the stream, so it shows in the thread and persists like any
         other user message.
 
-        Returns False when nothing is in flight, so the caller runs it as a new turn.
+        Returns False if no run can accept messages from this destination.
         """
-        active = self._active.get(chat_id)
-        if active is None or active.run is None or active.task.done():
+        active = self._feedable_turn(chat_id, delivery_target)
+        if active is None or active.run is None:
             return False
         active.run.enqueue(text, *(attachments or []))
         # The turn may have finished between the check and the enqueue, which would
@@ -1186,6 +1216,8 @@ class Gateway:
         chat_model: str = "",
         on_text=None,
         request_id: str = "",
+        *,
+        file_delivery: FileDelivery | None = None,
     ) -> str:
         """Run a message with Profile shutdown and invocation scope ownership."""
         if self._closing:
@@ -1209,6 +1241,7 @@ class Gateway:
                     chat_model,
                     on_text,
                     request_id,
+                    file_delivery=file_delivery,
                 )
                 self._schedule_memory_update(chat_id)
             return reply
@@ -1231,6 +1264,8 @@ class Gateway:
         chat_model: str = "",
         on_text=None,
         request_id: str = "",
+        *,
+        file_delivery: FileDelivery | None = None,
     ) -> str:
         """Send a user message to the universal agent and return its reply.
 
@@ -1282,8 +1317,11 @@ class Gateway:
             async with self._resources.lease() as lease:
                 invocation = asyncio.current_task()
                 assert invocation is not None
-                active = _ActiveTurn(None, invocation, invocation)
+                active = _ActiveTurn(
+                    None, invocation, invocation, file_delivery.target if file_delivery else None
+                )
                 self._active[chat_id] = active
+                delivery_subscription = None
                 a2ui_handle = None
                 effective = self._config
                 usage_handle = self._watch_usage(stream)
@@ -1303,8 +1341,17 @@ class Gateway:
                     )
                     async with self._preparation_lock:
                         effective, agent, extra, a2ui_runtime = await self._prepare_turn(
-                            lease, chat_id, llm_config_id, chat_model, asker, task_id, surface
+                            lease,
+                            chat_id,
+                            llm_config_id,
+                            chat_model,
+                            asker,
+                            task_id,
+                            surface,
                         )
+                    if file_delivery is not None:
+                        extra["tools"].append(build_send_file_tool(file_delivery.max_bytes))
+                        delivery_subscription = stream.subscribe(file_delivery.observe)
                     a2ui_handle = None
                     if a2ui_runtime is not None:
                         # Append a fallback that recovers surfaces when the model omits the
@@ -1405,6 +1452,8 @@ class Gateway:
                         human_watch.close()
                     self._active.pop(chat_id, None)
                     self._streaming.pop(chat_id, None)
+                    if delivery_subscription is not None:
+                        stream.unsubscribe(delivery_subscription)
                     if a2ui_handle is not None:
                         self._unwatch_a2ui(stream, a2ui_handle)
                     self._record_usage(

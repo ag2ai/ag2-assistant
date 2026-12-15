@@ -1,9 +1,15 @@
 """Permission-gated file reads, block edits, writes and folder listings."""
 
-from collections.abc import Iterator
+import asyncio
+import os
+import stat
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from ag2 import Context, DocumentInput, ImageInput, ToolResult, tool
+from ag2.events import BaseEvent, Field
+from ag2.tools.tool import Tool
 
 from assistant.permissions import PermissionManager
 from assistant.tools.file_edits import FileEdit, apply_edits, edit_details, normalize_newlines
@@ -32,6 +38,94 @@ def _file_target(path: str, permissions: PermissionManager) -> Path:
     if resolved.is_symlink():
         raise ValueError(f"Can't resolve {path}: symlink loop")
     return resolved
+
+
+def _read_upload(target: Path, limit: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(target, flags), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Only regular files can be sent.")
+        if info.st_size > limit or len(data := file.read(limit + 1)) > limit:
+            raise ValueError(
+                f"The file exceeds this chat's upload limit of {limit // 1_000_000} MB."
+            )
+        if not data:
+            raise ValueError("The file is empty.")
+        return data
+
+
+_Upload = Callable[[str, bytes, bool], Awaitable[str]]
+_UNCONFIRMED = "Delivery was not confirmed. Do not say the file was sent."
+
+
+@dataclass(frozen=True)
+class FileDeliveryTarget:
+    """The conversation and topic that may share a file delivery tool."""
+
+    connection: str
+    chat_id: str
+    thread_id: int | None
+
+
+class FileDeliveryRequested(BaseEvent):
+    """A live upload request with a payload and receipt excluded from the wire."""
+
+    __transient__ = True
+    __conversational__ = False
+
+    filename: str
+    as_document: bool
+    _data: bytes = Field(default=b"", repr=False, compare=False)
+    _receipt: str = Field(default=_UNCONFIRMED, repr=False, compare=False)
+
+    async def deliver(self, upload: _Upload) -> None:
+        data, self._data = self._data, b""
+        if data:
+            self._receipt = await upload(self.filename, data, self.as_document)
+
+    @property
+    def receipt(self) -> str:
+        return self._receipt
+
+
+@dataclass(frozen=True)
+class FileDelivery:
+    """A turn's upload observer and its delivery limits."""
+
+    target: FileDeliveryTarget
+    max_bytes: int
+    upload: _Upload
+
+    async def observe(self, event: BaseEvent) -> None:
+        if isinstance(event, FileDeliveryRequested):
+            await event.deliver(self.upload)
+
+
+def build_send_file_tool(max_bytes: int) -> Tool:
+    """Build a permission-gated tool that requests a file upload on the stream."""
+
+    @tool
+    async def send_file(path: str, context: Context, as_document: bool = False) -> str:
+        """Attach a local file to this chat on request, not a path or link.
+        Set as_document to send the original file. Report success only when confirmed."""
+        permissions = context.dependencies.get(PermissionManager) or PermissionManager()
+        try:
+            target = _file_target(path, permissions)
+            if not target.is_file():
+                return "No regular file found at that path. Nothing was sent."
+            if not await permissions.check(target):
+                return "Permission to read the file was denied. Nothing was sent."
+            data = await asyncio.to_thread(_read_upload, target, max_bytes)
+        except ValueError as exc:
+            return f"Nothing was sent: {exc}"
+        except OSError:
+            return "The file could not be opened. Nothing was sent."
+        request = FileDeliveryRequested(filename=target.name, as_document=as_document, _data=data)
+        await context.send(request)
+        return request.receipt
+
+    return send_file
 
 
 def _text_lines(target: Path) -> Iterator[tuple[str | None, int, int, bool]]:

@@ -20,8 +20,10 @@ from ag2.testing import TestClient, TestConfig
 from ag2.tools.sandbox.base import ExecResult
 from fast_depends import Provider
 
+from assistant.channels.telegram import WORKING_PLACEHOLDER
 from assistant.compaction import CHECKPOINT_SCHEMA
 from assistant.gateway.history import ChatEventLog
+from assistant.permissions import DENY
 
 
 class TransientChatEventLog(ChatEventLog):
@@ -344,6 +346,19 @@ class ScriptedModels:
         return _RecordingModel(self, config.model_copy(deep=True), model)
 
 
+class FirstModelCallGate:
+    """Hold the first model call while another client addresses the same Chat."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def hold(self, messages, context) -> None:
+        if not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+
+
 class ControlledHistory:
     """A real SQLite history store with a controllable failed-write boundary."""
 
@@ -574,6 +589,28 @@ class FakeTelegramBot:
                 m.text if m.text is not None else rich.get("markdown") or rich.get("html") or widget
             )
         return out
+
+
+class TelegramPrompts(FakeTelegramBot):
+    """Record placeholders and expose taps for permission prompts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.placeholders: asyncio.Queue[FakeTelegramMessage] = asyncio.Queue()
+        self.permission_prompts: asyncio.Queue = asyncio.Queue()
+
+    async def send_message(self, chat_id, text, reply_markup=None, message_thread_id=None):
+        message = await super().send_message(chat_id, text, reply_markup, message_thread_id)
+        if text == WORKING_PLACEHOLDER:
+            self.placeholders.put_nowait(message)
+        if reply_markup is not None:
+            for row in reply_markup.inline_keyboard:
+                for button in row:
+                    if button.text == DENY:
+                        self.permission_prompts.put_nowait(
+                            telegram_tap(button.callback_data, message)
+                        )
+        return message
 
 
 def telegram_tap(data: str, message: FakeTelegramMessage, user_id: int = 7):

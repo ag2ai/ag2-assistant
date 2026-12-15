@@ -10,6 +10,7 @@ from assistant.channels.router import Choose, Reply
 from assistant.channels.telegram import TelegramChannel
 from assistant.connections import ConnectionStore
 from assistant.pairing import PairingStore
+from assistant.tools.files import FileDeliveryTarget
 
 
 def _msg(text="hi", is_direct=True, mentioned=False, has_attachment=False) -> InboundMessage:
@@ -227,10 +228,19 @@ class _OneGateway:
     def is_running(self, chat_id: str = "default") -> bool:
         return False
 
-    def can_feed_message(self, chat_id: str = "default") -> bool:
+    def can_feed_message(
+        self, chat_id: str = "default", *, delivery_target: FileDeliveryTarget | None = None
+    ) -> bool:
         return False
 
-    async def feed_message(self, text: str, chat_id: str = "default", attachments=None) -> bool:
+    async def feed_message(
+        self,
+        text: str,
+        chat_id: str = "default",
+        attachments=None,
+        *,
+        delivery_target: FileDeliveryTarget | None = None,
+    ) -> bool:
         return False
 
     async def send_message(self, text, chat_id="default", **kw) -> str:
