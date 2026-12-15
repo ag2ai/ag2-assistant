@@ -139,6 +139,20 @@ codex login status                               # Codex CLI logged in (ChatGPT 
 
 Add a "Codex" config in **Settings → Models**. Model and reasoning effort are two selects, filled from the adapter's own catalog (Codex reports them as one `name[reasoning]` id, which is what gets stored); *CLI default* uses the CLI's own model. Everything from the Claude Code section applies unchanged: the assistant's tools are exposed over the local MCP gateway, filesystem access is confined to the profile workspace, Advanced options are ACP constructor overrides, and the same Docker-bridge and usage-reporting limitations hold.
 
+#### Keep ACP adapters up to date
+
+Regularly update the npm ACP adapter you use. Older adapter versions can leave newer models or reasoning options unavailable. Updating AG2 Assistant does not update these globally installed packages.
+
+Run the matching command on the machine that runs the adapter. If you use Docker with the [ACP host bridge](docs/deployment.md#coding-agents-from-docker-acp-host-bridge), run it on the **host**, not inside the container.
+
+```bash
+# Claude Code
+npm install -g @agentclientprotocol/claude-agent-acp@latest
+
+# Codex
+npm install -g @agentclientprotocol/codex-acp@latest
+```
+
 ### Google
 
 Connect Google in Settings and the assistant can search and read your Gmail, draft and send mail (with your approval), read and create calendar events, and read Drive/Docs/Sheets.
