@@ -204,7 +204,7 @@ def model_config(config: Config, model: str | None = None):
     if not files_url:
         return gemini_config
     if not opts.get("api_key"):
-        # The shared provider key is never sent to a custom endpoint.
+        # The shared key goes to a custom endpoint only when the configuration references it.
         logger.warning("files_url is ignored: the model configuration has no key of its own")
         return gemini_config
     return UploadingModelConfig(

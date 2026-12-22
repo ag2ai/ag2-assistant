@@ -184,7 +184,7 @@ class MediaUploads:
             if response.status_code in _TRANSIENT_STATUS:
                 await self.sleep(_retry_wait(response))
                 response = await self._post(client, part)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             raise UploadFailed(type(exc).__name__, endpoint=True) from exc
         status = response.status_code
         if not response.is_success:

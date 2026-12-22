@@ -115,14 +115,19 @@ class Clock:
 
 
 def _config(
-    proxy: Proxy, cache_path, clock: Clock | None = None, model: str = "gemini-test"
+    proxy: Proxy,
+    cache_path,
+    clock: Clock | None = None,
+    model: str = "gemini-test",
+    files_url: str = "https://files.test/v1/",
+    api_key: str = "secret",
 ) -> UploadingModelConfig:
     clock = clock or Clock()
     return UploadingModelConfig(
         GeminiConfig(model=model, api_key="secret", http_client=async_client(proxy.handle)),
         MediaUploads(
-            "https://files.test/v1/",
-            "secret",
+            files_url,
+            api_key,
             model,
             ReferenceCache(cache_path),
             client_factory=lambda: async_client(proxy.handle),
@@ -335,6 +340,25 @@ async def test_an_endpoint_that_is_down_is_not_asked_for_every_attachment(tmp_pa
     assert len(proxy.uploads) == 2  # one attachment, tried twice
     assert clock.slept == [5.0]
     assert proxy.uris(proxy.calls[0]) == []
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"files_url": "https://proxy.example:abc/v1"},
+        {"api_key": "clé"},
+    ],
+)
+async def test_unusable_endpoint_settings_become_a_note(tmp_path, settings):
+    proxy = Proxy()
+
+    reply = await Agent("a", config=_config(proxy, tmp_path / "uploads.db", **settings)).ask(
+        "look", _shot()
+    )
+
+    assert reply.body == "ok"
+    assert proxy.uploads == []
+    assert "attachment not available for this reply: image/png" in json.dumps(proxy.calls[0])
 
 
 async def test_an_unusable_cache_does_not_fail_the_turn(tmp_path):

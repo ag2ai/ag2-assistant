@@ -477,9 +477,13 @@ the configuration's own API key. The ids it returns must be accepted as file URI
 Gemini endpoint in use, as with LiteLLM managed files on a proxy that resolves them.
 
 - The setting applies to that configuration only. Without a key of its own, the configuration
-  sends attachments inline: the shared Gemini key never goes to a files endpoint.
+  sends attachments inline: the shared Gemini key never goes to a files endpoint unless the
+  configuration references it.
+- An uploaded file is reused by every model that shares the endpoint and key, so the endpoint
+  must accept an id with any of them.
 - Ids are remembered in `uploads.db` in the data folder and replaced before 48 hours, or
-  when the model reports a file as missing or not permitted. The stored chat keeps the original files.
+  when the model reports a file as missing or not permitted. The stored chat keeps the
+  original files.
 - An attachment that cannot be uploaded is replaced by a short note for that call only.
 - Images and PDFs returned by tools (such as `read_file`) are still sent inline.
 
