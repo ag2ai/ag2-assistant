@@ -136,6 +136,7 @@ class MediaUploads:
         self.sleep = sleep
 
     def key(self, part: BinaryInput) -> str:
+        """Cache key of an attachment; every model on the endpoint and credential shares it."""
         identity = [
             self._url,
             self._api_key,
@@ -147,11 +148,10 @@ class MediaUploads:
     def forget(self, references: Mapping[str, str]) -> None:
         self._cache.forget(references)
 
-    async def references(self, parts: Sequence[BinaryInput]) -> dict[str, str]:
-        """File ids by key, uploading what is not cached, newest attachment first.
+    async def references(self, wanted: Mapping[str, BinaryInput]) -> dict[str, str]:
+        """File ids by key, uploading what is not cached in the order given.
 
         A part whose upload failed is absent from the result."""
-        wanted = {self.key(part): part for part in reversed(parts)}
         since = self._clock() - MAX_REFERENCE_AGE_S
         found = {
             key: file_id
@@ -235,6 +235,10 @@ def _reference_refused(exc: Exception) -> bool:
     )
 
 
+def _replace(part: BinaryInput, file_id: str | None) -> UrlInput | TextInput:
+    return UrlInput(file_id, kind=part.kind) if file_id is not None else _stub(part)
+
+
 class UploadingClient:
     """Send user attachments as file references; the caller's messages keep their bytes."""
 
@@ -254,12 +258,19 @@ class UploadingClient:
         # Tool schemas may arrive as a one-pass iterable, and a call can be repeated.
         if "tools" in options:
             options["tools"] = tuple(options["tools"])
+        keys = await asyncio.to_thread(
+            lambda: {id(part): self._uploads.key(part) for part in parts}
+        )
+        # Newest first, so a failing endpoint costs the oldest attachments.
+        wanted = {keys[id(part)]: part for part in reversed(parts)}
         waits = iter(PROCESSING_DELAYS_S)
         refreshed = False
-        references = await self._uploads.references(parts)
+        references = await self._uploads.references(wanted)
         while True:
             try:
-                return await self._client(self._project(messages, references), context, **options)
+                return await self._client(
+                    self._project(messages, keys, references), context, **options
+                )
             except Exception as exc:
                 if not references:
                     raise
@@ -273,10 +284,10 @@ class UploadingClient:
                 logger.warning("The model refused an uploaded attachment; uploading again")
             refreshed = True
             self._uploads.forget(references)
-            references = await self._uploads.references(parts)
+            references = await self._uploads.references(wanted)
 
     def _project(
-        self, messages: Sequence[BaseEvent], references: dict[str, str]
+        self, messages: Sequence[BaseEvent], keys: dict[int, str], references: dict[str, str]
     ) -> list[BaseEvent]:
         """The messages with each user attachment as its reference, or a stub without one."""
         out: list[BaseEvent] = []
@@ -286,16 +297,14 @@ class UploadingClient:
             ):
                 held = copy.copy(message)
                 held.parts = [
-                    self._replace(part, references) if isinstance(part, BinaryInput) else part
+                    _replace(part, references.get(keys[id(part)]))
+                    if isinstance(part, BinaryInput)
+                    else part
                     for part in message.parts
                 ]
                 message = held
             out.append(message)
         return out
-
-    def _replace(self, part: BinaryInput, references: dict[str, str]) -> UrlInput | TextInput:
-        file_id = references.get(self._uploads.key(part))
-        return UrlInput(file_id, kind=part.kind) if file_id is not None else _stub(part)
 
 
 class UploadingModelConfig:
