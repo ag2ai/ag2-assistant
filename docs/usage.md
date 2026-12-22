@@ -440,6 +440,7 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_API_KEY_ENV` | `llm.api_key_env` |
 | `AG2ASSISTANT_AGGREGATE_MODEL` | `llm.aggregate_model` |
 | `AG2ASSISTANT_COMPACT_MODEL` | `llm.compact_model` |
+| `AG2ASSISTANT_FILES_URL` | `llm.files_url` (default empty = attachments are sent inline; see [Uploading attachments once](#uploading-attachments-once)) |
 | `AG2ASSISTANT_LLM_TIMEOUT` | `llm.call_timeout_s` |
 | `AG2ASSISTANT_LLM_RETRIES` | `llm.call_retries` |
 | `AG2ASSISTANT_LOCATION` | `agent.location` |
@@ -458,6 +459,23 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_TRIM_KEEP_CHARS` | `memory.stub_keep_result_chars` (default `30000`) |
 | `AG2ASSISTANT_TRIM_MIN_CHARS` | `memory.stub_min_result_chars` (default `300`) |
 | `AG2ASSISTANT_TRIM_EXCLUDE_TOOLS` | `memory.stub_exclude_tools` (comma-separated tool names never trimmed) |
+
+### Uploading attachments once
+
+A chat's attachments are part of its history, so by default every model call carries all of
+them again, base64-encoded. A chat with many images or videos can outgrow the request limit
+of the provider or of a proxy in front of it.
+
+With `AG2ASSISTANT_FILES_URL` set, attachments sent to a Gemini model are uploaded once and
+later calls carry only a reference. The value is the base URL of an OpenAI-style files API,
+such as `https://llm-proxy.example/v1`; files go to its `/files` route with the model's own
+API key. The ids it returns must be accepted as file URIs by the Gemini endpoint in use, as
+with LiteLLM managed files on a proxy that resolves them.
+
+- Ids are remembered in `uploads.db` in the data folder and replaced before 48 hours, or
+  when the model refuses one. The stored chat keeps the original files.
+- An attachment that cannot be uploaded is replaced by a short note for that call only.
+- Images and PDFs returned by tools (such as `read_file`) are still sent inline.
 
 ### Trimming old tool results
 

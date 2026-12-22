@@ -43,6 +43,7 @@ from assistant.folders import FolderStore
 from assistant.hitl import Asker, build_hitl_hook
 from assistant.integrations.google_auth import GoogleAuth
 from assistant.llm_configs import ProviderLibraryMissing, require_provider_library
+from assistant.media_uploads import MediaUploads, ReferenceCache, UploadingModelConfig
 from assistant.memory import (
     build_compaction_config,
     build_knowledge_config,
@@ -195,7 +196,18 @@ def model_config(config: Config, model: str | None = None):
         "streaming": config.llm.streaming,
         **opts,
     }
-    return GeminiConfig(**gemini_kwargs)
+    gemini_config = GeminiConfig(**gemini_kwargs)
+    if not config.llm.files_url:
+        return gemini_config
+    return UploadingModelConfig(
+        gemini_config,
+        MediaUploads(
+            config.llm.files_url,
+            gemini_kwargs["api_key"],
+            gemini_kwargs["model"],
+            ReferenceCache(config.paths.uploads_db),
+        ),
+    )
 
 
 class MissingProviderModelConfig:
