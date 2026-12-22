@@ -60,6 +60,11 @@ class Paths:
         return self.root / "secrets.json"
 
     @property
+    def uploads_db(self) -> Path:
+        """Ids of attachments already sent to the configured files endpoint."""
+        return self.root / "uploads.db"
+
+    @property
     def profiles_json(self) -> Path:
         return self.root / "profiles.json"
 

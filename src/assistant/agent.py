@@ -1,5 +1,6 @@
 """AG2 Assistant agent built on AG2."""
 
+import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -43,6 +44,7 @@ from assistant.folders import FolderStore
 from assistant.hitl import Asker, build_hitl_hook
 from assistant.integrations.google_auth import GoogleAuth
 from assistant.llm_configs import ProviderLibraryMissing, require_provider_library
+from assistant.media_uploads import MediaUploads, ReferenceCache, UploadingModelConfig
 from assistant.memory import (
     build_compaction_config,
     build_knowledge_config,
@@ -78,6 +80,8 @@ from assistant.tools import build_agent_tools, isolated_environment
 from assistant.tools.approval import require_command_approval
 from assistant.tools.docker_sandbox import build_docker_skill_runtime, docker_available
 from assistant.tools.mcp import build_mcp_tools
+
+logger = logging.getLogger(__name__)
 
 # Default model for memory aggregation and background work, overridden by aggregate_model.
 # Ollama uses the main model because a different local model may not be installed.
@@ -184,6 +188,7 @@ def model_config(config: Config, model: str | None = None):
             **opts,
         }
         return OllamaConfig(**ollama_kwargs)
+    files_url = str(opts.pop("files_url", None) or "").strip()
     # Generous output budget so long research notes / briefings aren't truncated
     # mid-sentence. Gemini counts thinking tokens against max_output_tokens, so
     # this must cover reasoning plus the full report text.
@@ -195,7 +200,22 @@ def model_config(config: Config, model: str | None = None):
         "streaming": config.llm.streaming,
         **opts,
     }
-    return GeminiConfig(**gemini_kwargs)
+    gemini_config = GeminiConfig(**gemini_kwargs)
+    if not files_url:
+        return gemini_config
+    if not opts.get("api_key"):
+        # The shared key goes to a custom endpoint only when the configuration references it.
+        logger.warning("files_url is ignored: the model configuration has no key of its own")
+        return gemini_config
+    return UploadingModelConfig(
+        gemini_config,
+        MediaUploads(
+            files_url,
+            opts["api_key"],
+            gemini_kwargs["model"],
+            ReferenceCache(config.paths.uploads_db),
+        ),
+    )
 
 
 class MissingProviderModelConfig:
