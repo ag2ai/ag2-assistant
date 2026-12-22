@@ -6,12 +6,14 @@ import hashlib
 import json
 import logging
 import mimetypes
+import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from ag2.config import ModelConfig
@@ -30,6 +32,11 @@ _FILE_STATUS = frozenset({400, 413, 415, 422})
 STUB_TEMPLATE = (
     "[attachment not available for this reply: {media_type}, {size}. Uploading it failed. "
     "Tell the user if you need it to answer]"
+)
+
+# One lock per attachment being uploaded, shared by every client on the same event loop.
+_UPLOAD_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, Path, str], asyncio.Lock] = (
+    WeakValueDictionary()
 )
 
 
@@ -58,6 +65,12 @@ class ReferenceCache:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+
+    def upload_lock(self, key: str) -> asyncio.Lock:
+        """The lock a caller holds while uploading the attachment stored under ``key``."""
+        return _UPLOAD_LOCKS.setdefault(
+            (asyncio.get_running_loop(), self._path, key), asyncio.Lock()
+        )
 
     def _connect(self) -> sqlite3.Connection:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,10 +102,13 @@ class ReferenceCache:
         except (OSError, sqlite3.Error) as exc:
             logger.warning("Upload cache write failed: %s", exc)
 
-    def forget(self, keys: Iterable[str]) -> None:
+    def forget(self, references: Mapping[str, str]) -> None:
+        """Delete these file ids, keeping any newer id stored under the same key."""
         try:
             with closing(self._connect()) as db, db:
-                db.executemany("DELETE FROM uploads WHERE key = ?", [(key,) for key in keys])
+                db.executemany(
+                    "DELETE FROM uploads WHERE key = ? AND file_id = ?", references.items()
+                )
         except (OSError, sqlite3.Error) as exc:
             logger.warning("Upload cache delete failed: %s", exc)
 
@@ -128,8 +144,8 @@ class MediaUploads:
         ]
         return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
-    def forget(self, keys: Iterable[str]) -> None:
-        self._cache.forget(keys)
+    def forget(self, references: Mapping[str, str]) -> None:
+        self._cache.forget(references)
 
     async def references(self, parts: Sequence[BinaryInput]) -> dict[str, str]:
         """File ids by key, uploading what is not cached, newest attachment first.
@@ -148,14 +164,17 @@ class MediaUploads:
         async with self._client_factory() as client:
             for key, part in missing.items():
                 try:
-                    file_id = await self._upload(client, part)
+                    async with self._cache.upload_lock(key):
+                        file_id = self._cache.get(key, since=since)
+                        if file_id is None:
+                            file_id = await self._upload(client, part)
+                            self._cache.put(key, file_id, now=self._clock(), since=since)
                 except UploadFailed as exc:
                     logger.warning("Attachment upload failed: %s", exc)
                     if exc.endpoint:
                         break
                     continue
                 found[key] = file_id
-                self._cache.put(key, file_id, now=self._clock(), since=since)
         return found
 
     async def _upload(self, client: httpx.AsyncClient, part: BinaryInput) -> str:
@@ -210,8 +229,10 @@ def _still_processing(exc: Exception) -> bool:
 
 
 def _reference_refused(exc: Exception) -> bool:
-    """Whether the call may have failed because an uploaded file is gone or not the caller's."""
-    return _status(exc) in (403, 404)
+    """Whether the error says an uploaded file is gone or not the caller's."""
+    return _status(exc) in (403, 404) and (
+        re.search(r"\bfiles?\b", str(exc), re.IGNORECASE) is not None
+    )
 
 
 class UploadingClient:

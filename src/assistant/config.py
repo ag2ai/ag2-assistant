@@ -87,9 +87,6 @@ class LLMConfig(BaseModel):
     # Provider-native tools switched on for the active configuration, as
     # {tool id: options}; assistant.builtin_tools says which exist per config_type.
     builtin_tools: dict[str, dict] = Field(default_factory=dict)
-    # OpenAI-style base URL whose /files route returns ids the model accepts as file URIs.
-    # Gemini only; empty sends attachments inline (env: AG2ASSISTANT_FILES_URL).
-    files_url: str = ""
     # Hard wall-clock ceiling on a single LLM call. Provider SDKs sometimes hang a
     # streaming request indefinitely (no error, no timeout) — a stuck turn then sits
     # "running" forever. The per-call timeout middleware wraps each call and raises
@@ -393,8 +390,6 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.llm.aggregate_model = v
     if v := get("AG2ASSISTANT_COMPACT_MODEL"):
         cfg.llm.compact_model = v
-    if v := get("AG2ASSISTANT_FILES_URL"):
-        cfg.llm.files_url = v.strip()
     if v := get("AG2ASSISTANT_LLM_TIMEOUT"):
         try:
             cfg.llm.call_timeout_s = float(v)

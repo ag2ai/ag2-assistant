@@ -1,5 +1,6 @@
 """Attachments uploaded once and sent by reference, over real httpx and google-genai."""
 
+import asyncio
 import base64
 import json
 import re
@@ -20,7 +21,8 @@ from ag2.stream import MemoryStream
 from google.genai.errors import ClientError
 
 from assistant.agent import model_config
-from assistant.config import Config, apply_env_overrides
+from assistant.config import resolve_config
+from assistant.llm_configs import LlmConfigStore
 from assistant.media_uploads import (
     MAX_REFERENCE_AGE_S,
     PROCESSING_DELAYS_S,
@@ -29,6 +31,7 @@ from assistant.media_uploads import (
     UploadingModelConfig,
 )
 from assistant.memory import build_compaction_config
+from assistant.secrets import SecretStore
 from tests.support.apps import compacting_agent
 from tests.support.fakes import checkpoint_json
 from tests.support.http import async_client
@@ -48,9 +51,17 @@ class Proxy:
         self.upload_answers: list[httpx.Response] = []
         self.call_answers: list[httpx.Response] = []
         self.processing = 0
+        self.upload_delay = 0.0
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        answer = self.respond(request)
+        if request.url.path == "/v1/files":
+            await asyncio.sleep(self.upload_delay)
+        return answer
 
     def respond(self, request: httpx.Request) -> httpx.Response:
-        body = request.read()
+        body = request.content
         if request.url.path == "/v1/files":
             self.uploads.append(body)
             self.forms.append(request.headers["authorization"])
@@ -108,13 +119,13 @@ def _config(
 ) -> UploadingModelConfig:
     clock = clock or Clock()
     return UploadingModelConfig(
-        GeminiConfig(model=model, api_key="secret", http_client=async_client(proxy.respond)),
+        GeminiConfig(model=model, api_key="secret", http_client=async_client(proxy.handle)),
         MediaUploads(
             "https://files.test/v1/",
             "secret",
             model,
             ReferenceCache(cache_path),
-            client_factory=lambda: async_client(proxy.respond),
+            client_factory=lambda: async_client(proxy.handle),
             clock=clock,
             sleep=clock.sleep,
         ),
@@ -207,24 +218,67 @@ async def test_a_refused_reference_is_uploaded_again_once(tmp_path):
     assert proxy.uris(proxy.calls[-1]) == ["managed-2"]
 
 
-async def test_an_error_about_something_else_is_not_retried(tmp_path):
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (400, "Too many file references in the request"),
+        (403, "Your API key has no access to this model"),
+        (404, "models/gemini-test is not found for this API version"),
+    ],
+)
+async def test_an_error_not_about_a_missing_file_keeps_the_references(tmp_path, status, message):
     proxy = Proxy()
     agent = Agent("a", config=_config(proxy, tmp_path / "uploads.db"))
     await agent.ask("one", _shot())
-    proxy.call_answers = [_error(400, "Too many file references in the request")]
+    proxy.call_answers = [_error(status, message)]
 
-    with pytest.raises(ClientError, match="Too many file references"):
+    with pytest.raises(ClientError, match=message):
         await agent.ask("two", _shot())
+    await agent.ask("three", _shot())
 
     assert len(proxy.uploads) == 1
-    assert len(proxy.calls) == 2
+    assert len(proxy.calls) == 3
+
+
+async def test_concurrent_calls_upload_an_attachment_once(tmp_path):
+    proxy, path = Proxy(), tmp_path / "uploads.db"
+    proxy.upload_delay = 0.01
+    agents = [Agent("a", config=_config(proxy, path)) for _ in range(3)]
+
+    await asyncio.gather(*(agent.ask("look", _shot()) for agent in agents))
+
+    assert len(proxy.uploads) == 1
+    assert [proxy.uris(call) for call in proxy.calls] == [["managed-1"]] * 3
+
+
+async def test_a_waiting_call_uploads_when_the_first_one_is_cancelled(tmp_path):
+    proxy, path = Proxy(), tmp_path / "uploads.db"
+    proxy.upload_delay = 0.05
+    first = asyncio.create_task(Agent("a", config=_config(proxy, path)).ask("look", _shot()))
+    while not proxy.uploads:
+        await asyncio.sleep(0)
+    second = asyncio.create_task(Agent("a", config=_config(proxy, path)).ask("look", _shot()))
+    await asyncio.sleep(0.01)
+    first.cancel()
+
+    assert (await second).body == "ok"
+    assert len(proxy.uploads) == 2
+
+
+def test_forgetting_an_old_id_keeps_a_newer_one(tmp_path):
+    cache = ReferenceCache(tmp_path / "uploads.db")
+    cache.put("k", "new", now=10, since=0)
+    cache.forget({"k": "old"})
+    assert cache.get("k", since=0) == "new"
+    cache.forget({"k": "new"})
+    assert cache.get("k", since=0) is None
 
 
 async def test_a_persistent_refusal_ends_after_one_new_upload(tmp_path):
     proxy = Proxy()
-    proxy.call_answers = [_error(403, "denied")] * 5
+    proxy.call_answers = [_error(403, "You do not have permission to access the File abc")] * 5
 
-    with pytest.raises(ClientError, match="denied"):
+    with pytest.raises(ClientError, match="File abc"):
         await Agent("a", config=_config(proxy, tmp_path / "uploads.db")).ask("one", _shot())
 
     assert len(proxy.uploads) == 2
@@ -312,11 +366,48 @@ async def test_the_compaction_summary_receives_references(tmp_path):
     assert not any(_inline(call, CLIP) for call in proxy.calls)
 
 
-def test_uploads_are_off_until_a_files_url_is_set(paths):
-    cfg = Config.for_paths(paths)
-    assert isinstance(model_config(cfg), GeminiConfig)
+def _saved(paths, name, **options):
+    secret = SecretStore(paths).create_secret(name, f"{name}-key", "gemini")["id"]
+    return LlmConfigStore(paths).save_config(
+        {
+            "name": name,
+            "type": "gemini",
+            "model": "gemini-test",
+            "secret_id": secret,
+            "options": options,
+        }
+    )
 
-    apply_env_overrides(cfg, {"AG2ASSISTANT_FILES_URL": "https://files.test/v1"})
-    wrapped = model_config(cfg, "other-model")
-    assert isinstance(wrapped, UploadingModelConfig)
-    assert wrapped.model == "other-model"
+
+def test_only_the_configuration_that_names_a_files_url_uploads(paths):
+    store = LlmConfigStore(paths)
+    proxied = _saved(paths, "proxied", files_url="https://files.test/v1")
+    direct = _saved(paths, "direct")
+    store.set_active(proxied["id"])
+    cfg = resolve_config({"GEMINI_API_KEY": "shared"}, paths)
+    assert isinstance(model_config(cfg), UploadingModelConfig)
+    assert model_config(cfg, "other-model").model == "other-model"
+
+    store.apply_active(cfg, override_id=direct["id"])
+    switched = model_config(cfg)
+    assert isinstance(switched, GeminiConfig)
+    assert switched.api_key == "direct-key"
+
+    store.derive_onto(cfg, proxied)
+    assert isinstance(model_config(cfg), UploadingModelConfig)
+
+
+def test_the_shared_key_is_never_sent_to_a_files_endpoint(paths):
+    entry = LlmConfigStore(paths).save_config(
+        {
+            "name": "keyless",
+            "type": "gemini",
+            "model": "gemini-test",
+            "options": {"files_url": "https://files.test/v1"},
+        }
+    )
+    LlmConfigStore(paths).set_active(entry["id"])
+    config = model_config(resolve_config({"GEMINI_API_KEY": "shared"}, paths))
+
+    assert isinstance(config, GeminiConfig)
+    assert config.api_key == "shared"
