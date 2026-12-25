@@ -709,6 +709,75 @@ async def test_unknown_skills_and_resources_are_dropped():
     assert record.data.resource_refs == []
 
 
+def _summarizer(*answers):
+    """A model whose successive checkpoint answers are ``answers``, the last one repeating."""
+    remaining = list(answers)
+
+    async def answer_next(messages, context, options):
+        if options.get("response_schema") is CHECKPOINT_SCHEMA:
+            config.checkpoint = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+    config = CheckpointTestConfig("answer", before_call=answer_next)
+    return config
+
+
+def _summary_requests(config):
+    return [r[0][0] for r in config.requests if r[2].get("response_schema") is CHECKPOINT_SCHEMA]
+
+
+async def _ask_after_long_history(config, **limits):
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 12_000])])
+    knowledge = build_compaction_config(limits=CompactionLimits(max_tokens=6_000, **limits))
+    asked = compacting_agent(config, knowledge).ask("continue " + "y" * 12_000, stream=stream)
+    return asked, knowledge.store, stream
+
+
+@pytest.mark.parametrize(
+    ("rejected", "reason"),
+    [
+        ("private words, not JSON", "not valid JSON for the schema"),
+        (checkpoint_json(goal="private words " + "x" * 9_000), "over the hard limit"),
+        (ToolCallEvent(name="private_words"), "called tools"),
+    ],
+)
+async def test_an_unusable_summary_is_corrected_once(caplog, rejected, reason):
+    config = _summarizer(rejected, checkpoint_json(goal="Corrected"))
+    asked, store, stream = await _ask_after_long_history(config)
+
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        reply = await asked
+
+    assert reply.body == "answer"
+    assert (await load_checkpoint(store, stream.id)).data.goal == "Corrected"
+    first, second, *later = _summary_requests(config)
+    assert second.parts[:-1] == first.parts
+    assert reason in second.parts[-1].content
+    assert request_tokens([second], [], response_schema=CHECKPOINT_SCHEMA) <= 6_000
+    usage = [e for e in await stream.history.get_events() if isinstance(e, UsageEvent)]
+    assert len([e for e in usage if e.kind == "compaction"]) == 2 + len(later)
+    assert all("was rejected" not in str(request.parts[-1]) for request in later)
+    assert reason in caplog.text and "private" not in caplog.text
+
+
+async def test_a_second_unusable_summary_fails_and_keeps_the_history():
+    config = _summarizer("not JSON")
+    asked, store, stream = await _ask_after_long_history(config)
+    with pytest.raises(ValueError, match="JSON"):
+        await asked
+    assert len(_summary_requests(config)) == 2
+    assert await load_checkpoint(store, stream.id) is None
+    assert any(isinstance(e, ModelRequest) for e in await stream.history.get_events())
+
+
+async def test_a_correction_counts_towards_the_call_limit():
+    config = _summarizer("not JSON", checkpoint_json())
+    asked, _, _ = await _ask_after_long_history(config, max_calls=1)
+    with pytest.raises(ValueError, match="JSON"):
+        await asked
+    assert len(_summary_requests(config)) == 1
+
+
 async def test_a_summary_without_its_checkpoint_record_keeps_its_evidence():
     original = ModelRequest.ensure_request(["old " + "x" * 20_000])
     data = json.loads(checkpoint_json())

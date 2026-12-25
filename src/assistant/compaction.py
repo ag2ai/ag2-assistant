@@ -203,6 +203,25 @@ class ContextBudgetError(ValueError):
     """The model input cannot be prepared within its configured limits."""
 
 
+class UnusableSummary(Exception):
+    """A summarizer answer to correct once; ``error`` is what the Turn fails with."""
+
+    def __init__(self, reason: str, error: ValueError) -> None:
+        super().__init__(reason)
+        self.reason, self.error = reason, error
+
+
+# Estimated tokens each summarizer request leaves free for a correction.
+_CORRECTION_TOKENS = 64
+
+
+def _correction(reason: str) -> str:
+    return (
+        f"\nYour last answer was rejected: {reason}. "
+        "Answer again from the same input with ONLY the corrected JSON."
+    )
+
+
 def _json_value(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return asdict(value)
@@ -896,6 +915,54 @@ class CheckpointCompact:
         # A chat on its own llm-config never sends history to the profile-built model.
         own = ChatModelOverride in context.dependencies
         client = (config if own else self.model or config).create()
+
+        async def answer(inputs: list) -> ModelResponse:
+            """One summarizer call, counted against the limits and reported as usage."""
+            request = ModelRequest.ensure_request(inputs)
+            calls[0] += 1
+            deadline = asyncio.timeout(self.limits.timeout_s)
+            try:
+                async with deadline:
+                    response = await client(
+                        [request],
+                        ConversationContext(MemoryStream()),
+                        tools=[],
+                        response_schema=CHECKPOINT_SCHEMA,
+                        serializer=serializer,
+                    )
+            except TimeoutError as exc:
+                if not deadline.expired():
+                    raise
+                raise TimeoutError(
+                    f"A compaction model call timed out after {self.limits.timeout_s:g} seconds"
+                ) from exc
+            usage = UsageEvent(
+                response.usage, kind="compaction", model=response.model, provider=response.provider
+            )
+            spent.append(usage)
+            await context.send(usage)
+            return response
+
+        def accept(response: ModelResponse) -> CheckpointData:
+            """The checkpoint an answer holds, or ``UnusableSummary``."""
+            if response.tool_calls:
+                raise UnusableSummary(
+                    "it called tools", ValueError("Checkpoint summarizer returned tool calls")
+                )
+            try:
+                found = CheckpointData.model_validate_json(response.content or "")
+            except ValidationError as exc:
+                raise UnusableSummary("it was not valid JSON for the schema", exc) from None
+            found.drop_unknown(refs, set(available_skills), set(available_resources))
+            found.needed_skills = sorted(set(found.needed_skills) | session.required_skills)
+            size = len(found.model_dump_json()) // 4
+            if size > target:
+                raise UnusableSummary(
+                    f"it was about {size} tokens, over the hard limit of {target}",
+                    ContextBudgetError("Checkpoint exceeds its configured token allowance"),
+                )
+            return found
+
         data = previous
         while fragments:
             if calls[0] >= self.limits.max_calls:
@@ -922,7 +989,7 @@ class CheckpointCompact:
                     [],
                     response_schema=CHECKPOINT_SCHEMA,
                 )
-                capacity = (self.limits.max_tokens - overhead - 32) * 4
+                capacity = (self.limits.max_tokens - overhead - 32 - _CORRECTION_TOKENS) * 4
                 if capacity <= 0:
                     if consumed:
                         break
@@ -937,36 +1004,16 @@ class CheckpointCompact:
                     fragments[0] = (text[capacity:], [])
                     break
                 fragments.pop(0)
-            request = ModelRequest.ensure_request(inputs)
-            calls[0] += 1
-            deadline = asyncio.timeout(self.limits.timeout_s)
             try:
-                async with deadline:
-                    response = await client(
-                        [request],
-                        ConversationContext(MemoryStream()),
-                        tools=[],
-                        response_schema=CHECKPOINT_SCHEMA,
-                        serializer=serializer,
-                    )
-            except TimeoutError as exc:
-                if not deadline.expired():
-                    raise
-                raise TimeoutError(
-                    f"A compaction model call timed out after {self.limits.timeout_s:g} seconds"
-                ) from exc
-            usage = UsageEvent(
-                response.usage, kind="compaction", model=response.model, provider=response.provider
-            )
-            spent.append(usage)
-            await context.send(usage)
-            if response.tool_calls:
-                raise ValueError("Checkpoint summarizer returned tool calls")
-            data = CheckpointData.model_validate_json(response.content or "")
-            data.drop_unknown(refs, set(available_skills), set(available_resources))
-            data.needed_skills = sorted(set(data.needed_skills) | session.required_skills)
-            if len(data.model_dump_json()) // 4 > target:
-                raise ContextBudgetError("Checkpoint exceeds its configured token allowance")
+                data = accept(await answer(inputs))
+            except UnusableSummary as unusable:
+                if calls[0] >= self.limits.max_calls:
+                    raise unusable.error from None
+                logger.warning("Asking for a corrected checkpoint: %s", unusable.reason)
+                try:
+                    data = accept(await answer([*inputs, _correction(unusable.reason)]))
+                except UnusableSummary as again:
+                    raise again.error from None
         if data is None:
             raise ValueError("Checkpoint has no source events")
         return data

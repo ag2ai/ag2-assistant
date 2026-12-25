@@ -14,7 +14,7 @@ from typing import Literal
 
 from acp import schema as acp_schema
 from ag2 import Agent
-from ag2.events import ModelMessage, ModelResponse
+from ag2.events import ModelMessage, ModelResponse, ToolCallEvent, ToolCallsEvent
 from ag2.knowledge import SqliteKnowledgeStore
 from ag2.testing import TestClient, TestConfig
 from ag2.tools.sandbox.base import ExecResult
@@ -96,6 +96,8 @@ class CheckpointTestClient:
         if options.get("response_schema") is CHECKPOINT_SCHEMA:
             if isinstance(self.config.checkpoint, BaseException):
                 raise self.config.checkpoint
+            if isinstance(self.config.checkpoint, ToolCallEvent):
+                return ModelResponse(tool_calls=ToolCallsEvent([self.config.checkpoint]))
             return ModelResponse(ModelMessage(self.config.checkpoint))
         return await self.client(messages, context, **options)
 
