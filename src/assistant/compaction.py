@@ -38,7 +38,6 @@ from ag2.events import (
     is_conversational,
 )
 from ag2.knowledge import KnowledgeStore
-from ag2.knowledge.log import EventLogWriter
 from ag2.middleware import BaseMiddleware
 from ag2.response import ResponseProto, ResponseSchema
 from ag2.stream import MemoryStream
@@ -46,12 +45,9 @@ from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from assistant.event_log import StoredMediaLog, event_ref
+
 logger = logging.getLogger(__name__)
-
-
-def event_ref(event: BaseEvent) -> str:
-    payload = [f"{type(event).__module__}.{type(event).__qualname__}", event.to_dict()]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def checkpoint_root(stream_id: object) -> str:
@@ -352,7 +348,9 @@ def checkpoint_match(record: CheckpointRecord, keys: set[str]) -> int:
     return int(record.boundary in keys)
 
 
-async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent]) -> list[BaseEvent]:
+async def recover_checkpoint_history(
+    store, stream_id, current: list[BaseEvent], *, media: bool = True
+) -> list[BaseEvent]:
     """Recover the committed source snapshot when the current log predates its boundary."""
     record = await load_checkpoint(store, stream_id)
     if record is None:
@@ -360,7 +358,7 @@ async def recover_checkpoint_history(store, stream_id, current: list[BaseEvent])
     keys = {event_ref(event) for event in current}
     if checkpoint_match(record, keys) == 2:
         return current
-    source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    source = await StoredMediaLog(store, media=media).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
     if not snapshot_recoverable(source, current):
         return current
     unique = {event_ref(event): event for event in [*source, *current]}
@@ -818,7 +816,7 @@ class CheckpointCompact:
             skills=manifests,
             evidence_refs=sorted(references),
         )
-        await EventLogWriter(session.store).persist(source_log, raw)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        await StoredMediaLog(session.store).persist(source_log, raw)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         root = checkpoint_root(context.stream.id)
         await session.store.write(root + f"checkpoints/{revision}.json", record.model_dump_json())
         await session.store.write(root + "active.json", record.model_dump_json())

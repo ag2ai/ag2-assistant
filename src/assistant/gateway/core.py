@@ -79,8 +79,9 @@ from assistant.card_instances import CardInstances
 from assistant.card_sources.service import CardSources
 from assistant.codex_auth import CodexAuth, CodexAuthError
 from assistant.coding.detect import parse_bridge
-from assistant.compaction import ChatModelOverride, event_ref
+from assistant.compaction import ChatModelOverride
 from assistant.config import Config, load_config
+from assistant.event_log import DROPPED_SEGMENT_RE, event_ref
 from assistant.events import (
     A2UISurface,
     A2UISurfaceDataUpdated,
@@ -96,7 +97,7 @@ from assistant.events import (
 from assistant.folders import FolderStore
 from assistant.gateway.chat_activity import ChatActivity
 from assistant.gateway.checkpoint_migration import migrate_checkpoints
-from assistant.gateway.history import DROPPED_SEGMENT_RE, ChatEventLog
+from assistant.gateway.history import ChatEventLog
 from assistant.gateway.repair import MAX_HITL_PAUSE, repair_stream_history, wait_reply
 from assistant.gateway.tasks_service import TaskService
 from assistant.gateway.wire import as_drawn, is_binary_event
@@ -986,7 +987,7 @@ class Gateway:
                 digest = await self._log_fingerprint(chat_id)
                 if cached is not None and self._synced.get(chat_id) == digest:
                     return cached
-                events = await self._writer.load_current(chat_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                events = await self._writer.load_for_display(chat_id)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
                 activity = await self._replay_activity(chat_id, events)
             except Exception as exc:
                 log_suppressed("chat activity hydrate", exc, chat_id=chat_id)
