@@ -729,6 +729,33 @@ async def test_a_summary_without_its_checkpoint_record_keeps_its_evidence():
     assert [item.refs for item in record.data.completed] == [[event_ref(original)]]
 
 
+async def test_a_summary_whose_checkpoint_was_retired_keeps_its_evidence(caplog):
+    original = ModelRequest.ensure_request(["old " + "x" * 20_000])
+    data = json.loads(checkpoint_json())
+    data["completed"] = [{"description": "Drafted", "refs": [event_ref(original)]}]
+    model = partial(CheckpointTestConfig, checkpoint=json.dumps(data))
+    knowledge = build_compaction_config(max_tokens=3_000)
+    stream = MemoryStream()
+    await stream.history.replace([original])
+    await compacting_agent(model("one"), knowledge).ask("continue", stream=stream)
+    history = list(await stream.history.get_events())
+    stale = MemoryStream(id=stream.id)
+    await stale.history.replace([ModelRequest.ensure_request(["other " + "x" * 20_000])])
+    await compacting_agent(CheckpointTestConfig("other"), knowledge).ask("go", stream=stale)
+    unmatched = await load_checkpoint(knowledge.store, stream.id)
+    await stream.history.replace([*history, ModelRequest.ensure_request(["more " + "x" * 20_000])])
+
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        reply = await compacting_agent(model("two"), knowledge).ask("go on", stream=stream)
+
+    assert reply.body == "two"
+    root = checkpoint_root(stream.id)
+    assert await knowledge.store.exists(root + f"retired-{unmatched.revision}.json")
+    assert "Dropped unknown" not in caplog.text
+    record = await load_checkpoint(knowledge.store, stream.id)
+    assert [item.refs for item in record.data.completed] == [[event_ref(original)]]
+
+
 async def test_failed_source_write_does_not_activate_checkpoint(tmp_path):
     store = ControlledHistory(tmp_path / "history.db")
     config = CheckpointTestConfig("unreachable")
