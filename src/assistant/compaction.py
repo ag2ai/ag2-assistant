@@ -44,7 +44,7 @@ from ag2.response import ResponseProto, ResponseSchema
 from ag2.stream import MemoryStream
 from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +140,32 @@ class CheckpointData(BaseModel):
     next_action: str
     needed_skills: list[str]
     resource_refs: list[str]
+
+    def evidence(self) -> list[Evidence]:
+        """Every item that cites source events."""
+        return [*self.decisions, *self.completed, *self.artifacts, *self.unknown_outcomes]
+
+    def cited(self) -> set[str]:
+        """Every source reference its items cite."""
+        return {ref for item in self.evidence() for ref in item.refs}
+
+    def drop_unknown(self, refs: set[str], skills: set[str], resources: set[str]) -> None:
+        """Remove references, Skills and resources outside the given sets; items stay."""
+        cited = self.cited()
+        unknown = (
+            len(cited - refs),
+            len(set(self.needed_skills) - skills),
+            len(set(self.resource_refs) - resources),
+        )
+        if not any(unknown):
+            return
+        logger.warning(
+            "Dropped unknown checkpoint entries: references=%d skills=%d resources=%d", *unknown
+        )
+        for item in self.evidence():
+            item.refs = [ref for ref in item.refs if ref in refs]
+        self.needed_skills = [name for name in self.needed_skills if name in skills]
+        self.resource_refs = [name for name in self.resource_refs if name in resources]
 
 
 CHECKPOINT_SCHEMA = ResponseSchema(CheckpointData)
@@ -252,6 +278,14 @@ def summary_refs(event: BaseEvent) -> list[str]:
         else ()
     )
     return [event_ref(event), *(ref for child in children for ref in summary_refs(child))]
+
+
+def summary_citations(event: CompactionSummary) -> set[str]:
+    """Source references cited inside a checkpoint summary; none for other summary text."""
+    try:
+        return CheckpointData.model_validate_json(event.summary).cited()
+    except ValidationError:
+        return set()
 
 
 def summary_payload(value: Any) -> Any:
@@ -791,13 +825,10 @@ class CheckpointCompact:
         refs = set(session.record.evidence_refs) if session.record else set()
         refs.update(event_ref(event) for event in prefix)
         if previous is not None:
-            for item in [
-                *previous.decisions,
-                *previous.completed,
-                *previous.artifacts,
-                *previous.unknown_outcomes,
-            ]:
-                refs.update(item.refs)
+            refs.update(previous.cited())
+        for event in prefix:
+            if isinstance(event, CompactionSummary):
+                refs.update(summary_citations(event))
         instructions = (
             "Return ONLY JSON matching the supplied checkpoint schema. Update task state "
             "from the previous checkpoint and the new source fragments. Preserve the user's "
@@ -932,16 +963,10 @@ class CheckpointCompact:
             if response.tool_calls:
                 raise ValueError("Checkpoint summarizer returned tool calls")
             data = CheckpointData.model_validate_json(response.content or "")
+            data.drop_unknown(refs, set(available_skills), set(available_resources))
             data.needed_skills = sorted(set(data.needed_skills) | session.required_skills)
             if len(data.model_dump_json()) // 4 > target:
                 raise ContextBudgetError("Checkpoint exceeds its configured token allowance")
-            if not set(data.needed_skills) <= set(available_skills):
-                raise ValueError("Checkpoint refers to a Skill absent from the held catalog")
-            if not set(data.resource_refs) <= set(available_resources):
-                raise ValueError("Checkpoint refers to an unknown Skill resource")
-            for item in [*data.decisions, *data.completed, *data.artifacts, *data.unknown_outcomes]:
-                if not set(item.refs) <= refs:
-                    raise ValueError("Checkpoint contains an unknown evidence reference")
         if data is None:
             raise ValueError("Checkpoint has no source events")
         return data
