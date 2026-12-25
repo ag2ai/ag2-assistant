@@ -37,6 +37,7 @@ from openai.types.responses import ResponseReasoningItem
 from assistant.agent import create_agent
 from assistant.compaction import (
     CHECKPOINT_SCHEMA,
+    TRUNCATED_NOTICE,
     CompactionLimits,
     ContextBudgetError,
     SkillCatalogMiddleware,
@@ -47,7 +48,7 @@ from assistant.compaction import (
     request_tokens,
     summary_parts,
 )
-from assistant.config import Config
+from assistant.config import Config, apply_env_overrides
 from assistant.gateway.history import ChatEventLog
 from assistant.memory import build_compaction_config
 from assistant.middleware import LLMRetryMiddleware
@@ -470,12 +471,12 @@ async def test_configured_summary_size_limit_keeps_source_on_overflow(paths, mem
     assert await load_checkpoint(store, stream.id) is None
 
 
-async def test_compaction_timeout_is_explicit_and_not_retried_as_a_provider_timeout():
+async def test_compaction_timeout_answers_from_the_newest_history_and_is_not_retried():
     async def stall(messages, context, options):
         if options.get("response_schema") is CHECKPOINT_SCHEMA:
             await asyncio.Event().wait()
 
-    config = CheckpointTestConfig("unreachable", before_call=stall)
+    config = CheckpointTestConfig("answered", before_call=stall)
     limits = CompactionLimits(max_tokens=3_000, timeout_s=0.05)
     knowledge = build_compaction_config(limits=limits)
     stream = MemoryStream()
@@ -489,16 +490,18 @@ async def test_compaction_timeout_is_explicit_and_not_retried_as_a_provider_time
         knowledge,
         middleware=[LLMRetryMiddleware(retries=2, base_delay=0)],
     )
-    with pytest.raises(ContextBudgetError, match="timed out after 0.05 seconds"):
-        await agent.ask("continue", stream=stream)
-    events = list(await stream.history.get_events())
+    reply = await agent.ask("continue", stream=stream)
+    assert reply.body == "answered"
     assert len(failed) == 1
-    assert failed[0].error_type == "TimeoutError"
+    assert failed[0].error_type == "CompactionTimeout"
     assert failed[0].error == "A compaction model call timed out after 0.05 seconds"
     assert completed == []
-    assert original in events
+    summaries = [o for _, _, o in config.requests if o.get("response_schema") is CHECKPOINT_SCHEMA]
+    assert len(summaries) == 1
+    sent = json.dumps([e.to_dict() for e in config.requests[-1][0]])
+    assert "x" * 1_000 not in sent and TRUNCATED_NOTICE in sent and "continue" in sent
+    assert original in await stream.history.get_events()
     assert await load_checkpoint(knowledge.store, stream.id) is None
-    assert len(config.requests) == 1
     provider = CheckpointTestConfig("unreachable", checkpoint=TimeoutError("Provider timed out"))
     retry_agent = compacting_agent(
         provider, knowledge, middleware=[LLMRetryMiddleware(retries=2, base_delay=0)]
@@ -649,6 +652,34 @@ async def test_compaction_timeout_applies_to_each_summarizer_call():
     )
     assert reply.body == "done"
     assert completed[0].llm_calls >= 2
+
+
+async def test_after_a_summary_timeout_later_rounds_of_the_turn_truncate_at_once():
+    @tool
+    def big_output() -> str:
+        return "begin " + "y" * 40_000 + " end"
+
+    async def stall(messages, context, options):
+        if options.get("response_schema") is CHECKPOINT_SCHEMA:
+            await asyncio.Event().wait()
+
+    config = CheckpointTestConfig(ToolCallEvent(name="big_output"), "done", before_call=stall)
+    knowledge = build_compaction_config(limits=CompactionLimits(max_tokens=3_000, timeout_s=0.05))
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 20_000])])
+    reply = await compacting_agent(config, knowledge, tools=[big_output]).ask("run", stream=stream)
+    assert reply.body == "done"
+    summaries = [o for _, _, o in config.requests if o.get("response_schema") is CHECKPOINT_SCHEMA]
+    assert len(summaries) == 1
+
+
+def test_compaction_timeout_reads_from_the_environment(paths):
+    config = Config.for_paths(paths)
+    apply_env_overrides(config, {"AG2ASSISTANT_COMPACT_TIMEOUT_S": "180"})
+    assert config.memory.compact_timeout_s == 180
+    for bad in ("0", "-5", "soon"):
+        apply_env_overrides(config, {"AG2ASSISTANT_COMPACT_TIMEOUT_S": bad})
+        assert config.memory.compact_timeout_s == 180
 
 
 async def test_summarizer_call_limit_preserves_history():
