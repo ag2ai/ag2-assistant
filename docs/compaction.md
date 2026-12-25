@@ -72,8 +72,9 @@ memory:
   compact_summary_max_tokens: 2000
 ~~~
 
-The call limit and timeout apply to one compaction attempt. Malformed output,
-provider failure, timeout, cancellation and exhausted call budgets fail the
+The call limit and timeout apply to one compaction attempt. A malformed or
+oversized answer, or one that calls tools, is asked for again once with the reason,
+within the call limit. A second unusable answer in a row, provider failure, timeout, cancellation and exhausted call budgets fail the
 attempt while retaining source history. CompactionStarted, CompactionCompleted,
 CompactionFailed and UsageEvent(kind="compaction") report lifecycle and cost;
 the model-call count remains accurate when a provider omits usage.
