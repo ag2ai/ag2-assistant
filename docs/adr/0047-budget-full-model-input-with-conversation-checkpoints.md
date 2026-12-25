@@ -31,7 +31,8 @@ archive. Chat deletion removes checkpoint artifacts too.
 The estimate is intentionally independent of provider tokenizers and guessed model
 windows. Users choose a budget with response headroom. Bounded summary fragments,
 call limits and deadlines limit maintenance work; protected-context overflow and
-invalid summaries surface as errors before the main provider call. Recovery does
+invalid summaries surface as errors before the main provider call. References, Skills
+and resources a summary names without being given them are dropped instead. Recovery does
 not automatically repeat tools or resume an interrupted execution.
 
 See [the algorithm and configuration](../compaction.md).
