@@ -447,6 +447,7 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_CHAT_TITLES` | `gateway.chat_titles` (`0` turns off the LLM call that names a chat) |
 | `AG2ASSISTANT_TURN_SUMMARIES` | `gateway.turn_summaries` (default `false`; see [Turn summaries](#turn-summaries)) |
 | `AG2ASSISTANT_CHAT_CACHE_SIZE` | `gateway.chat_cache_size` (default `16`): idle chats kept in memory; others reload from disk when opened, and task runs are always freed when they finish |
+| `AG2ASSISTANT_STORE_ATTACHMENTS_ONCE` | `gateway.store_attachments_once` (default `false`; `1` to enable): see [Storing attachments once](#storing-attachments-once) |
 | `AG2ASSISTANT_ACTIVITY_FILE` | a path the [activity](#activity) snapshot is mirrored to (unset: no file) |
 | `AG2ASSISTANT_SANDBOX` | `tools.sandbox` (`local` / `docker` / `jailed`; see [deployment](deployment.md#jailed-sandbox)) |
 | `AG2ASSISTANT_DISABLE_NATIVE_TOOLS` | `tools.disable_native` (default `false`; `true` removes the tools that only work in the native app from chat, task and ACP turns: `ask_user`, `answer_question`, `list_open_questions`, `describe_settings`, `describe_integrations`, `list_coding_agents`, `install_skill`, `remove_skill`, `search_skills`, `list_folders`) |
@@ -486,6 +487,19 @@ Gemini endpoint in use, as with LiteLLM managed files on a proxy that resolves t
   original files.
 - An attachment that cannot be uploaded is replaced by a short note for that call only.
 - Images and PDFs returned by tools (such as `read_file`) are still sent inline.
+
+### Storing attachments once
+
+A chat's attachments are saved inside its event log, which is rewritten and reread on every
+turn, so a chat with several videos gets slow. With `AG2ASSISTANT_STORE_ATTACHMENTS_ONCE=1`,
+attachments of 64 KB or more are saved once beside the log, in the same database.
+
+- Only attachments added while the setting is on are stored this way. Earlier ones stay in the
+  log, so an existing chat keeps its size and its present speed; new chats get the full benefit.
+- With the setting off again, new attachments go back into the log. Stored ones stay stored and
+  still work.
+- Versions without stored-attachment support cannot read a chat that has any.
+- Deleting a chat deletes its attachments. They are part of `chats.db` for backups.
 
 ### Trimming old tool results
 

@@ -7,13 +7,14 @@ Inside ``data``, ``{"__stored__": <hash>}`` stands where ``{"__bytes__": <base64
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import logging
 import re
 import weakref
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from ag2.context import StreamId
@@ -29,6 +30,8 @@ logger = logging.getLogger(__name__)
 DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 STORED = "__stored__"
+# Attachments at least this large are stored beside the log; smaller ones stay inline.
+STORE_FROM_BYTES = 64 * 1024
 MISSING_MEDIA = "[Attachment not available: {media_type}]"
 _BINARY_INPUT = qualified_name_from_class(BinaryInput)
 _TEXT_INPUT = qualified_name_from_class(TextInput)
@@ -81,6 +84,51 @@ def _restored(value: Any, stored: dict[str, str | None]) -> Any:
     return {key: _restored(item, stored) for key, item in value.items()}
 
 
+def _detached(value: Any, found: dict[str, bytes]) -> Any:
+    """``value`` with each large attachment replaced by its marker and added to ``found``.
+
+    Returns ``value`` itself when it holds none; the original is never changed."""
+    if isinstance(value, bytes):
+        if len(value) < STORE_FROM_BYTES:
+            return value
+        digest = hashlib.sha256(value).hexdigest()
+        found[digest] = value
+        return {STORED: digest}
+    if isinstance(value, (list, tuple)):
+        items = [_detached(item, found) for item in value]
+        return items if any(a is not b for a, b in zip(items, value, strict=True)) else value
+    if isinstance(value, dict):
+        entries = {key: _detached(item, found) for key, item in value.items()}
+        return entries if any(entries[key] is not value[key] for key in value) else value
+    if isinstance(value, BaseEvent):
+        names = [name for name in value.__dict__ if not name.startswith("_")]
+    elif is_dataclass(value) and not isinstance(value, type):
+        names = [field.name for field in fields(value)]
+    else:
+        return value
+    changed = {
+        name: held
+        for name in names
+        if (held := _detached(getattr(value, name), found)) is not getattr(value, name)
+    }
+    if not changed:
+        return value
+    duplicate = copy.copy(value)
+    for name, held in changed.items():
+        object.__setattr__(duplicate, name, held)
+    return duplicate
+
+
+def _keep_inline(event: BaseEvent) -> None:
+    """Mark an event whose log record holds its attachments; a copy is not marked."""
+    event.__dict__["_inline"] = weakref.ref(event)
+
+
+def _kept_inline(event: BaseEvent) -> bool:
+    marked = event.__dict__.get("_inline")
+    return marked is not None and marked() is event
+
+
 @dataclass
 class _Held:
     """The record an event was loaded from, and where its attachments are stored."""
@@ -95,21 +143,63 @@ class _Held:
 class StoredMediaLog(EventLogWriter):
     """Load event logs in either form. ``media=False`` leaves stored attachments empty.
 
-    An event with stored attachments is saved again as the record it came from."""
+    ``store_media`` says whether large attachments of new events are stored. An event already
+    in a log is saved again in the form it has there."""
 
-    def __init__(self, store: KnowledgeStore, *, media: bool = True) -> None:
+    def __init__(
+        self,
+        store: KnowledgeStore,
+        *,
+        media: bool = True,
+        store_media: Callable[[], bool] = lambda: False,
+    ) -> None:
         super().__init__(store)
         self._media = media
+        self._store_media = store_media
 
     async def persist(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
-        """Write the events as the stream's log."""
+        """Write the events as the stream's log, new stored attachments first."""
         root = media_root(stream_id)
         lines = [await self._line(event, root) for event in events]
         await self._store.write(f"{LOG_PREFIX}{stream_id}.jsonl", "\n".join(lines))
 
     async def _line(self, event: BaseEvent, root: str) -> str:
         record = self._held_record(event, root)
-        return json.dumps(record) if record is not None else self._serialize_events([event])[0]
+        if record is None and self._store_media() and not _kept_inline(event):
+            record = await self._stored_record(event, root)
+        if record is not None:
+            return json.dumps(record)
+        _keep_inline(event)
+        return self._serialize_events([event])[0]
+
+    async def _stored_record(self, event: BaseEvent, root: str) -> dict[str, Any] | None:
+        """Store the event's large attachments; None when it has none or storing them fails."""
+        found: dict[str, bytes] = {}
+        detached = await asyncio.to_thread(_detached, event, found)
+        if not found:
+            return None
+        try:
+            for digest, data in found.items():
+                if not await self._store.exists(root + digest):
+                    encoded = await asyncio.to_thread(base64.b64encode, data)
+                    await self._store.write(root + digest, encoded.decode("ascii"))
+        except Exception as exc:
+            logger.warning("Attachments stay in the chat log: %s", type(exc).__name__)
+            return None
+        ref = await asyncio.to_thread(event_ref, event)
+        line = {
+            "type": qualified_name(event),
+            "data": detached.to_dict(),
+            "stored": sorted(found),
+            "ref": ref,
+        }
+        record = json.loads(json.dumps(line, default=str))
+        pin_ref(event, ref)
+        self._hold(event, record, root, complete=True)
+        return record
+
+    def _hold(self, event: BaseEvent, record: dict[str, Any], root: str, complete: bool) -> None:
+        event.__dict__["_held"] = _Held(weakref.ref(event), record, self._store, root, complete)
 
     def _held_record(self, event: BaseEvent, root: str) -> dict[str, Any] | None:
         """The event's stored record, if it is valid here or all that is left of the event."""
@@ -144,9 +234,9 @@ class StoredMediaLog(EventLogWriter):
         except Exception:
             event = UnknownEvent(type_name=name, data=data)
         if digests:
-            event.__dict__["_held"] = _Held(
-                weakref.ref(event), record, self._store, root, all(stored.values())
-            )
+            self._hold(event, record, root, complete=all(stored.values()))
+        else:
+            _keep_inline(event)
         if digests and record.get("ref"):
             pin_ref(event, record["ref"])
         return event

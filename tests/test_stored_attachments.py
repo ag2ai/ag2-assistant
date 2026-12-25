@@ -8,14 +8,22 @@ from functools import partial
 
 import pytest
 from ag2.compact import CompactionSummary
-from ag2.events import BinaryInput, ModelMessage, ModelRequest, ModelResponse, TextInput
+from ag2.events import (
+    BinaryInput,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+    ToolResult,
+    ToolResultEvent,
+)
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 from ag2.stream import MemoryStream
 
 from assistant.compaction import load_checkpoint
-from assistant.config import Config
+from assistant.config import Config, apply_env_overrides
 from assistant.event_log import StoredMediaLog, event_ref, media_root
 from assistant.gateway.core import Gateway
 from assistant.gateway.history import ChatEventLog, event_page
@@ -251,5 +259,122 @@ async def test_a_turn_reads_the_stored_form_and_keeps_it(paths, tmp_path, missin
         raw = await store.read(f"{LOG_PREFIX}c1.jsonl")
         assert "__stored__" in raw
         assert base64.b64encode(CLIP).decode() not in raw
+    finally:
+        await gw.close()
+
+
+def _writer(store, on=True):
+    return ChatEventLog(store, store_media=lambda: on)
+
+
+async def test_writing_stores_each_attachment_once_and_keeps_the_event_unchanged():
+    store, original = MemoryKnowledgeStore(), _request()
+    reference, before = event_ref(original), _line(original)
+    tool = ToolResultEvent(
+        parent_id="t1", name="shot", result=ToolResult("seen", original.parts[1])
+    )
+    small = _request("small", b"tiny")
+    events = [original, _request("again"), tool, small]
+
+    await _writer(store).persist("c1", events)
+
+    raw = await store.read(f"{LOG_PREFIX}c1.jsonl")
+    assert len(raw) < 5_000 and base64.b64encode(b"tiny").decode() in raw
+    assert len(await store.list(media_root("c1"))) == 1
+    assert _line(original) == before
+    assert event_ref(original) == reference
+    loaded = await ChatEventLog(store).load_current("c1")
+    assert [_line(event) for event in loaded] == [_line(event) for event in events]
+    assert [event_ref(event) for event in loaded] == [event_ref(event) for event in events]
+
+
+async def test_each_event_keeps_its_form_when_the_setting_changes():
+    store = MemoryKnowledgeStore()
+    old, stored, late = (_request(name, CLIP + name.encode()) for name in ("old", "new", "late"))
+
+    async def save(events, on):
+        await _writer(store, on).persist("c1", events)
+        raw = await store.read(f"{LOG_PREFIX}c1.jsonl")
+        return ["__stored__" in line for line in raw.split("\n")]
+
+    assert await save([old], on=False) == [False]
+    assert await save([old, stored], on=True) == [False, True]
+    loaded = await ChatEventLog(store).load_current("c1")
+    assert await save(loaded, on=True) == [False, True]
+    assert await save([*loaded, late], on=False) == [False, True, False]
+    final = await ChatEventLog(store).load_current("c1")
+    assert [_line(event) for event in final] == [_line(event) for event in (old, stored, late)]
+
+
+async def test_an_attachment_that_cannot_be_stored_stays_inline(caplog):
+    class FullStore(MemoryKnowledgeStore):
+        async def write(self, path, content):
+            if path.startswith("/media/"):
+                raise OSError("disk full")
+            await super().write(path, content)
+
+    store, original = FullStore(), _request()
+    await _writer(store).persist("c1", [original])
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(original)
+    assert "stay in the chat log: OSError" in caplog.text
+
+
+async def test_a_save_interrupted_after_the_attachment_leaves_the_old_log():
+    class DyingStore(MemoryKnowledgeStore):
+        dying = False
+
+        async def write(self, path, content):
+            if self.dying and path.startswith(LOG_PREFIX):
+                raise KeyboardInterrupt
+            await super().write(path, content)
+
+    store, earlier = DyingStore(), ModelResponse(ModelMessage("earlier"))
+    await _writer(store).persist("c1", [earlier])
+    store.dying = True
+    with pytest.raises(KeyboardInterrupt):
+        await _writer(store).persist("c1", [earlier, _request()])
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(earlier)
+
+
+async def test_a_compacted_chat_keeps_the_attachments_its_snapshot_needs():
+    store, stream = MemoryKnowledgeStore(), MemoryStream()
+    original = _request("old " + "x" * 20_000)
+    await stream.history.replace([original, ModelResponse(ModelMessage("nice"))])
+    knowledge = build_compaction_config(max_tokens=4_000, store=store, store_media=True)
+    await compacting_agent(CheckpointTestConfig("done"), knowledge).ask("go on", stream=stream)
+    compacted = list(await stream.history.get_events())
+    assert original not in compacted
+    await _writer(store).persist(stream.id, compacted)
+
+    record = await load_checkpoint(store, stream.id)
+    assert "__stored__" in await store.read(f"{LOG_PREFIX}{record.source_log}.jsonl")
+    snapshot = await StoredMediaLog(store).load(record.source_log)
+    assert original.parts[1].data in [
+        part.data
+        for event in snapshot
+        for part in getattr(event, "parts", [])
+        if isinstance(part, BinaryInput)
+    ]
+
+
+@pytest.mark.parametrize(("value", "stored"), [(None, False), ("1", True), ("off", False)])
+async def test_the_setting_decides_how_a_chat_is_saved(paths, tmp_path, value, stored):
+    env = {} if value is None else {"AG2ASSISTANT_STORE_ATTACHMENTS_ONCE": value}
+    config = Config.for_paths(paths, data_dir=tmp_path)
+    apply_env_overrides(config, env)
+    gw = Gateway(
+        config=config,
+        memory=False,
+        onboard=False,
+        model_factory=lambda config, name=None: CheckpointTestConfig("answer"),
+    )
+    await gw.start()
+    try:
+        await gw.send_message("look", chat_id="c1", attachments=[_request().parts[1]])
+        raw = await gw._event_store.read(f"{LOG_PREFIX}c1.jsonl")
+        assert ("__stored__" in raw) is stored
+        assert bool(await gw._event_store.list(media_root("c1"))) is stored
     finally:
         await gw.close()

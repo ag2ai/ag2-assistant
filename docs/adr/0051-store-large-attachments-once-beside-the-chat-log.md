@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The gateway reads the stored form; nothing writes it yet.
+Proposed. Writing is behind `gateway.store_attachments_once`, off by default.
 
 ## Context
 
@@ -36,6 +36,11 @@ An attachment is written before the record that names it, so a crash in between 
 unused file but never a reference to nothing. Stored files are removed only with their whole
 chat: a shortened chat may still have an archived segment that needs them.
 
+With `gateway.store_attachments_once` on, attachments of 64 KB or more in new events are
+stored. If storing one fails, its event is saved inline. Turning the setting off affects only
+later events. Existing inline attachments are not converted: SQLite does not return freed
+space without a `VACUUM`, so converting would about double an affected database file.
+
 Reading ships before writing, so that the version before the first writer can open what the
 writer saved. That version keeps stored attachments stored and saves new ones inline.
 
@@ -43,4 +48,5 @@ writer saved. That version keeps stored attachments stored and saves new ones in
 
 - A version older than the reader does not understand the stored form.
 - History pages and chat status do not load stored attachments; model calls do.
+- A chat that already holds large inline attachments keeps paying for those.
 - ACP replay history keeps its own append-only log and stays inline.

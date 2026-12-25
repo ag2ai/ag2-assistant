@@ -408,8 +408,11 @@ class CheckpointCompact:
         limits: CompactionLimits,
         store: KnowledgeStore | None = None,
         model: ModelConfig | None = None,
+        *,
+        store_media: bool = False,
     ) -> None:
         self.limits = limits
+        self.store_media = store_media  # keep large attachments beside source snapshots
         self.store = store
         self.model = model  # summary model; None uses the Turn's model
 
@@ -814,7 +817,8 @@ class CheckpointCompact:
             skills=manifests,
             evidence_refs=sorted(references),
         )
-        await StoredMediaLog(session.store).persist(source_log, raw)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        log = StoredMediaLog(session.store, store_media=lambda: self.store_media)
+        await log.persist(source_log, raw)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         root = checkpoint_root(context.stream.id)
         await session.store.write(root + f"checkpoints/{revision}.json", record.model_dump_json())
         await session.store.write(root + "active.json", record.model_dump_json())
