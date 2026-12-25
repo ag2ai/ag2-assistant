@@ -670,14 +670,13 @@ async def test_unknown_evidence_is_dropped_and_the_chat_keeps_answering(caplog):
     data["completed"] = [{"description": "Drafted", "refs": [known, "invented-too"]}]
     data["unknown_outcomes"] = [{"description": "Send unconfirmed", "refs": ["invented"]}]
     model = partial(CheckpointTestConfig, checkpoint=json.dumps(data))
+    first_model = model("first answer")
     stream = MemoryStream()
     await stream.history.replace([original])
     knowledge = build_compaction_config(max_tokens=3_000)
 
     with caplog.at_level("WARNING", logger="assistant.compaction"):
-        first = await compacting_agent(model("first answer"), knowledge).ask(
-            "continue", stream=stream
-        )
+        first = await compacting_agent(first_model, knowledge).ask("continue", stream=stream)
     second = await compacting_agent(model("second answer"), knowledge).ask(
         "and now?", stream=stream
     )
@@ -689,7 +688,12 @@ async def test_unknown_evidence_is_dropped_and_the_chat_keeps_answering(caplog):
         ("Send unconfirmed", [])
     ]
     dropped = [r.getMessage() for r in caplog.records if "unknown" in r.getMessage()]
-    assert dropped and all("references=2 skills=0 resources=0" in line for line in dropped)
+    calls = len(_summary_requests(first_model))
+    assert calls > 1
+    assert dropped == [
+        f"Dropped unknown checkpoint entries: stream={stream.id} "
+        f"references={2 * calls} skills=0 resources=0"
+    ]
     assert "invented" not in caplog.text
 
 
@@ -808,6 +812,7 @@ async def test_a_summary_whose_checkpoint_was_retired_keeps_its_evidence(caplog)
     await stream.history.replace([original])
     await compacting_agent(model("one"), knowledge).ask("continue", stream=stream)
     history = list(await stream.history.get_events())
+    # Another history under the same id replaces the active record, so the first one is unmatched.
     stale = MemoryStream(id=stream.id)
     await stale.history.replace([ModelRequest.ensure_request(["other " + "x" * 20_000])])
     await compacting_agent(CheckpointTestConfig("other"), knowledge).ask("go", stream=stale)

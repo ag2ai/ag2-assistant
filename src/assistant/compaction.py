@@ -149,23 +149,21 @@ class CheckpointData(BaseModel):
         """Every source reference its items cite."""
         return {ref for item in self.evidence() for ref in item.refs}
 
-    def drop_unknown(self, refs: set[str], skills: set[str], resources: set[str]) -> None:
-        """Remove references, Skills and resources outside the given sets; items stay."""
+    def drop_unknown(
+        self, refs: set[str], skills: set[str], resources: set[str]
+    ) -> tuple[int, int, int]:
+        """Remove references, Skills and resources outside the given sets, and count them."""
         cited = self.cited()
         unknown = (
             len(cited - refs),
             len(set(self.needed_skills) - skills),
             len(set(self.resource_refs) - resources),
         )
-        if not any(unknown):
-            return
-        logger.warning(
-            "Dropped unknown checkpoint entries: references=%d skills=%d resources=%d", *unknown
-        )
         for item in self.evidence():
             item.refs = [ref for ref in item.refs if ref in refs]
         self.needed_skills = [name for name in self.needed_skills if name in skills]
         self.resource_refs = [name for name in self.resource_refs if name in resources]
+        return unknown
 
 
 CHECKPOINT_SCHEMA = ResponseSchema(CheckpointData)
@@ -943,6 +941,8 @@ class CheckpointCompact:
             await context.send(usage)
             return response
 
+        dropped: list[tuple[int, int, int]] = []
+
         def accept(response: ModelResponse) -> CheckpointData:
             """The checkpoint an answer holds, or ``UnusableSummary``."""
             if response.tool_calls:
@@ -953,7 +953,8 @@ class CheckpointCompact:
                 found = CheckpointData.model_validate_json(response.content or "")
             except ValidationError as exc:
                 raise UnusableSummary("it was not valid JSON for the schema", exc) from None
-            found.drop_unknown(refs, set(available_skills), set(available_resources))
+            unknown = found.drop_unknown(refs, set(available_skills), set(available_resources))
+            dropped.append(unknown)
             found.needed_skills = sorted(set(found.needed_skills) | session.required_skills)
             size = len(found.model_dump_json()) // 4
             if size > target:
@@ -1016,6 +1017,12 @@ class CheckpointCompact:
                     raise again.error from None
         if data is None:
             raise ValueError("Checkpoint has no source events")
+        if any(map(any, dropped)):
+            logger.warning(
+                "Dropped unknown checkpoint entries: stream=%s references=%d skills=%d resources=%d",
+                context.stream.id,
+                *map(sum, zip(*dropped, strict=True)),
+            )
         return data
 
 
