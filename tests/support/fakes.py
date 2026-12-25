@@ -45,6 +45,10 @@ class TransientChatEventLog(ChatEventLog):
         self._maybe_fail("load")
         return await super().load_current(stream_id)
 
+    async def load_for_display(self, stream_id):
+        self._maybe_fail("load")
+        return await super().load_for_display(stream_id)
+
     async def replay(self, stream_id, current, archive=None):
         self._maybe_fail("replay")
         return await super().replay(stream_id, current, archive)

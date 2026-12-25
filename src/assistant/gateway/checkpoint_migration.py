@@ -9,17 +9,16 @@ from ag2.compact import CompactionSummary
 from ag2.events import is_conversational
 from ag2.knowledge import KnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
-from ag2.knowledge.log import EventLogWriter
 
 from assistant.compaction import (
     CheckpointRecord,
     checkpoint_match,
     checkpoint_root,
-    event_ref,
     load_checkpoint,
     snapshot_recoverable,
 )
-from assistant.gateway.history import DROPPED_SEGMENT_RE, ChatEventLog
+from assistant.event_log import DROPPED_SEGMENT_RE, StoredMediaLog, event_ref
+from assistant.gateway.history import ChatEventLog
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +61,7 @@ async def _judge(
     The set holds the source snapshot refs, loaded only when the log does not match."""
     if match := checkpoint_match(record, keys):
         return match + 1, set()
-    source = await EventLogWriter(store).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    source = await StoredMediaLog(store, media=False).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
     return int(snapshot_recoverable(source, log)), {event_ref(e) for e in source}
 
 
