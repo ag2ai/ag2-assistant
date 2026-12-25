@@ -163,6 +163,9 @@ class GatewayConfig(BaseModel):
     # Chats whose event streams stay in memory while idle; task runs never take a slot
     # (env: AG2ASSISTANT_CHAT_CACHE_SIZE).
     chat_cache_size: int = Field(default=16, ge=0)
+    # Save large attachments once beside the chat log instead of inside it
+    # (env: AG2ASSISTANT_STORE_ATTACHMENTS_ONCE).
+    store_attachments_once: bool = False
 
 
 class ToolsConfig(BaseModel):
@@ -381,6 +384,8 @@ def apply_env_overrides(cfg: Config, env: Mapping[str, str]) -> None:
         cfg.gateway.chat_titles = v.strip().lower() not in {"0", "false", "no", "off"}
     if v := get("AG2ASSISTANT_TURN_SUMMARIES"):
         cfg.gateway.turn_summaries = v.strip().lower() not in {"0", "false", "no", "off"}
+    if v := get("AG2ASSISTANT_STORE_ATTACHMENTS_ONCE"):
+        cfg.gateway.store_attachments_once = v.strip().lower() in {"1", "true", "yes", "on"}
     if v := get("AG2ASSISTANT_CHAT_CACHE_SIZE"):
         try:
             cfg.gateway.chat_cache_size = max(0, int(v))

@@ -299,7 +299,7 @@ class Gateway:
         model_factory: Callable | None = None,
         environment_factory: Callable | None = None,
         history_factory: Callable | None = None,
-        chat_log_factory: Callable[[SerialStore], ChatEventLog] | None = None,
+        chat_log_factory: Callable[..., ChatEventLog] | None = None,
         subscription_auth: CodexAuth | None = None,
         google: GoogleAuth | None = None,
         plugins: Iterable[Plugin] = (),
@@ -577,6 +577,7 @@ class Gateway:
                 compact,
                 cfg.llm.silence_alert_s,
                 cfg.llm.silence_halt_s,
+                cfg.gateway.store_attachments_once,
             ]
         )
 
@@ -682,7 +683,9 @@ class Gateway:
                     ),
                 ).value
             )
-            self._writer = self._chat_log_factory(self._event_store)
+            self._writer = self._chat_log_factory(
+                self._event_store, store_media=lambda: self._config.gateway.store_attachments_once
+            )
         legacy = self._knowledge_store or self._chat_archive()
         if self._event_store is not None and legacy is not None:
             await migrate_checkpoints(self._config.data_dir, self._event_store, legacy)

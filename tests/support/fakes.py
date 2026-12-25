@@ -29,8 +29,8 @@ from assistant.permissions import DENY
 class TransientChatEventLog(ChatEventLog):
     """The real chat log, failing its next load or replay once ``fail_once`` arms it."""
 
-    def __init__(self, store):
-        super().__init__(store)
+    def __init__(self, store, **options):
+        super().__init__(store, **options)
         self._failing: Literal["load", "replay"] | None = None
 
     def fail_once(self, stage: Literal["load", "replay"]) -> None:

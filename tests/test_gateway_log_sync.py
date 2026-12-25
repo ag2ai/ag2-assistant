@@ -20,8 +20,8 @@ def flaky_gateway(config):
     """A gateway over a TransientChatEventLog, and a getter for that log."""
     logs: list[TransientChatEventLog] = []
 
-    def chat_log(store):
-        logs.append(TransientChatEventLog(store))
+    def chat_log(store, **options):
+        logs.append(TransientChatEventLog(store, **options))
         return logs[-1]
 
     return gateway(config, chat_log_factory=chat_log), lambda: logs[-1]

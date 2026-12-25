@@ -877,6 +877,7 @@ def create_agent(
             ),
             compaction_store=compaction_store,
             compact_config=compact_config,
+            store_media=config.gateway.store_attachments_once,
         )
         assembly = [WorkingMemoryPolicy()]
     elif compact:
@@ -891,6 +892,7 @@ def create_agent(
                 summary_max_tokens=config.memory.compact_summary_max_tokens,
             ),
             model=compact_config,
+            store_media=config.gateway.store_attachments_once,
         )
 
     sandbox_factory = environment_factory or isolated_environment(config.tools.sandbox)
