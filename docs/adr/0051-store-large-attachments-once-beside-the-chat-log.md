@@ -24,18 +24,20 @@ store as the chat's log. The log record then holds the hash:
 Archived and compacted segments of a chat share its attachments. Deleting the chat deletes
 them. Copying or restoring the database carries both together.
 
-Both forms are read, per record. Reading never rewrites a chat. An attachment that is missing,
-unreadable, or whose content does not match its hash, becomes a short text note for the
-model and a logged warning. The event keeps its original record and is saved again as that
-record, in either mode, so a passing read error loses nothing. The attachment returns when
-the chat is next loaded from storage.
+Both forms are read, per record. An event loaded from the stored form is saved in it again,
+and one loaded inline stays inline, so nothing is converted and no database grows from conversion.
+
+An attachment that is missing, unreadable, or whose content does not match its hash, becomes
+a short text note for the model and a logged warning. The event is still saved again as its
+original record, so a passing read error loses nothing. The attachment returns when the chat
+is next loaded from storage.
 
 An attachment is written before the record that names it, so a crash in between can leave an
 unused file but never a reference to nothing. Stored files are removed only with their whole
 chat: a shortened chat may still have an archived segment that needs them.
 
 Reading ships before writing, so that the version before the first writer can open what the
-writer saved. That version saves such a chat inline again at its next turn.
+writer saved. That version keeps stored attachments stored and saves new ones inline.
 
 ## Consequences
 

@@ -11,7 +11,9 @@ import hashlib
 import json
 import logging
 import re
+import weakref
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from ag2.context import StreamId
@@ -35,7 +37,7 @@ _TEXT_INPUT = qualified_name_from_class(TextInput)
 def event_ref(event: BaseEvent) -> str:
     """The event's identity: the hash of its complete content, attachments included."""
     pinned = event.__dict__.get("_ref")
-    if pinned is not None and pinned[0] == id(event):
+    if pinned is not None and pinned[0]() is event:
         return pinned[1]
     payload = [qualified_name(event), event.to_dict()]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
@@ -43,7 +45,7 @@ def event_ref(event: BaseEvent) -> str:
 
 def pin_ref(event: BaseEvent, ref: str) -> None:
     """Fix the event's reference; a copy of the event does not inherit it."""
-    event.__dict__["_ref"] = (id(event), ref)
+    event.__dict__["_ref"] = (weakref.ref(event), ref)
 
 
 def media_root(stream_id: object) -> str:
@@ -79,33 +81,43 @@ def _restored(value: Any, stored: dict[str, str | None]) -> Any:
     return {key: _restored(item, stored) for key, item in value.items()}
 
 
-def _hold_record(event: BaseEvent, record: dict[str, Any]) -> None:
-    """Keep the record an incomplete event came from; a copy does not inherit it."""
-    event.__dict__["_record"] = (id(event), record)
+@dataclass
+class _Held:
+    """The record an event was loaded from, and where its attachments are stored."""
 
-
-def _held_record(event: BaseEvent) -> dict[str, Any] | None:
-    held = event.__dict__.get("_record")
-    return held[1] if held is not None and held[0] == id(event) else None
+    event: weakref.ref[BaseEvent]
+    record: dict[str, Any]
+    store: KnowledgeStore
+    root: str
+    complete: bool
 
 
 class StoredMediaLog(EventLogWriter):
     """Load event logs in either form. ``media=False`` leaves stored attachments empty.
 
-    An event loaded without its attachments is saved again as the record it came from."""
+    An event with stored attachments is saved again as the record it came from."""
 
     def __init__(self, store: KnowledgeStore, *, media: bool = True) -> None:
         super().__init__(store)
         self._media = media
 
-    def _serialize_events(self, events: Iterable[BaseEvent]) -> list[str]:
-        lines: list[str] = []
-        for event in events:
-            record = _held_record(event)
-            lines.extend(
-                [json.dumps(record)] if record is not None else super()._serialize_events([event])
-            )
-        return lines
+    async def persist(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
+        """Write the events as the stream's log."""
+        root = media_root(stream_id)
+        lines = [await self._line(event, root) for event in events]
+        await self._store.write(f"{LOG_PREFIX}{stream_id}.jsonl", "\n".join(lines))
+
+    async def _line(self, event: BaseEvent, root: str) -> str:
+        record = self._held_record(event, root)
+        return json.dumps(record) if record is not None else self._serialize_events([event])[0]
+
+    def _held_record(self, event: BaseEvent, root: str) -> dict[str, Any] | None:
+        """The event's stored record, if it is valid here or all that is left of the event."""
+        held = event.__dict__.get("_held")
+        if held is None or held.event() is not event:
+            return None  # a copy of the event does not inherit its record
+        here = held.store is self._store and held.root == root
+        return held.record if here or not held.complete else None
 
     async def _load_file(self, path: str) -> list[BaseEvent]:
         content = await self._store.read(path)
@@ -121,10 +133,9 @@ class StoredMediaLog(EventLogWriter):
     async def _event(self, record: dict[str, Any], root: str) -> BaseEvent:
         name, data = record["type"], record["data"]
         digests = record.get("stored")
-        complete = True
+        stored: dict[str, str | None] = {}
         if digests:
             stored = {digest: await self._fetch(root, digest) for digest in digests}
-            complete = all(stored.values())
             data = _restored(data, stored)
         cls = import_event_class(name)
         event: BaseEvent
@@ -132,8 +143,10 @@ class StoredMediaLog(EventLogWriter):
             event = cls.from_dict(data) if cls else UnknownEvent(type_name=name, data=data)
         except Exception:
             event = UnknownEvent(type_name=name, data=data)
-        if not complete:
-            _hold_record(event, record)
+        if digests:
+            event.__dict__["_held"] = _Held(
+                weakref.ref(event), record, self._store, root, all(stored.values())
+            )
         if digests and record.get("ref"):
             pin_ref(event, record["ref"])
         return event

@@ -1,6 +1,7 @@
 """Chats whose large attachments are stored once, beside the event log."""
 
 import base64
+import copy
 import hashlib
 import json
 from functools import partial
@@ -134,6 +135,29 @@ async def test_an_attachment_that_cannot_be_read_for_now_is_not_lost(caplog):
     assert _line((await StoredMediaLog(store).load("c1.dropped-1"))[0]) == _line(original)
 
 
+async def test_an_event_saved_under_another_chat_takes_its_attachments_inline():
+    store, original = MemoryKnowledgeStore(), _request()
+    await _store_once(store, "c1", [original])
+    log = ChatEventLog(store)
+    await log.persist("c2", await log.load_current("c1"))
+    await log.delete("c1")
+    (loaded,) = await log.load_current("c2")
+    assert _line(loaded) == _line(original)
+
+
+async def test_an_edited_copy_is_saved_as_edited():
+    store = MemoryKnowledgeStore()
+    await _store_once(store, "c1", [_request()])
+    log = ChatEventLog(store)
+    (loaded,) = await log.load_current("c1")
+    edited = copy.copy(loaded)
+    edited.parts = [TextInput("changed")]
+    assert event_ref(edited) != event_ref(loaded)
+    await log.persist("c1", [edited])
+    (saved,) = await log.load_current("c1")
+    assert [part.content for part in saved.parts] == ["changed"]
+
+
 async def test_text_that_looks_like_a_marker_is_left_alone():
     store = MemoryKnowledgeStore()
     digest = hashlib.sha256(CLIP).hexdigest()
@@ -202,7 +226,7 @@ async def test_a_committed_checkpoint_recovers_from_a_stored_snapshot():
 
 
 @pytest.mark.parametrize("missing", [False, True])
-async def test_a_turn_reads_the_stored_form_and_writes_the_inline_one(paths, tmp_path, missing):
+async def test_a_turn_reads_the_stored_form_and_keeps_it(paths, tmp_path, missing):
     model = CheckpointTestConfig("answer")
     gateway = partial(
         Gateway,
@@ -225,7 +249,7 @@ async def test_a_turn_reads_the_stored_form_and_writes_the_inline_one(paths, tmp
         sent = [p for e in model.requests[0][0] for p in getattr(e, "parts", [])]
         assert [p.data for p in sent if isinstance(p, BinaryInput)] == ([] if missing else [CLIP])
         raw = await store.read(f"{LOG_PREFIX}c1.jsonl")
-        assert ("__stored__" in raw) is missing
-        assert (base64.b64encode(CLIP).decode() in raw) is not missing
+        assert "__stored__" in raw
+        assert base64.b64encode(CLIP).decode() not in raw
     finally:
         await gw.close()
