@@ -69,6 +69,7 @@ def test_a_created_task_carries_every_declared_field_and_no_runs_key(client_pid)
         "paused",
         "starred",
         "recall_depth",
+        "price_watch",
         "next_run_at",
         "created_at",
         "updated_at",
@@ -162,6 +163,7 @@ def test_a_started_run_answers_a_detail_carrying_its_task_name(client_pid):
         "summary",
         "error",
         "seen",
+        "price_sample",
         "task_name",
     }
     fetched = client.get(f"/api/p/{pid}/runs/{run['id']}").json()["run"]

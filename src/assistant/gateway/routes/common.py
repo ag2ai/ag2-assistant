@@ -8,12 +8,34 @@ module; one used by a single domain travels with that domain instead.
 import contextlib
 from pathlib import Path
 
+from fastapi import Depends
+
 from assistant.cards import CARD_SUFFIX, CardStateStore, bundled_cards_dir
 from assistant.config import Config
 from assistant.folders import READ, READ_WRITE
 from assistant.gateway.profile_manager import ProfileManager, ProfileRuntime
 from assistant.hitl import DurableAsker, GatewayAsker, NullAsker
 from assistant.state_store import DISABLE_OWN, ORIGIN_PROFILE
+
+
+def with_card_sources(get_runtime, *, tools=None, executor=None):
+    """Use the same injected providers for Card refresh and manual Task checks."""
+    if tools is None and executor is None:
+        return get_runtime
+
+    def resolve(runtime: ProfileRuntime = Depends(get_runtime)) -> ProfileRuntime:
+        sources = runtime.require_gateway().card_sources
+        if tools is not None:
+            sources.tools = {
+                name: runner
+                for name, runner in tools.items()
+                if name in {"get_weather", "get_quotes"}
+            }
+        if executor is not None:
+            sources.executor = executor
+        return runtime
+
+    return resolve
 
 
 def purge_card_state(config: Config, name: str, origin: str) -> None:

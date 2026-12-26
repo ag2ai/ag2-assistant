@@ -14,7 +14,12 @@ import yaml
 from ag2.context import ConversationContext
 from ag2.stream import MemoryStream
 
-from assistant.card_instances import InstanceError, check_json, read_instance
+from assistant.card_instances import (
+    InstanceError,
+    check_json,
+    read_instance,
+    read_versioned_instance,
+)
 from assistant.card_sources.runtime import execute_source
 from assistant.card_sources.schema import (
     MAX_OUTPUT,
@@ -83,24 +88,24 @@ class CardSources:
         projected.approval_required = self.requires_approval(source) if source else True
         return projected
 
-    def _file_revision(self, path: str) -> str:
-        target = Path(self.config().workspace_dir) / path
-        stat = target.stat()
-        return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{etag_for_path(target)}"
+    def saved_target(self, path: str, *, single_link: bool = False):
+        envelope, revision = read_versioned_instance(
+            self.config().workspace_dir, path, single_link=single_link
+        )
+        cached = self.overlays.get(path)
+        if cached and cached[0] == revision:
+            envelope.message.data = copy.deepcopy(cached[1])
+        return envelope, revision
 
     def file_instance(self, path: str):
-        envelope = read_instance(self.config().workspace_dir, path)
-        cached = self.overlays.get(path)
-        if cached and cached[0] == self._file_revision(path):
-            envelope.message.data = copy.deepcopy(cached[1])
-        return envelope
+        return self.saved_target(path)[0]
 
     async def _target(self, *, path="", chat_id="", surface_id="") -> tuple[dict, str, str]:
         if bool(path) == bool(chat_id and surface_id) or (path and (chat_id or surface_id)):
             raise InstanceError("Select one file or Chat surface")
         if path:
-            envelope = self.file_instance(path)
-            return envelope.message.data, self._file_revision(path), envelope.message.surface_id
+            envelope, revision = self.saved_target(path)
+            return envelope.message.data, revision, envelope.message.surface_id
         if not any(row["chat_id"] == chat_id for row in await self.gateway.list_chats()):
             raise InstanceError("Chat not found", 404)
         stream = await self.gateway.stream_for(chat_id)
@@ -143,11 +148,20 @@ class CardSources:
             ],
         }
 
-    async def refresh(self, source_id: str, *, trigger: str = "manual", **target) -> dict:
+    async def refresh(
+        self,
+        source_id: str,
+        *,
+        trigger: str = "manual",
+        expected_revision: str | None = None,
+        **target,
+    ) -> dict:
         data, revision, surface = await self._target(**target)
         source = sources_from(data).get(source_id)
         if source is None:
             raise InstanceError("Source not found on this instance", 404)
+        if expected_revision is not None and revision != expected_revision:
+            raise InstanceError("Saved card changed; recreate the price watch", 409)
         key = (target.get("path", ""), target.get("chat_id", ""), surface, source_id, revision)
         cached = self.automatic_results.get(key)
         if (

@@ -5,13 +5,17 @@ plugin is built from, so what a test reads is what a turn would be handed.
 """
 
 import json
+import time
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 from ag2.a2ui import A2UIMessageEvent
 from ag2.context import ConversationContext
 from ag2.events import ToolCallEvent
 from ag2.stream import MemoryStream
+from fastapi.testclient import TestClient
 
 from assistant.a2ui import (
     CARD_PRIMITIVES,
@@ -24,8 +28,9 @@ from assistant.agent import resolve_a2ui_skill
 from assistant.cards import bundled_cards_dir, load_cards
 from assistant.config import Config
 from assistant.events import A2UISurface
+from assistant.gateway.app import create_app
 from assistant.skills import FilteredSkillRuntime
-from tests.support.apps import api
+from tests.support.apps import api, make_manager
 from tests.support.chat import logged
 
 # One minimal Card: a title drawn in a Card, which is the smallest file that loads.
@@ -40,6 +45,68 @@ layout:
   - {{id: head, component: Text, text: {{path: /title}}}}
 example: {{title: {example}}}
 """
+
+
+PRICE_PATH = "prices.card-instance.yaml"
+QUOTE_SOURCE = {
+    "tool": "get_quotes",
+    "args": {"symbols": {"parameter": "tickers"}},
+    "parameters": {"tickers": "AAPL, NVDA"},
+    "interval_seconds": 60,
+    "fields": {"quotes": {"type": "array"}},
+    "required": ["quotes"],
+}
+
+
+def price_board(**data):
+    identity = str(uuid4())
+    return json.dumps(
+        {
+            "kind": "card-instance",
+            "format_version": 1,
+            "instance_id": identity,
+            "saved_at": datetime.now(UTC).isoformat(),
+            "save_request_id": identity,
+            "request_hash": "0" * 64,
+            "message": {
+                "surface_id": identity,
+                "version": "1.0",
+                "catalog_id": "https://ag2.ai/assistant/a2ui/catalog.json",
+                "component": {"id": "root", "component": "Text", "text": "Prices"},
+                "data": {"_sources": {"root": QUOTE_SOURCE}, **data},
+                "title": "Prices",
+                "intent": "",
+            },
+        }
+    )
+
+
+def upload_board(client, pid, path=PRICE_PATH, **data):
+    response = client.post(api(pid, "/files/upload"), files={"files": (path, price_board(**data))})
+    assert response.is_success, response.text
+
+
+def quote(price, symbol="NVDA", currency="USD"):
+    return {"symbol": symbol, "currency": currency, "price": price}
+
+
+def watch_gateway(paths, *samples, models=None):
+    queue = iter(samples)
+
+    async def quotes(symbols):
+        assert symbols == "AAPL, NVDA"
+        return json.dumps({"quotes": next(queue)})
+
+    manager = make_manager(paths, model_factory=models, persist=True)
+    return TestClient(create_app(manager, card_source_tools={"get_quotes": quotes}))
+
+
+def check_now(client, pid, tid):
+    run = client.post(api(pid, f"/tasks/{tid}/run")).json()["run"]
+    deadline = time.monotonic() + 5
+    while run["status"] == "running" and time.monotonic() < deadline:
+        run = client.get(api(pid, f"/runs/{run['id']}")).json()["run"]
+    return run
 
 
 def card_definition(name: str = "Shelf") -> dict:

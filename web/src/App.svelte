@@ -223,7 +223,7 @@ import AppBar from './components/AppBar.svelte'
       {:else if $route.name === 'screen' || $route.name === 'screens'}
         {#key $route.pid}<ScreenPage />{/key}
       {:else if $route.name === 'task'}
-        <TaskPage />
+        {#key $route.pid}<TaskPage />{/key}
       {:else if $route.name === 'files'}
         <AppBar title="Files" />
         <div class="thread"><div class="empty"><h1>Files</h1>Browse and manage your files from the sidebar.</div></div>

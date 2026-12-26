@@ -1,15 +1,4 @@
-"""Task service for the gateway — Cowork-style tasks.
-
-A Task is standing configuration (name + prompt + optional model + schedule);
-each Run executes the prompt as ONE ordinary chat turn of the universal agent
-on the run's own stream (``task-run:{run_id}``) — so a run IS a chat: the user
-can steer it live and keep talking in it afterwards. The service owns the
-durable stores and the deterministic Scheduler. The gateway is injected
-(``set_gateway``) for turns / stops / stream deletion; an optional notifier
-(``set_notifier``) pushes a run's outcome back to the channel the task came
-from. HITL rides durable inquiries: a raised inquiry flips the run to
-``needs_input``; the answer flips it back.
-"""
+"""Schedule prompt turns and deterministic price checks, persist runs and deliver outcomes."""
 
 import asyncio
 import contextlib
@@ -17,13 +6,16 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from ag2 import Agent
 
 from assistant.activity import Activity, iso_utc
+from assistant.card_sources.watch import PriceWatch
 from assistant.config import Config, load_config
 from assistant.connections import ConnectionStore
 from assistant.hitl import NullAsker
+from assistant.storage import now_iso
 from assistant.system_tools import CHAT_ORIGIN
 from assistant.tasks.model import (
     RECALL_ALL,
@@ -175,6 +167,7 @@ def _run_view(r: Run) -> dict:
         "summary": r.summary,
         "error": r.error or "",
         "seen": r.seen_at is not None,
+        "price_sample": r.price_sample,
     }
 
 
@@ -188,6 +181,7 @@ def _task_row(
         "id": t.id,
         "name": t.name,
         "prompt": t.prompt,
+        "price_watch": t.price_watch,
         "model": t.model,
         "description": t.description,
         "schedule": t.schedule,
@@ -238,6 +232,7 @@ class TaskService:
         self._scheduler_lock: "SchedulerLock | None" = None
         self._scheduler_interval = scheduler_interval
         self._sem = asyncio.Semaphore(max_concurrent)
+        self._watch_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._jobs: dict[str, asyncio.Task] = {}  # run_id → executing job
         self._stopping: set[str] = set()  # run ids being user-stopped
         self._gateway: "Gateway | None" = None
@@ -481,12 +476,10 @@ class TaskService:
         origin_chat: str | None = None,
         description: str = "",
         recall_depth: int = RECALL_NONE,
+        price_watch: PriceWatch | None = None,
+        selected_revision: str | None = None,
     ) -> dict:
-        """Create a task. Raises ValueError on a bad schedule/model (callers map it
-        to HTTP 422 or a correctable tool reply). An empty ``name`` triggers
-        cheap-model auto-naming (and, unless given, auto-description) from the
-        prompt. A task's working folders are managed separately as task-scope
-        Folder Grants (Folders UI), not stored on the task."""
+        """Create a task, naming it from the watch rule or the prompt when needed."""
         schedule = normalize_schedule(schedule)
         if not self.local_timed_tasks and schedule["kind"] != ScheduleKind.MANUAL:
             raise ValueError("Local timed tasks are disabled")
@@ -494,6 +487,16 @@ class TaskService:
         _validate_recall(recall_depth)
         name = (name or "").strip()
         description = (description or "").strip()
+        revision = ""
+        if price_watch is not None:
+            if schedule["kind"] != ScheduleKind.MANUAL:
+                raise ValueError("Price watches support manual checks only")
+            if prompt or model or recall_depth:
+                raise ValueError("A price watch cannot run a prompt, model or recall earlier runs")
+            if self._gateway is None:
+                raise ValueError("Card sources are unavailable")
+            revision = price_watch.bind(self._gateway.card_sources, selected_revision)
+            name = name or f"Watch {price_watch.label}"
         if not name:
             gen_name, gen_desc = await suggest_task_meta(
                 self._config, prompt, agent_factory=self._summary_factory
@@ -509,18 +512,27 @@ class TaskService:
             origin_chat=origin_chat,
             description=description,
             recall_depth=recall_depth,
+            price_watch=price_watch.model_dump() if price_watch else None,
+            watch_revision=revision,
         )
         await self.refresh_scheduled()
         return _task_row(task, None, 0, False, local_timed_tasks=self.local_timed_tasks)
 
     async def update_task(self, task_id: str, **patch) -> dict | None:
+        if {"price_watch", "watch_revision"} & patch.keys():
+            raise ValueError("Recreate the watch to change its rule")
         if "schedule" in patch:
             patch["schedule"] = normalize_schedule(patch["schedule"])
+        current = await self._require_store().get_task(task_id)
+        if current is None:
+            return None
+        schedule = patch.get("schedule", current.schedule)
+        if current.price_watch is not None:
+            if {"prompt", "model", "recall_depth"} & patch.keys():
+                raise ValueError("Price watches do not use prompts, models or recall")
+            if schedule["kind"] != ScheduleKind.MANUAL:
+                raise ValueError("Price watches support manual checks only")
         if not self.local_timed_tasks:
-            current = await self._require_store().get_task(task_id)
-            if current is None:
-                return None
-            schedule = patch.get("schedule", current.schedule)
             if schedule["kind"] != ScheduleKind.MANUAL and (
                 "schedule" in patch
                 or (current.paused and patch.get("paused") is False)
@@ -698,21 +710,52 @@ class TaskService:
         except BaseException:
             release()
             raise
-        job = asyncio.create_task(self._execute(run.id))
+        job = asyncio.create_task(self._execute(run.id, t))
         self._jobs[run.id] = job
         run_id = run.id  # bound here, not as a lambda default, so the closure is typed
         job.add_done_callback(lambda _j: self._jobs.pop(run_id, None))
         job.add_done_callback(lambda _j: release())
         return run
 
-    async def _execute(self, run_id: str) -> None:
+    async def _execute(self, run_id: str, task: Task) -> None:
         try:
-            async with self._sem:
-                await self._turn(run_id)
+            if task.price_watch is not None:
+                lock = self._watch_locks.setdefault(task.id, asyncio.Lock())
+                async with lock, self._sem:
+                    await self._check_watch(run_id, task)
+            else:
+                async with self._sem:
+                    await self._turn(run_id)
         except asyncio.CancelledError:
-            # killed while queued (stop/delete/shutdown) — settle the record
-            await self._finish(run_id, RunStatus.CANCELLED)
+            # Killed while queued or checking a source (stop/delete/shutdown).
+            await self._finish(
+                run_id, RunStatus.CANCELLED, seen_at=now_iso() if task.price_watch else None
+            )
             raise
+
+    async def _check_watch(self, run_id: str, task: Task) -> None:
+        """The newest successful Run is the durable baseline, independent of read status."""
+        try:
+            if self._gateway is None:
+                raise ValueError("Card sources are unavailable")
+            watch = PriceWatch.model_validate(task.price_watch)
+            prior = await self._require_store().list_runs(task.id)
+            sample = await watch.check(self._gateway.card_sources, task.watch_revision)
+        except Exception as exc:
+            await self._finish(
+                run_id, RunStatus.FAILED, error=_failure_text(exc), seen_at=now_iso()
+            )
+            return
+        summary = f"{watch.symbol}: {sample.price} {watch.currency}"
+        if not any(r.price_sample is not None for r in prior):
+            summary = "Baseline: " + summary
+        await self._finish(
+            run_id,
+            RunStatus.COMPLETED,
+            summary=summary,
+            price_sample=sample.model_dump(),
+            seen_at=now_iso(),
+        )
 
     async def _turn(self, run_id: str) -> None:
         self._config = self._config_factory()

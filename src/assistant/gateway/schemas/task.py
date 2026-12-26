@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from assistant.card_sources.watch import PriceSample, PriceWatch
+
 RunStatusOut = Literal["running", "needs_input", "completed", "failed", "cancelled"]
 
 
@@ -29,6 +31,7 @@ class RunOut(BaseModel):
     summary: str | None
     error: str
     seen: bool
+    price_sample: PriceSample | None = None
 
 
 class ScheduleOut(BaseModel):
@@ -55,6 +58,7 @@ class TaskOut(BaseModel):
     name: str
     prompt: str
     model: str | None
+    price_watch: PriceWatch | None = None
     description: str
     schedule: ScheduleOut
     schedule_desc: str
@@ -77,6 +81,11 @@ class TaskWithRunsOut(TaskOut):
     """The same row plus its run history, as get_task returns it."""
 
     runs: list[RunOut]
+
+
+class PriceWatchSources(BaseModel):
+    revision: str
+    sources: dict[str, list[str]]
 
 
 class TaskListResponse(BaseModel):

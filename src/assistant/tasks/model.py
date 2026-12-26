@@ -1,11 +1,4 @@
-"""Task + Run — the two task-subsystem primitives (Cowork-style).
-
-A Task is standing configuration: name + prompt + optional model + schedule +
-paused. A Run is one execution of it; its transcript is an ordinary chat
-stream (``task-run:{run_id}`` in chats.db), so a run is a chat you can open,
-steer while it works, and keep talking to afterwards. Both serialise to plain
-dicts for JSON persistence, mirroring how chats are stored.
-"""
+"""Standing task configuration and the durable outcome of each prompt or watch run."""
 
 from dataclasses import asdict, dataclass, field
 from typing import Literal
@@ -101,6 +94,8 @@ class Task:
     origin_chat: str | None = None
 
     description: str = ""
+    price_watch: dict | None = None
+    watch_revision: str = ""
 
     next_run_at: str | None = None  # ISO; derived from schedule (None: manual/paused)
     created_at: str = ""
@@ -118,8 +113,7 @@ class Task:
 
 @dataclass
 class Run:
-    """One execution of a Task. The transcript lives on the run's chat stream;
-    this record is just durable metadata for listing and cross-run context."""
+    """One execution of a Task. Only prompt runs have a transcript on a chat stream."""
 
     id: str
     task_id: str
@@ -129,6 +123,7 @@ class Run:
     ended_at: str | None = None
     summary: str = ""  # one-line outcome (cheap-model distilled)
     error: str | None = None
+    price_sample: dict | None = None
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
 

@@ -141,9 +141,14 @@ def _fetch_one(client, item: str):
     return hit
 
 
+def requested_symbols(symbols: str) -> list[str]:
+    """The configured symbols this provider will actually request, in order."""
+    return [s.strip() for s in str(symbols).split(",") if s.strip()][:_MAX_SYMBOLS]
+
+
 def fetch_quotes(symbols: str, title: str = "", *, client: httpx.Client | None = None) -> str:
     """Fetch MarketBoard fields as JSON, preserving the requested symbol order."""
-    wanted = [s.strip() for s in str(symbols).split(",") if s.strip()][:_MAX_SYMBOLS]
+    wanted = requested_symbols(symbols)
     if not wanted:
         return "No symbols requested."
 

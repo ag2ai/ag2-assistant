@@ -29,25 +29,13 @@ class SourceRefresh(SourceTarget):
     trigger: Literal["manual", "shown", "interval"] = "manual"
 
 
-def build_profile_router(get_runtime, *, tools=None, executor=None) -> APIRouter:
+def build_profile_router(get_runtime) -> APIRouter:
     r = APIRouter()
-
-    def service(runtime):
-        sources = runtime.require_gateway().card_sources
-        if tools is not None:
-            sources.tools = {
-                name: runner
-                for name, runner in tools.items()
-                if name in {"get_weather", "get_quotes"}
-            }
-        if executor is not None:
-            sources.executor = executor
-        return sources
 
     @r.post("/card-sources/refresh", response_model=CardSourceResponse)
     async def refresh(req: SourceRefresh, runtime: ProfileRuntime = Depends(get_runtime)):
         try:
-            return await service(runtime).refresh(**req.model_dump())
+            return await runtime.require_gateway().card_sources.refresh(**req.model_dump())
         except (InstanceError, OSError, ValueError) as exc:
             return JSONResponse(
                 {"error": str(exc)},
@@ -57,7 +45,7 @@ def build_profile_router(get_runtime, *, tools=None, executor=None) -> APIRouter
     @r.post("/card-sources/approval", response_model=CardSourceResponse)
     async def approve(req: SourceApproval, runtime: ProfileRuntime = Depends(get_runtime)):
         try:
-            return await service(runtime).approve(**req.model_dump())
+            return await runtime.require_gateway().card_sources.approve(**req.model_dump())
         except (InstanceError, OSError, ValueError) as exc:
             return JSONResponse(
                 {"error": str(exc)},

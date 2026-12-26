@@ -20,6 +20,7 @@ export const Run = z.object({
   summary: z.string().nullable(),
   error: z.string(),
   seen: z.boolean(),
+  price_sample: z.object({ price: z.number(), matched: z.boolean() }).nullish(),
 })
 export type Run = z.infer<typeof Run>
 
@@ -39,10 +40,26 @@ export const Schedule = z.looseObject({
 })
 export type Schedule = z.infer<typeof Schedule>
 
+export const PriceWatchSources = z.object({
+  revision: z.string(),
+  sources: z.record(z.string(), z.array(z.string())),
+})
+
+export const PriceWatch = z.object({
+  path: z.string().min(1).max(1024),
+  source_id: z.string().min(1).max(200).optional(),
+  symbol: z.string().regex(/^[A-Za-z0-9.^=_-]{1,40}$/),
+  currency: z.string().regex(/^[A-Za-z]{3}$/),
+  comparison: z.enum(['<', '<=', '==', '>=', '>']),
+  threshold: z.number(),
+})
+export type PriceWatch = z.infer<typeof PriceWatch>
+
 export const Task = z.object({
   id: z.string(),
   name: z.string(),
   prompt: z.string(),
+  price_watch: PriceWatch.nullish(),
   model: z.string().nullable(),
   description: z.string(),
   schedule: Schedule,

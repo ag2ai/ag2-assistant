@@ -71,6 +71,8 @@ class TaskStore:
         origin_chat: str | None = None,
         description: str = "",
         recall_depth: int = 0,
+        price_watch: dict | None = None,
+        watch_revision: str = "",
     ) -> Task:
         sched = schedule or manual_schedule()
         task = Task(
@@ -83,6 +85,8 @@ class TaskStore:
             origin_chat=origin_chat,
             description=description,
             recall_depth=recall_depth,
+            price_watch=price_watch,
+            watch_revision=watch_revision,
             next_run_at=compute_next_run(sched, _now_dt()),
             created_at=now_iso(),
             updated_at=now_iso(),

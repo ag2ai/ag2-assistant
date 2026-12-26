@@ -58,6 +58,21 @@ test('Task rejects a schedule kind the backend does not define', () => {
   assert.throws(() => Task.parse({ ...task, schedule: { kind: 'hourly' } }))
 })
 
+test('a manual watch retains its exact rule and unrounded sample', () => {
+  const price_watch = {
+    path: 'markets.card-instance.yaml', source_id: 'right', symbol: 'NVDA',
+    currency: 'USD', comparison: '<=', threshold: 150.25,
+  }
+  const price_sample = { price: 150.251, matched: false }
+  const watch = { ...task, prompt: '', schedule: { kind: 'manual' }, price_watch, last_run: { ...run, price_sample } }
+  const parsed = Task.parse(watch)
+  assert.deepEqual(parsed.price_watch, price_watch)
+  assert.deepEqual(parsed.last_run?.price_sample, price_sample)
+  for (const invalid of [{ threshold: Infinity }, { threshold: true }, { comparison: '!=' }, { currency: 'EU' }]) {
+    assert.throws(() => Task.parse({ ...watch, price_watch: { ...price_watch, ...invalid } }))
+  }
+})
+
 test('TaskWithRuns carries the run history', () => {
   assert.equal(TaskWithRuns.parse({ ...task, runs: [run] }).runs.length, 1)
 })
