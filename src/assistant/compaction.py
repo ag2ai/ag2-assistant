@@ -376,6 +376,10 @@ async def retire_checkpoint(store: KnowledgeStore, stream_id: object, record: Ch
     await store.delete(root + "active.json")
 
 
+class CompactionUnfinished:
+    """Context dependency marker: this run's compaction has started and not succeeded."""
+
+
 class ChatModelOverride:
     """Turn dependency marker: the chat runs on a named llm-config, not the profile's."""
 
@@ -389,7 +393,6 @@ class CompactionSession:
     texts: dict[tuple[str, str], SkillTextLoaded] = field(default_factory=dict)
     hydrated: bool = False
     changed: bool = False
-    compacting: bool = False  # a compaction started and has not succeeded
     loads: dict[str, tuple[str, str]] = field(default_factory=dict)
     required_skills: set[str] = field(default_factory=set)
     excerpt_sources: set[str] = field(default_factory=set)
@@ -611,7 +614,7 @@ class CheckpointCompact:
 
     async def guard(self, events, context, config, *, tools, response_schema):
         session = context.dependencies[CompactionSession]
-        session.compacting = False
+        context.dependencies.pop(CompactionUnfinished, None)
         await self.hydrate(session, context)
         raw = list(await context.stream.history.get_events())
         self.collect_texts(raw, session, context)
@@ -647,7 +650,6 @@ class CheckpointCompact:
             return [*protected, *projected]
         spent: list[UsageEvent] = []
         calls = [0]
-        session.compacting = True
         try:
             if available <= 0:
                 raise ContextBudgetError("Instructions and tool schemas exceed the input budget")
@@ -657,6 +659,7 @@ class CheckpointCompact:
                 <= budget
             ):
                 return [*protected, *reduced]
+            context.dependencies[CompactionUnfinished] = True
             await context.send(
                 CompactionStarted(
                     agent=session.actor, strategy=type(self).__name__, event_count=len(original)
@@ -685,7 +688,7 @@ class CheckpointCompact:
                 )
         except BaseException as exc:
             error = str(exc) or (
-                "Compaction cancelled"
+                "Compaction stopped before it finished"
                 if isinstance(exc, asyncio.CancelledError)
                 else f"Compaction failed ({type(exc).__name__})"
             )
@@ -700,7 +703,7 @@ class CheckpointCompact:
             if isinstance(exc, TimeoutError):
                 raise ContextBudgetError(error) from exc
             raise
-        session.compacting = False
+        context.dependencies.pop(CompactionUnfinished, None)
         usage: dict[str, Any] = {}
         for event in spent:
             for key, value in event.to_dict()["usage"].items():

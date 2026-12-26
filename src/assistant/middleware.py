@@ -13,7 +13,7 @@ from ag2.annotations import Context
 from ag2.events import BaseEvent, ModelRequest, ModelResponse, TextInput
 from ag2.middleware.base import BaseMiddleware, LLMCall, MiddlewareFactory
 
-from assistant.compaction import CompactionSession, ContextBudgetError
+from assistant.compaction import CompactionUnfinished, ContextBudgetError
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +82,7 @@ class _LLMTimeoutMiddleware(BaseMiddleware):
             async with asyncio.timeout(self._seconds):
                 return await call_next(events, context)
         except TimeoutError as exc:
-            session = context.dependencies.get(CompactionSession)
-            if session is not None and session.compacting:
+            if CompactionUnfinished in context.dependencies:
                 raise ContextBudgetError(
                     f"Compaction did not finish within the model call limit of {self._seconds:g}s"
                 ) from exc
