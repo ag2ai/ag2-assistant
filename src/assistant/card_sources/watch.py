@@ -3,6 +3,7 @@
 import operator
 import re
 import sys
+from decimal import Decimal
 from itertools import combinations
 from typing import TYPE_CHECKING, Literal
 
@@ -11,7 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, Str
 from referencing.exceptions import Unresolvable
 
 from assistant.card_sources.schema import CardSource, bind_arguments, sources_from
-from assistant.cards.bundled.marketboard import ResultArray, quote_result_shape, requested_symbols
+from assistant.cards.bundled.marketboard import (
+    ResultArray,
+    RoundedQuoteValue,
+    quote_result_shape,
+    requested_symbols,
+)
 
 if TYPE_CHECKING:
     from assistant.card_sources.service import CardSources
@@ -50,6 +56,18 @@ def _shape_type(validator, constraint, value, schema):
     yield from Draft202012Validator.VALIDATORS["type"](validator, constraint, value, schema)
 
 
+def _negated_bound(error):
+    """Defer a standalone negated bound on an unknown numeric field until refresh."""
+    bounds = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}
+    return (
+        error.validator == "not"
+        and error.instance in (int, float)
+        and isinstance(error.validator_value, dict)
+        and bool(error.validator_value.keys() & bounds)
+        and not error.schema.keys() & bounds
+    )
+
+
 def _allowed_literals(error):
     """Collect explicit values from failed alternatives, including local references."""
     if error.validator == "const":
@@ -64,6 +82,8 @@ def _shape_properties(validator, properties, data, schema):
     """Retry unknown fields with contract-provided literals against their entire field schema."""
     for error in Draft202012Validator.VALIDATORS["properties"](validator, properties, data, schema):
         if isinstance(error.instance, type) and len(error.path) == 1:
+            if _negated_bound(error):
+                continue
             kind = {str: "string", float: "number", int: "integer"}[error.instance]
             field = validator.evolve(schema=properties[error.path[0]])
             if error.instance is float and field.is_valid(int):
@@ -89,22 +109,32 @@ _ShapeValidator = validators.extend(
 )
 
 
-def _compatible_tickers(source: CardSource, board: dict) -> list[str]:
+def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> list[str]:
     """Keep tickers appearing in a valid provider result, including partial results in request order."""
     validator = _ShapeValidator(source.result_schema)
-    quotes = board["quotes"]
-    symbols = [row["symbol"] for row in quotes]
-    if validator.is_valid(board):
+    quotes = source.fields.get("quotes")
+    items = quotes.get("items") if isinstance(quotes, dict) else None
+    required = set(items.get("required", [])) if isinstance(items, dict) else set()
+    if "status" in source.required:
+        required.add("state")
+
+    def compatible(tickers):
+        return any(
+            validator.is_valid(quote_result_shape(tickers, title, required=fields))
+            for fields in (None, required)
+        )
+
+    if compatible(symbols):
         return symbols
     # The provider requests at most ten symbols and can omit any unavailable rows.
     accepted: set[str] = set()
-    for size in range(1, len(quotes)):
-        for rows in combinations(quotes, size):
-            if all(row["symbol"] in accepted for row in rows):
+    for size in range(1, len(symbols)):
+        for subset in combinations(symbols, size):
+            if accepted.issuperset(subset):
                 continue
-            if validator.is_valid({**board, "quotes": list(rows)}):
-                accepted.update(row["symbol"] for row in rows)
-                if len(accepted) == len(quotes):
+            if compatible(list(subset)):
+                accepted.update(subset)
+                if len(accepted) == len(symbols):
                     return symbols
     return [symbol for symbol in symbols if symbol in accepted]
 
@@ -135,10 +165,8 @@ def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[
             tickers = _exact_tickers(configured, saved.get("quotes", []))
             if not tickers:
                 continue
-            board = quote_result_shape(configured, args.get("title", ""))
-            compatible = [
-                ticker for ticker in _compatible_tickers(source, board) if ticker in tickers
-            ]
+            supported = _compatible_tickers(source, configured, args.get("title", ""))
+            compatible = [ticker for ticker in supported if ticker in tickers]
         except ValueError, Unresolvable:
             continue
         if compatible:
@@ -196,9 +224,11 @@ class PriceWatch(BaseModel):
         price = matches[0].get("price")
         if isinstance(price, bool) or not isinstance(price, (int, float)):
             raise ValueError(f"No valid price for {self.symbol} in {self.currency}")
-        return PriceSample(
-            price=price, matched=_COMPARISONS[self.comparison](price, self.threshold)
-        )
+        if isinstance(price, RoundedQuoteValue):
+            raise ValueError(f"Cannot record the price for {self.symbol} without rounding")
+        compare = _COMPARISONS[self.comparison]
+        matched = compare(Decimal(str(price)), Decimal(str(self.threshold)))
+        return PriceSample(price=price, matched=matched)
 
 
 class BoundPriceWatch(BaseModel):

@@ -1,6 +1,5 @@
 """MarketBoard's global equity, index and crypto quotes from Yahoo Finance."""
 
-import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -103,11 +102,18 @@ def build_board(results: list[tuple[dict, list]], title: str = "") -> dict:
     return board
 
 
+class RoundedQuoteValue(float):
+    """A displayable value that cannot be recorded as an exact Price Watch sample."""
+
+
 def quote_float(text: str) -> float:
-    """Reject nonzero quote data that would underflow to a zero observation."""
+    """Flag lost decimal precision without rejecting a whole board for an unrelated field."""
     value = float(text)
-    if value == 0 and Decimal(text):
+    original = Decimal(text)
+    if value == 0 and original:
         raise ValueError("Quote value is too small to represent")
+    if original != Decimal(str(value)):
+        return RoundedQuoteValue(value)
     return value
 
 
@@ -159,28 +165,31 @@ class ResultArray(list):
         self.minimum = minimum
 
 
-def quote_result_shape(tickers: list[str], title: str) -> dict:
-    """Describe a complete result, using types for values known only after a fetch."""
-    row = {
+def quote_result_shape(tickers: list[str], title: str, *, required: set[str] | None = None) -> dict:
+    """Describe a full board or one with only the required optional quote fields."""
+    row: dict = {
         "name": str,
         "price": float,
         "change": float,
         "changePercent": float,
         "currency": str,
         "exchange": str,
-        "dayLow": float,
-        "dayHigh": float,
-        "spark": ResultArray([int] * _MAX_SPARK_POINTS, minimum=2),
-        "state": str,
     }
-    return {
+    if required is None or required & {"dayLow", "dayHigh"}:
+        row.update(dayLow=float, dayHigh=float)
+    if required is None or "spark" in required:
+        row["spark"] = ResultArray([int] * _MAX_SPARK_POINTS, minimum=2)
+    board: dict = {
         "title": title or "Markets",
         "source": "Yahoo Finance",
         "currency": str,
-        "status": str,
         "asOf": str,
-        "quotes": [{"symbol": ticker, **row} for ticker in tickers],
     }
+    if required is None or "state" in required:
+        row["state"] = str
+        board["status"] = str
+    board["quotes"] = [{"symbol": ticker, **row} for ticker in tickers]
+    return board
 
 
 def requested_symbols(symbols: str) -> list[str]:
@@ -188,8 +197,10 @@ def requested_symbols(symbols: str) -> list[str]:
     return [s.strip() for s in str(symbols).split(",") if s.strip()][:_MAX_SYMBOLS]
 
 
-def fetch_quotes(symbols: str, title: str = "", *, client: httpx.Client | None = None) -> str:
-    """Fetch MarketBoard fields as JSON, preserving the requested symbol order."""
+def fetch_quotes(
+    symbols: str, title: str = "", *, client: httpx.Client | None = None
+) -> dict | str:
+    """Return MarketBoard fields in request order with quote precision intact, or an error."""
     wanted = requested_symbols(symbols)
     if not wanted:
         return "No symbols requested."
@@ -210,4 +221,4 @@ def fetch_quotes(symbols: str, title: str = "", *, client: httpx.Client | None =
     if not results:
         return f"No market data found for: {symbols}."
 
-    return json.dumps(build_board(results, title), ensure_ascii=False)
+    return build_board(results, title)

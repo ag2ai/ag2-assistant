@@ -4,12 +4,15 @@ import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
+import httpx
 import pytest
 import yaml
 from ag2.knowledge import SqliteKnowledgeStore
 
 from assistant.card_instances import INSTANCE_SUFFIX, create_document
+from assistant.card_sources.service import quotes as market_quotes
 from assistant.cards import bundled_cards_dir
 from assistant.cards.bundled.marketboard import build_board
 from assistant.profiles import ProfileRegistry
@@ -27,6 +30,7 @@ from tests.support.cards import (
     watch_gateway,
 )
 from tests.support.fakes import ScriptedModels
+from tests.support.http import client as http_client
 
 RULE = {"path": PATH, "symbol": "NVDA", "comparison": "<", "threshold": 150, "currency": "USD"}
 
@@ -89,6 +93,7 @@ def test_saved_marketboard_accepts_full_provider_result_and_exact_ticker(paths, 
             },
         },
         fields_with_price({"type": "string"}),
+        fields_with_price({"type": "number", "minimum": 0, "not": {"minimum": 0}}),
         fields_with_price({"const": "150"}),
         fields_with_price({"enum": [True, None, "150"]}),
         fields_with_price({"oneOf": [{"type": "string"}, {"type": "null"}]}),
@@ -106,6 +111,50 @@ def test_incompatible_contract_is_neither_selectable_nor_bindable(paths, pid, fi
         assert client.get(url).json()["tasks"] == []
 
 
+def test_only_the_selected_price_must_survive_decimal_round_trip(paths, pid):
+    responses = iter(
+        [
+            '{"title":"Markets","quotes":[{"symbol":"NVDA","currency":"USD","price":149.99999999999999}]}',
+            '{"title":"Markets","quotes":[{"symbol":"AAPL","currency":"USD","price":149.99999999999999},'
+            '{"symbol":"NVDA","currency":"USD","price":149.75,"change":0.1234567890123456789}]}',
+        ]
+    )
+
+    async def quotes(**args):
+        return next(responses)
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid)
+        task = client.post(api(pid, "/tasks"), json={"price_watch": RULE}).json()["task"]
+        failed = check_now(client, pid, task["id"])
+        assert failed["status"] == "failed" and failed["error"], failed
+        assert failed["price_sample"] is None
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 149.75 USD"
+
+
+def test_yahoo_price_precision_survives_the_bundled_provider(paths, pid):
+    def respond(request):
+        return httpx.Response(
+            200,
+            content=b'{"chart":{"result":[{"meta":{"symbol":"NVDA","currency":"USD",'
+            b'"regularMarketPrice":149.99999999999999,"chartPreviousClose":145}}]}}',
+        )
+
+    with (
+        http_client(respond) as http,
+        watch_gateway(paths, provider=partial(market_quotes, client=http)) as client,
+    ):
+        source = {**SOURCE, "args": {"symbols": "NVDA"}}
+        upload_board(client, pid, _sources={"root": source})
+        target = {"path": PATH, "source_id": "root"}
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["status"] == "updated", refresh
+        task = client.post(api(pid, "/tasks"), json={"price_watch": RULE}).json()["task"]
+        run = check_now(client, pid, task["id"])
+        assert run["status"] == "failed" and "rounding" in run["error"], run
+        assert run["price_sample"] is None
+
+
 def test_underflow_in_raw_quote_is_not_a_zero_baseline(paths, pid):
     async def quotes(**args):
         return '{"title":"Market","quotes":[{"symbol":"NVDA","currency":"USD","price":1e-999}]}'
@@ -115,6 +164,9 @@ def test_underflow_in_raw_quote_is_not_a_zero_baseline(paths, pid):
         task = client.post(api(pid, "/tasks"), json={"price_watch": RULE}).json()["task"]
         run = check_now(client, pid, task["id"])
         assert run["status"] == "failed" and run["price_sample"] is None
+        target = {"path": PATH, "source_id": "root"}
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["status"] == "error"
 
 
 @pytest.mark.parametrize(
@@ -153,6 +205,7 @@ def test_nullable_price_contract_allows_the_watch_but_null_fails_the_run(paths, 
         ("RY.TO", "CAD", {"currency": {"const": "CAD"}}, quote(250, "RY.TO", "USD")),
         ("NVDA", "USD", {"price": {"enum": [250, 300, None]}}, quote(225)),
         ("NVDA", "USD", {"price": {"type": "number", "not": {"const": 0}}}, quote(0)),
+        ("NVDA", "USD", {"price": {"type": "number", "not": {"maximum": 0}}}, quote(0)),
         ("NVDA", "USD", {"price": {"oneOf": [{"const": 250}, {"const": 300}]}}, quote(225)),
     ],
 )
@@ -289,6 +342,44 @@ def test_source_selection_allows_variable_provider_array_lengths(paths, pid, arr
         assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 250 USD"
 
 
+def test_market_status_requires_a_quote_with_state(paths, pid):
+    fields = fields_with_price({"type": "number"})
+    fields["quotes"]["items"]["properties"]["state"] = False
+    source = {**SOURCE, "fields": fields, "required": ["quotes", "status"]}
+    with watch_gateway(paths) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=[])
+        url = api(pid, "/tasks")
+        options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
+        assert options["sources"] == {}
+        assert client.post(url, json={"price_watch": RULE}).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("field", "constraint", "value", "required"),
+    [
+        ("spark", {"type": "array", "maxItems": 0}, [0, 100], {}),
+        ("state", False, "open", {"spark": [0, 100]}),
+    ],
+)
+def test_optional_quote_fields_are_validated_only_when_present(
+    paths, pid, field, constraint, value, required
+):
+    fields = fields_with_price({"type": "number"})
+    fields["quotes"]["items"]["properties"][field] = constraint
+    fields["quotes"]["items"]["required"] = list(required)
+    source = {**SOURCE, "fields": fields}
+    valid = {**quote(150), **required}
+    with watch_gateway(paths, [valid], [{**valid, field: value}]) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=[])
+        url = api(pid, "/tasks")
+        options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
+        assert options["sources"] == {"root": ["AAPL", "NVDA"]}
+        task = client.post(url, json={"price_watch": RULE}).json()["task"]
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 150 USD"
+        failed = check_now(client, pid, task["id"])
+        assert failed["status"] == "failed" and "source result" in failed["error"]
+
+
 @pytest.mark.parametrize("count", [1, 2])
 def test_selectable_tickers_must_belong_to_a_valid_partial_result(paths, pid, count):
     fields = fields_with_price({"type": "number"})
@@ -364,6 +455,15 @@ def test_watch_rechecks_links_when_joining_a_regular_refresh(paths, pid):
         assert isinstance(result, ValueError) and "link" in str(result)
 
     run_with_saved_board(paths, pid, quotes, overlap)
+
+
+def test_equal_decimal_price_and_exponent_threshold_match(paths, pid):
+    with watch_gateway(paths, [quote(10**23)]) as client:
+        upload_board(client, pid)
+        rule = {**RULE, "comparison": "==", "threshold": 1e23}
+        task = client.post(api(pid, "/tasks"), json={"price_watch": rule}).json()["task"]
+        run = check_now(client, pid, task["id"])
+        assert run["price_sample"] == {"price": 10**23, "matched": True}
 
 
 def test_comparison_boundaries(paths, pid):

@@ -243,10 +243,14 @@ class CardSources:
                     output = await (self.executor or execute_source)(
                         self.config(), source, arguments, keys
                     )
+                if source.tool == "get_quotes" and isinstance(output, dict):
+                    parsed = output
+                    output = json.dumps(parsed, ensure_ascii=False)
                 if not isinstance(output, str) or len(output.encode()) > MAX_OUTPUT:
                     raise ValueError("Source output exceeds its JSON size limit")
-                parse_float = quote_float if source.tool == "get_quotes" else float
-                parsed = json.loads(output, parse_float=parse_float)
+                if parsed is None:
+                    parse_float = quote_float if source.tool == "get_quotes" else float
+                    parsed = json.loads(output, parse_float=parse_float)
                 check_json(parsed)
                 parsed = redact(parsed, keys)
                 validate_card_data(
