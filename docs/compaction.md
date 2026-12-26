@@ -73,11 +73,13 @@ memory:
 ~~~
 
 The call limit and timeout apply to one compaction attempt. A malformed or
-oversized answer, or one that calls tools, is asked for again once with the reason,
-within the call limit. A second unusable answer in a row, provider failure, timeout, cancellation and exhausted call budgets fail the
-attempt while retaining source history. CompactionStarted, CompactionCompleted,
+oversized answer, or one that calls tools, is asked for again once with the reason, if
+the call limit and input budget leave room. A second unusable answer in a row, provider
+failure, timeout, cancellation and exhausted call budgets fail the attempt while
+retaining source history. CompactionStarted, CompactionCompleted,
 CompactionFailed and UsageEvent(kind="compaction") report lifecycle and cost;
 the model-call count remains accurate when a provider omits usage.
+A compaction also has to finish within `llm.call_timeout_s`, all its calls together.
 Deadline failures report the configured timeout explicitly and stop the Turn
 without entering the provider's automatic retry loop.
 

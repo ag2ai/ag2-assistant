@@ -209,7 +209,7 @@ class UnusableSummary(Exception):
         self.reason, self.error = reason, error
 
 
-# Estimated tokens each summarizer request leaves free for a correction.
+# Estimated tokens a summarizer request leaves free for a correction when it has room.
 _CORRECTION_TOKENS = 64
 
 
@@ -389,6 +389,7 @@ class CompactionSession:
     texts: dict[tuple[str, str], SkillTextLoaded] = field(default_factory=dict)
     hydrated: bool = False
     changed: bool = False
+    compacting: bool = False  # a compaction started and has not succeeded
     loads: dict[str, tuple[str, str]] = field(default_factory=dict)
     required_skills: set[str] = field(default_factory=set)
     excerpt_sources: set[str] = field(default_factory=set)
@@ -610,6 +611,7 @@ class CheckpointCompact:
 
     async def guard(self, events, context, config, *, tools, response_schema):
         session = context.dependencies[CompactionSession]
+        session.compacting = False
         await self.hydrate(session, context)
         raw = list(await context.stream.history.get_events())
         self.collect_texts(raw, session, context)
@@ -645,6 +647,7 @@ class CheckpointCompact:
             return [*protected, *projected]
         spent: list[UsageEvent] = []
         calls = [0]
+        session.compacting = True
         try:
             if available <= 0:
                 raise ContextBudgetError("Instructions and tool schemas exceed the input budget")
@@ -697,6 +700,7 @@ class CheckpointCompact:
             if isinstance(exc, TimeoutError):
                 raise ContextBudgetError(error) from exc
             raise
+        session.compacting = False
         usage: dict[str, Any] = {}
         for event in spent:
             for key, value in event.to_dict()["usage"].items():
@@ -954,7 +958,6 @@ class CheckpointCompact:
             except ValidationError as exc:
                 raise UnusableSummary("it was not valid JSON for the schema", exc) from None
             unknown = found.drop_unknown(refs, set(available_skills), set(available_resources))
-            dropped.append(unknown)
             found.needed_skills = sorted(set(found.needed_skills) | session.required_skills)
             size = len(found.model_dump_json()) // 4
             if size > target:
@@ -962,6 +965,7 @@ class CheckpointCompact:
                     f"it was about {size} tokens, over the hard limit of {target}",
                     ContextBudgetError("Checkpoint exceeds its configured token allowance"),
                 )
+            dropped.append(unknown)
             return found
 
         data = previous
@@ -990,7 +994,10 @@ class CheckpointCompact:
                     [],
                     response_schema=CHECKPOINT_SCHEMA,
                 )
-                capacity = (self.limits.max_tokens - overhead - 32 - _CORRECTION_TOKENS) * 4
+                room = self.limits.max_tokens - overhead - 32
+                if consumed or room >= 4 * _CORRECTION_TOKENS:
+                    room -= _CORRECTION_TOKENS
+                capacity = room * 4
                 if capacity <= 0:
                     if consumed:
                         break
@@ -1008,11 +1015,15 @@ class CheckpointCompact:
             try:
                 data = accept(await answer(inputs))
             except UnusableSummary as unusable:
-                if calls[0] >= self.limits.max_calls:
+                corrected = [*inputs, _correction(unusable.reason)]
+                size = request_tokens(
+                    [ModelRequest.ensure_request(corrected)], [], response_schema=CHECKPOINT_SCHEMA
+                )
+                if calls[0] >= self.limits.max_calls or size > self.limits.max_tokens:
                     raise unusable.error from None
                 logger.warning("Asking for a corrected checkpoint: %s", unusable.reason)
                 try:
-                    data = accept(await answer([*inputs, _correction(unusable.reason)]))
+                    data = accept(await answer(corrected))
                 except UnusableSummary as again:
                     raise again.error from None
         if data is None:
