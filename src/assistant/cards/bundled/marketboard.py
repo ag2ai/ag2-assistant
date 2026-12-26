@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from decimal import Decimal
 from urllib.parse import quote as urlquote
 
 import httpx
@@ -12,9 +13,10 @@ _CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=1d&inter
 _SEARCH = "https://query1.finance.yahoo.com/v1/finance/search?q={q}&quotesCount=1&newsCount=0"
 _UA = {"User-Agent": "Mozilla/5.0"}  # Yahoo serves JSON to browser-like UAs
 _MAX_SYMBOLS = 10
+_MAX_SPARK_POINTS = 16
 
 
-def normalize_spark(closes, n: int = 16) -> list[int]:
+def normalize_spark(closes, n: int = _MAX_SPARK_POINTS) -> list[int]:
     """Downsample intraday closes to at most n points normalized to 0..100."""
     pts = [c for c in (closes or []) if c is not None]
     if len(pts) < 2:
@@ -101,12 +103,20 @@ def build_board(results: list[tuple[dict, list]], title: str = "") -> dict:
     return board
 
 
+def quote_float(text: str) -> float:
+    """Reject nonzero quote data that would underflow to a zero observation."""
+    value = float(text)
+    if value == 0 and Decimal(text):
+        raise ValueError("Quote value is too small to represent")
+    return value
+
+
 def _chart(client, symbol: str):
     """Fetch one symbol's chart → (meta, closes), or None on miss."""
     try:
         r = client.get(_CHART.format(sym=urlquote(symbol.strip())), headers=_UA, timeout=15.0)
         r.raise_for_status()
-        result = (r.json().get("chart") or {}).get("result") or []
+        result = (r.json(parse_float=quote_float).get("chart") or {}).get("result") or []
         if not result:
             return None
         meta = result[0].get("meta") or {}
@@ -141,34 +151,36 @@ def _fetch_one(client, item: str):
     return hit
 
 
-def example_board(tickers: dict[str, dict], title: str, saved: dict) -> dict:
-    """Probe the full provider output shape using saved board and quote values when available."""
-    meta = {
-        "currency": "USD",
-        "exchangeName": "Nasdaq",
-        "regularMarketPrice": 123.45,
-        "chartPreviousClose": 120,
-        "regularMarketDayLow": 119.5,
-        "regularMarketDayHigh": 124.5,
-        "regularMarketTime": 1500,
-        "currentTradingPeriod": {"regular": {"start": 1000, "end": 2000}},
+class ResultArray(list):
+    """The longest provider result and the minimum number of items when present."""
+
+    def __init__(self, items: list, *, minimum: int):
+        super().__init__(items)
+        self.minimum = minimum
+
+
+def quote_result_shape(tickers: list[str], title: str) -> dict:
+    """Describe a complete result, using types for values known only after a fetch."""
+    row = {
+        "name": str,
+        "price": float,
+        "change": float,
+        "changePercent": float,
+        "currency": str,
+        "exchange": str,
+        "dayLow": float,
+        "dayHigh": float,
+        "spark": ResultArray([int] * _MAX_SPARK_POINTS, minimum=2),
+        "state": str,
     }
-    results = [({**meta, "symbol": symbol}, [120, 123.45]) for symbol in tickers]
-    board = build_board(results, title)
-    for key in ("currency", "status", "asOf"):
-        if isinstance(saved.get(key), str):
-            board[key] = saved[key]
-    # A partial response still supplies example values for the same source's other symbols.
-    sample = next((row for row in tickers.values() if row), {})
-    for quote in board["quotes"]:
-        row = tickers[quote["symbol"]] or sample
-        for key, example in quote.items():
-            if key == "symbol":
-                continue
-            value = row.get(key)
-            if type(value) is type(example) or (isinstance(example, float) and type(value) is int):
-                quote[key] = value
-    return board
+    return {
+        "title": title or "Markets",
+        "source": "Yahoo Finance",
+        "currency": str,
+        "status": str,
+        "asOf": str,
+        "quotes": [{"symbol": ticker, **row} for ticker in tickers],
+    }
 
 
 def requested_symbols(symbols: str) -> list[str]:

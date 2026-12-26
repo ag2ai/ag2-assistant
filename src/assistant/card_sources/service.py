@@ -30,7 +30,7 @@ from assistant.card_sources.schema import (
     sources_from,
 )
 from assistant.cards import validate_card_data
-from assistant.cards.bundled.marketboard import fetch_quotes
+from assistant.cards.bundled.marketboard import fetch_quotes, quote_float
 from assistant.cards.bundled.weatherpanel import fetch_weather
 from assistant.events import A2UISurface, A2UISurfaceDataUpdated, CardSourceUpdated
 from assistant.secrets import SecretStore
@@ -245,7 +245,8 @@ class CardSources:
                     )
                 if not isinstance(output, str) or len(output.encode()) > MAX_OUTPUT:
                     raise ValueError("Source output exceeds its JSON size limit")
-                parsed = json.loads(output)
+                parse_float = quote_float if source.tool == "get_quotes" else float
+                parsed = json.loads(output, parse_float=parse_float)
                 check_json(parsed)
                 parsed = redact(parsed, keys)
                 validate_card_data(

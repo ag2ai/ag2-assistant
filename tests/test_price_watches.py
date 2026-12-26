@@ -89,7 +89,10 @@ def test_saved_marketboard_accepts_full_provider_result_and_exact_ticker(paths, 
             },
         },
         fields_with_price({"type": "string"}),
+        fields_with_price({"const": "150"}),
+        fields_with_price({"enum": [True, None, "150"]}),
         fields_with_price({"oneOf": [{"type": "string"}, {"type": "null"}]}),
+        fields_with_price({"oneOf": [{"type": "number"}, {"type": ["number", "null"]}]}),
     ],
 )
 def test_incompatible_contract_is_neither_selectable_nor_bindable(paths, pid, fields):
@@ -101,6 +104,31 @@ def test_incompatible_contract_is_neither_selectable_nor_bindable(paths, pid, fi
         assert options["sources"] == {}
         assert client.post(url, json={"price_watch": RULE}).status_code == 422
         assert client.get(url).json()["tasks"] == []
+
+
+def test_underflow_in_raw_quote_is_not_a_zero_baseline(paths, pid):
+    async def quotes(**args):
+        return '{"title":"Market","quotes":[{"symbol":"NVDA","currency":"USD","price":1e-999}]}'
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid)
+        task = client.post(api(pid, "/tasks"), json={"price_watch": RULE}).json()["task"]
+        run = check_now(client, pid, task["id"])
+        assert run["status"] == "failed" and run["price_sample"] is None
+
+
+@pytest.mark.parametrize(
+    ("price_schema", "price"),
+    [({"type": "number", "not": {"type": "integer"}}, 149.75), ({"type": "integer"}, 150)],
+)
+def test_price_contract_can_require_a_fractional_or_whole_number(paths, pid, price_schema, price):
+    source = {**SOURCE, "fields": fields_with_price(price_schema)}
+    with watch_gateway(paths, [quote(price)]) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=[])
+        response = client.post(api(pid, "/tasks"), json={"price_watch": RULE})
+        assert response.is_success, response.text
+        run = check_now(client, pid, response.json()["task"]["id"])
+        assert run["price_sample"]["price"] == price
 
 
 def test_nullable_price_contract_allows_the_watch_but_null_fails_the_run(paths, pid):
@@ -118,14 +146,51 @@ def test_nullable_price_contract_allows_the_watch_but_null_fails_the_run(paths, 
         assert failed["status"] == "failed" and failed["price_sample"] is None
 
 
+@pytest.mark.parametrize(
+    ("symbol", "currency", "constraints", "invalid"),
+    [
+        ("NVDA", "USD", {"price": {"type": "number", "minimum": 200}}, quote(199)),
+        ("RY.TO", "CAD", {"currency": {"const": "CAD"}}, quote(250, "RY.TO", "USD")),
+        ("NVDA", "USD", {"price": {"enum": [250, 300, None]}}, quote(225)),
+        ("NVDA", "USD", {"price": {"type": "number", "not": {"const": 0}}}, quote(0)),
+        ("NVDA", "USD", {"price": {"oneOf": [{"const": 250}, {"const": 300}]}}, quote(225)),
+    ],
+)
+def test_empty_board_defers_value_constraints_until_refresh(
+    paths, pid, symbol, currency, constraints, invalid
+):
+    fields = fields_with_price({"type": "number"})
+    fields["quotes"]["items"]["properties"].update(constraints)
+    source = {**SOURCE, "fields": fields, "args": {"symbols": symbol}}
+    samples = iter([quote(250, symbol, currency), invalid])
+
+    async def quotes(**args):
+        return json.dumps({"title": "Markets", "quotes": [next(samples)]})
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=[])
+        url = api(pid, "/tasks")
+        options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
+        assert options["sources"] == {"root": [symbol]}
+        rule = {**RULE, "symbol": symbol, "currency": currency}
+        response = client.post(url, json={"price_watch": rule})
+        assert response.is_success, response.text
+        tid = response.json()["task"]["id"]
+        assert check_now(client, pid, tid)["summary"] == f"Baseline: {symbol}: 250 {currency}"
+        failed = check_now(client, pid, tid)
+        assert failed["status"] == "failed" and failed["price_sample"] is None
+        assert "source result" in failed["error"]
+
+
 def test_saved_quote_can_demonstrate_compatibility_with_value_constraints(paths, pid):
     fields = fields_with_price({"type": "number", "minimum": 200})
     fields["quotes"]["items"]["properties"].update(
         currency={"const": "CAD"}, exchange={"const": "NYSE"}
     )
+    fields["quotes"]["items"]["properties"]["spark"] = {"type": "array", "minItems": 2}
     fields["status"] = {"const": "closed"}
     source = {**SOURCE, "fields": fields}
-    saved = {**quote(210, currency="CAD"), "exchange": "NYSE", "state": "closed"}
+    saved = {**quote(210, currency="CAD"), "exchange": "NYSE", "state": "closed", "spark": [0, 100]}
 
     async def quotes(**args):
         return json.dumps(
@@ -156,6 +221,24 @@ def test_search_names_and_unconfigured_provider_matches_are_not_tickers(paths, p
             assert client.post(url, json={"price_watch": rule}).status_code == 422
 
 
+def test_search_results_count_towards_board_size_but_are_not_selectable(paths, pid):
+    fields = fields_with_price({"type": "number"})
+    fields["quotes"]["minItems"] = 2
+    source = {**SOURCE, "fields": fields, "args": {"symbols": "Toyota,NVDA"}}
+    rows = [quote(210, "7203.T"), quote(150)]
+
+    async def quotes(**args):
+        return json.dumps({"title": "Markets", "quotes": rows})
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=rows)
+        url = api(pid, "/tasks")
+        options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
+        assert options["sources"] == {"root": ["NVDA"]}
+        task = client.post(url, json={"price_watch": RULE}).json()["task"]
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 150 USD"
+
+
 def test_partial_saved_quotes_do_not_hide_an_exact_configured_ticker(paths, pid):
     with watch_gateway(paths, [quote(149)]) as client:
         upload_board(client, pid, quotes=[quote(220, "AAPL")])
@@ -182,6 +265,55 @@ def test_missing_ticker_can_share_the_saved_sources_price_and_currency_contract(
         rule = {**RULE, "symbol": "TD.TO", "currency": "CAD"}
         task = client.post(url, json={"price_watch": rule}).json()["task"]
         assert check_now(client, pid, task["id"])["summary"] == "Baseline: TD.TO: 250 CAD"
+
+
+@pytest.mark.parametrize("array", ["quotes", "spark"])
+def test_source_selection_allows_variable_provider_array_lengths(paths, pid, array):
+    fields = fields_with_price({"type": "number"})
+    if array == "quotes":
+        fields["quotes"].update(minItems=2, maxItems=2)
+    else:
+        fields["quotes"]["items"]["properties"]["spark"] = {"type": "array", "minItems": 3}
+    source = {**SOURCE, "fields": fields, "args": {"symbols": "AAPL,NVDA,MSFT"}}
+    rows = [quote(210, "AAPL"), {**quote(250), "spark": list(range(16))}]
+
+    async def quotes(**args):
+        return json.dumps({"title": "Markets", "quotes": rows})
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=rows)
+        url = api(pid, "/tasks")
+        options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
+        assert options["sources"] == {"root": ["AAPL", "NVDA", "MSFT"]}
+        task = client.post(url, json={"price_watch": RULE}).json()["task"]
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 250 USD"
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_selectable_tickers_must_belong_to_a_valid_partial_result(paths, pid, count):
+    fields = fields_with_price({"type": "number"})
+    array = fields["quotes"]
+    if count == 1:
+        array.update(maxItems=1, contains={"properties": {"symbol": {"const": "AAPL"}}})
+    else:
+        array["minItems"] = 2
+        array["items"]["properties"]["symbol"] = {"enum": ["AAPL", "NVDA"]}
+    source = {**SOURCE, "fields": fields, "args": {"symbols": "AAPL,NVDA,MSFT"}}
+    rows = [quote(210, "AAPL"), quote(250)][:count]
+
+    async def quotes(**args):
+        return json.dumps({"title": "Markets", "quotes": rows})
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, _sources={"root": source}, quotes=rows)
+        url = api(pid, "/tasks")
+        options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
+        assert options["sources"] == {"root": ["AAPL", "NVDA"][:count]}
+        invalid = {**RULE, "symbol": "NVDA" if count == 1 else "MSFT"}
+        assert client.post(url, json={"price_watch": invalid}).status_code == 422
+        rule = {**RULE, "symbol": "AAPL"}
+        task = client.post(url, json={"price_watch": rule}).json()["task"]
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: AAPL: 210 USD"
 
 
 def test_configured_symbol_must_be_allowed_by_the_retained_contract(paths, pid):

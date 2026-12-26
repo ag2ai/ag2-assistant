@@ -3,13 +3,15 @@
 import operator
 import re
 import sys
+from itertools import combinations
 from typing import TYPE_CHECKING, Literal
 
+from jsonschema import Draft202012Validator, validators
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, StrictInt
+from referencing.exceptions import Unresolvable
 
 from assistant.card_sources.schema import CardSource, bind_arguments, sources_from
-from assistant.cards import CardError, validate_card_data
-from assistant.cards.bundled.marketboard import example_board, requested_symbols
+from assistant.cards.bundled.marketboard import ResultArray, quote_result_shape, requested_symbols
 
 if TYPE_CHECKING:
     from assistant.card_sources.service import CardSources
@@ -24,37 +26,87 @@ _COMPARISONS = {
 }
 
 
-def _exact_tickers(symbols: str, rows: object) -> dict[str, dict]:
+def _exact_tickers(configured: list[str], rows: object) -> list[str]:
     """Match configured tokens to saved symbols, never to a provider's fuzzy search result."""
-    configured = dict.fromkeys(requested_symbols(symbols))
     if not isinstance(rows, list):
-        return {}
+        return []
     saved = {
-        row["symbol"]: row
+        row["symbol"]
         for row in rows
         if isinstance(row, dict) and isinstance(row.get("symbol"), str)
     }
-    return {
-        ticker: saved.get(ticker, {})
+    return [
+        ticker
         for ticker in configured
         if re.fullmatch(_TICKER, ticker) and (ticker in saved or ticker == ticker.upper())
-    }
+    ]
+
+
+def _shape_type(validator, constraint, value, schema):
+    """Materialize unknown scalars only for JSON Schema's type check, never for value checks."""
+    if isinstance(value, type):
+        # JSON Schema treats 0.0 as an integer. Test fractional and integral types separately.
+        value = 0.5 if value is float else value()
+    yield from Draft202012Validator.VALIDATORS["type"](validator, constraint, value, schema)
+
+
+def _allowed_literals(error):
+    """Collect explicit values from failed alternatives, including local references."""
+    if error.validator == "const":
+        yield error.validator_value
+    elif error.validator == "enum":
+        yield from error.validator_value
+    for cause in error.context:
+        yield from _allowed_literals(cause)
+
+
+def _shape_properties(validator, properties, data, schema):
+    """Retry unknown fields with contract-provided literals against their entire field schema."""
+    for error in Draft202012Validator.VALIDATORS["properties"](validator, properties, data, schema):
+        if isinstance(error.instance, type) and len(error.path) == 1:
+            kind = {str: "string", float: "number", int: "integer"}[error.instance]
+            field = validator.evolve(schema=properties[error.path[0]])
+            if error.instance is float and field.is_valid(int):
+                continue
+            if any(
+                validator.is_type(value, kind) and field.is_valid(value)
+                for value in _allowed_literals(error)
+            ):
+                continue
+        yield error
+
+
+def _shape_max_items(validator, limit, value, schema):
+    """Check minItems against the longest result and maxItems against the shortest."""
+    if isinstance(value, ResultArray):
+        value = value[: value.minimum]
+    yield from Draft202012Validator.VALIDATORS["maxItems"](validator, limit, value, schema)
+
+
+_ShapeValidator = validators.extend(
+    Draft202012Validator,
+    {"type": _shape_type, "properties": _shape_properties, "maxItems": _shape_max_items},
+)
 
 
 def _compatible_tickers(source: CardSource, board: dict) -> list[str]:
-    """Try the full board, then individual quotes as partial provider results."""
-
-    def accepts(data: dict) -> bool:
-        try:
-            validate_card_data(source.fields, tuple(source.required), data)
-        except CardError:
-            return False
-        return True
-
+    """Keep tickers appearing in a valid provider result, including partial results in request order."""
+    validator = _ShapeValidator(source.result_schema)
     quotes = board["quotes"]
-    if accepts(board):
-        return [row["symbol"] for row in quotes]
-    return [row["symbol"] for row in quotes if accepts({**board, "quotes": [row]})]
+    symbols = [row["symbol"] for row in quotes]
+    if validator.is_valid(board):
+        return symbols
+    # The provider requests at most ten symbols and can omit any unavailable rows.
+    accepted: set[str] = set()
+    for size in range(1, len(quotes)):
+        for rows in combinations(quotes, size):
+            if all(row["symbol"] in accepted for row in rows):
+                continue
+            if validator.is_valid({**board, "quotes": list(rows)}):
+                accepted.update(row["symbol"] for row in rows)
+                if len(accepted) == len(quotes):
+                    return symbols
+    return [symbol for symbol in symbols if symbol in accepted]
 
 
 def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[str]]]:
@@ -79,12 +131,15 @@ def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[
             continue
         try:
             saved = source.target_data(envelope.message.data)
-            tickers = _exact_tickers(symbols, saved.get("quotes", []))
+            configured = list(dict.fromkeys(requested_symbols(symbols)))
+            tickers = _exact_tickers(configured, saved.get("quotes", []))
             if not tickers:
                 continue
-            board = example_board(tickers, args.get("title", ""), saved)
-            compatible = _compatible_tickers(source, board)
-        except ValueError, OverflowError:
+            board = quote_result_shape(configured, args.get("title", ""))
+            compatible = [
+                ticker for ticker in _compatible_tickers(source, board) if ticker in tickers
+            ]
+        except ValueError, Unresolvable:
             continue
         if compatible:
             options[name] = compatible
