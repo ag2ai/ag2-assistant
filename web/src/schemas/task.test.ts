@@ -58,6 +58,38 @@ test('Task rejects a schedule kind the backend does not define', () => {
   assert.throws(() => Task.parse({ ...task, schedule: { kind: 'hourly' } }))
 })
 
+test('a manual watch retains its exact rule and unrounded sample', () => {
+  const price_watch = {
+    path: 'markets.card-instance.yaml', source_id: 'right', symbol: 'NVDA',
+    currency: 'USD', comparison: '<=', threshold: 150.25,
+  }
+  const price_sample = { price: 150.251, matched: false }
+  const watch = { ...task, prompt: '', schedule: { kind: 'manual' }, price_watch, last_run: { ...run, price_sample } }
+  const parsed = Task.parse(watch)
+  assert.deepEqual(parsed.price_watch, price_watch)
+  assert.deepEqual(parsed.last_run?.price_sample, price_sample)
+  const path = 'folder/'.repeat(150) + 'prices.card-instance.yaml'
+  assert.equal(Task.parse({ ...watch, price_watch: { ...price_watch, path } }).price_watch?.path, path)
+  for (const threshold of [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, 1e20]) {
+    const rule = { ...price_watch, symbol: 'M&M.NS', threshold }
+    assert.deepEqual(Task.parse({ ...watch, price_watch: rule }).price_watch, rule)
+  }
+  for (const invalid of [
+    { threshold: Infinity }, { threshold: true }, { threshold: NaN },
+    { comparison: '!=' }, { currency: 'EU' },
+    { symbol: 'NVDA,AAPL' }, { symbol: 'Some Company' },
+  ]) {
+    assert.throws(() => Task.parse({ ...watch, price_watch: { ...price_watch, ...invalid } }))
+  }
+})
+
+test('watch source IDs use the same Unicode character limit as saved sources', () => {
+  const rule = { path: 'q.card-instance.yaml', symbol: 'NVDA', currency: 'USD', comparison: '<', threshold: 1 }
+  const watch = (length: number) => ({ ...task, price_watch: { ...rule, source_id: '📈'.repeat(length) } })
+  assert.equal(Task.safeParse(watch(200)).success, true)
+  assert.equal(Task.safeParse(watch(201)).success, false)
+})
+
 test('TaskWithRuns carries the run history', () => {
   assert.equal(TaskWithRuns.parse({ ...task, runs: [run] }).runs.length, 1)
 })

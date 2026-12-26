@@ -145,9 +145,9 @@ def decode_instance(data: bytes) -> CardInstanceResponse:
 
 @contextmanager
 def document_location(
-    root: str | os.PathLike[str], rel: str, suffix: str
+    root: str | os.PathLike[str], rel: str, suffix: str, *, nofollow_root: bool = False
 ) -> Generator[tuple[int, str], None, None]:
-    """Open an existing Files Directory without following links or escaping its root."""
+    """Open a Files Directory without following links below its configured root."""
     parts = rel.split("/")
     if (
         not rel.endswith(suffix)
@@ -155,7 +155,8 @@ def document_location(
         or any("\\" in part or "\x00" in part for part in parts)
     ):
         raise InstanceError(f"Use a Files relative path ending {suffix}")
-    fd = os.open(Path(root).resolve(), os.O_RDONLY | os.O_DIRECTORY)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open(root, flags | os.O_NOFOLLOW if nofollow_root else flags)
     try:
         for part in parts[:-1]:
             try:
@@ -178,7 +179,7 @@ def instance_location(
         yield location
 
 
-def _read_at(directory: int, filename: str) -> bytes:
+def _read_at(directory: int, filename: str) -> tuple[bytes, os.stat_result]:
     """Read a regular file with a hard byte cap and no followed links."""
     try:
         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -186,26 +187,45 @@ def _read_at(directory: int, filename: str) -> bytes:
         raise InstanceError("File not found", 404) from exc
     except OSError as exc:
         raise InstanceError("Instance path is not a readable regular file") from exc
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
         os.close(fd)
         raise InstanceError("Instance path is not a regular file")
     with os.fdopen(fd, "rb") as source:
         data = source.read(_MAX_WRITE_BYTES + 1)
     if len(data) > _MAX_WRITE_BYTES:
         raise InstanceError("File too large", 413)
-    return data
+    return data, info
+
+
+def read_versioned_instance(
+    root: str | os.PathLike[str], rel: str, *, unlinked_from: Path | None = None
+) -> tuple[CardInstanceResponse, str]:
+    """Read one revision, optionally walking every directory from the install root without links."""
+    if unlinked_from is not None:
+        workspace = Path(root).relative_to(unlinked_from)
+        root, rel = unlinked_from, f"{workspace.as_posix()}/{rel}"
+    with document_location(
+        root, rel, INSTANCE_SUFFIX, nofollow_root=unlinked_from is not None
+    ) as location:
+        data, info = _read_at(*location)
+    if unlinked_from is not None and info.st_nlink != 1:
+        raise InstanceError("Select a saved card without hard links")
+    identity = f"{info.st_dev}:{info.st_ino}:{info.st_nlink}:{info.st_mtime_ns}:"
+    revision = hashlib.sha256(identity.encode())
+    revision.update(data)
+    return decode_instance(data), revision.hexdigest()
 
 
 def read_instance(root: str | os.PathLike[str], rel: str) -> CardInstanceResponse:
     """Read a portable instance from this Profile's Files space."""
-    with instance_location(root, rel) as (directory, filename):
-        return decode_instance(_read_at(directory, filename))
+    return read_versioned_instance(root, rel)[0]
 
 
 def read_document(root: str | os.PathLike[str], rel: str, suffix: str) -> bytes:
     """Read a bounded regular document without following any path links."""
     with document_location(root, rel, suffix) as (directory, filename):
-        return _read_at(directory, filename)
+        return _read_at(directory, filename)[0]
 
 
 def _create_at(directory: int, filename: str, data: bytes) -> None:

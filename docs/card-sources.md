@@ -66,4 +66,6 @@ Gateway exposes the same operation at `POST /api/p/{pid}/card-sources/refresh`, 
 approval at `POST /api/p/{pid}/card-sources/approval`. Acknowledgements contain typed
 `CardSourceUpdated` events. Chat events also publish and persist on that Chat's AG2
 stream; file events use a separate AG2 stream and the same event projection. Neither
-operation invokes a model or creates a Turn. Scheduling remains follow-up #135.
+operation invokes a model or creates a Turn. [Price watches](usage.md#price-watches)
+let you manually check one quote from a saved instance. Check history lives in Tasks,
+not in the authored file. Scheduled refresh remains follow-up #135.

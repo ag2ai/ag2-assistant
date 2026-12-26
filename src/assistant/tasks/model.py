@@ -1,14 +1,9 @@
-"""Task + Run — the two task-subsystem primitives (Cowork-style).
-
-A Task is standing configuration: name + prompt + optional model + schedule +
-paused. A Run is one execution of it; its transcript is an ordinary chat
-stream (``task-run:{run_id}`` in chats.db), so a run is a chat you can open,
-steer while it works, and keep talking to afterwards. Both serialise to plain
-dicts for JSON persistence, mirroring how chats are stored.
-"""
+"""Standing task configuration and the durable outcome of each prompt or watch run."""
 
 from dataclasses import asdict, dataclass, field
 from typing import Literal
+
+from assistant.card_sources.watch import BoundPriceWatch, PriceSample
 
 # What started a run: the scheduler's regular firing, an exhausted one-shot
 # slot, or an explicit "Run now" (UI button / agent tool).
@@ -101,25 +96,34 @@ class Task:
     origin_chat: str | None = None
 
     description: str = ""
+    price_watch: BoundPriceWatch | None = None
 
     next_run_at: str | None = None  # ISO; derived from schedule (None: manual/paused)
     created_at: str = ""
     updated_at: str = ""
 
+    def watch_rule(self) -> dict | None:
+        return self.price_watch.rule.model_dump() if self.price_watch else None
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        data["price_watch"] = self.watch_rule()
+        data["watch_revision"] = self.price_watch.revision if self.price_watch else ""
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Task":
-        # ignore unknown keys so the store survives schema growth (and old records)
         known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
+        if data.get("price_watch") is not None:
+            known["price_watch"] = BoundPriceWatch(
+                rule=data["price_watch"], revision=data["watch_revision"]
+            )
         return cls(**known)
 
 
 @dataclass
 class Run:
-    """One execution of a Task. The transcript lives on the run's chat stream;
-    this record is just durable metadata for listing and cross-run context."""
+    """One execution of a Task. Only prompt runs have a transcript on a chat stream."""
 
     id: str
     task_id: str
@@ -129,6 +133,7 @@ class Run:
     ended_at: str | None = None
     summary: str = ""  # one-line outcome (cheap-model distilled)
     error: str | None = None
+    price_sample: PriceSample | None = None
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
 
@@ -136,10 +141,17 @@ class Run:
     def stream_id(self) -> str:
         return f"task-run:{self.id}"
 
+    def sample_data(self) -> dict | None:
+        return self.price_sample.model_dump() if self.price_sample else None
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        data["price_sample"] = self.sample_data()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Run":
         known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
+        if data.get("price_sample") is not None:
+            known["price_sample"] = PriceSample.model_validate(data["price_sample"])
         return cls(**known)

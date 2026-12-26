@@ -1,5 +1,6 @@
 """Profile-scoped refresh and explicit approval of retained source code."""
 
+from collections.abc import Awaitable
 from typing import Literal
 
 from fastapi import APIRouter, Depends
@@ -7,8 +8,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from assistant.card_instances import InstanceError
+from assistant.events import CardSourceUpdated
 from assistant.gateway.profile_manager import ProfileRuntime
 from assistant.gateway.schemas.card_source import CardSourceResponse
+from assistant.gateway.wire import to_wire
 
 
 class SourceTarget(BaseModel):
@@ -29,39 +32,28 @@ class SourceRefresh(SourceTarget):
     trigger: Literal["manual", "shown", "interval"] = "manual"
 
 
-def build_profile_router(get_runtime, *, tools=None, executor=None) -> APIRouter:
-    r = APIRouter()
+async def _source_response(operation: Awaitable[CardSourceUpdated]):
+    try:
+        event = await operation
+        return {"status": event.status, "events": [to_wire(event)]}
+    except (InstanceError, OSError, ValueError) as exc:
+        return JSONResponse(
+            {"error": str(exc)},
+            status_code=exc.status if isinstance(exc, InstanceError) else 400,
+        )
 
-    def service(runtime):
-        sources = runtime.require_gateway().card_sources
-        if tools is not None:
-            sources.tools = {
-                name: runner
-                for name, runner in tools.items()
-                if name in {"get_weather", "get_quotes"}
-            }
-        if executor is not None:
-            sources.executor = executor
-        return sources
+
+def build_profile_router(get_runtime) -> APIRouter:
+    r = APIRouter()
 
     @r.post("/card-sources/refresh", response_model=CardSourceResponse)
     async def refresh(req: SourceRefresh, runtime: ProfileRuntime = Depends(get_runtime)):
-        try:
-            return await service(runtime).refresh(**req.model_dump())
-        except (InstanceError, OSError, ValueError) as exc:
-            return JSONResponse(
-                {"error": str(exc)},
-                status_code=exc.status if isinstance(exc, InstanceError) else 400,
-            )
+        sources = runtime.require_gateway().card_sources
+        return await _source_response(sources.refresh(**req.model_dump()))
 
     @r.post("/card-sources/approval", response_model=CardSourceResponse)
     async def approve(req: SourceApproval, runtime: ProfileRuntime = Depends(get_runtime)):
-        try:
-            return await service(runtime).approve(**req.model_dump())
-        except (InstanceError, OSError, ValueError) as exc:
-            return JSONResponse(
-                {"error": str(exc)},
-                status_code=exc.status if isinstance(exc, InstanceError) else 400,
-            )
+        sources = runtime.require_gateway().card_sources
+        return await _source_response(sources.approve(**req.model_dump()))
 
     return r

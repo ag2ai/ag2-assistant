@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from assistant.gateway.app import create_app
 from assistant.profiles import ProfileRegistry
 from tests.support.apps import api, make_manager
-from tests.support.cards import replay, send
+from tests.support.cards import link_workspace, replay, send
 from tests.support.fakes import ScriptedModels
 
 
@@ -72,6 +72,15 @@ def view(client, pid, path="morning.screen.yaml"):
     response = client.get(api(pid, "/screens/view"), params={"path": path})
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def test_screen_and_referenced_card_still_load_under_linked_workspace_root(paths):
+    pid = ProfileRegistry(paths).create_profile("Screens", "#109e91").id
+    with TestClient(create_app(make_manager(paths, persist=True))) as client:
+        upload(client, pid, "reading.card-instance.yaml", instance())
+        upload(client, pid, "morning.screen.yaml", screen())
+        link_workspace(paths, pid)
+        assert view(client, pid)["title"] == "Morning"
 
 
 def test_screen_rename_preserves_references_and_survives_restart(paths):

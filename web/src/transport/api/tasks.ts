@@ -1,5 +1,4 @@
-// Tasks: config CRUD plus the durable inquiries a run can block on (app.py
-// 2274-2414). Runs are chats on the stream task-run:{id}.
+// Tasks: config CRUD, manual checks and the inquiries a prompt run can block on.
 import { api as P } from '../../lib/profile.ts'
 import { del, get, patch, post } from '../http.ts'
 import {
@@ -7,21 +6,19 @@ import {
   InquiryList,
   NewTaskEnvelope,
   Ok,
+  type PriceWatch,
+  PriceWatchSources,
   RunDetailEnvelope,
   TaskEnvelope,
   TaskList,
   TaskRules,
 } from '../../schemas/index.ts'
 
-// TaskCreate in app.py — an empty name auto-generates one from the prompt.
-export type TaskDraft = {
-  name?: string
-  prompt: string
-  model?: string | null
-  schedule?: Record<string, unknown> | null
-  description?: string
-  recall_depth?: number
-}
+export type WatchDraft = { price_watch: PriceWatch; watch_revision: string }
+export type TaskDraft = { name?: string; description?: string } & (
+  | (WatchDraft & { prompt?: never; model?: never; schedule?: never; recall_depth?: never })
+  | { price_watch?: never; prompt: string; model?: string | null; schedule?: Record<string, unknown> | null; recall_depth?: number }
+)
 
 // TaskPatch — absent means unchanged; model '' clears back to the profile default.
 export type TaskPatchBody = {
@@ -37,6 +34,9 @@ export type TaskPatchBody = {
 
 export const tasksApi = {
   tasks: () => get(P('/tasks'), TaskList).then((d) => d.tasks),
+
+  priceWatchSources: (path: string) =>
+    get(P('/tasks/price-watch/sources?path=' + encodeURIComponent(path)), PriceWatchSources),
 
   // 422 with {error} on a bad schedule/model.
   createTask: (body: TaskDraft) => post(P('/tasks'), body, NewTaskEnvelope).then((d) => d.task),

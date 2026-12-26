@@ -1,12 +1,9 @@
 <script lang="ts">
-  // The task's page: a Cowork-style read-only view (name / description / status /
-  // instructions / model / working folders / schedule / approvals) + its run history,
-  // that edits ITSELF inline (ADR 0014). The pencil flips the whole page into a form;
-  // Save commits every field — including folder Grants — atomically; Cancel discards
-  // all. `/t/new` is the same page opened directly in edit state (single column), where
-  // Save POSTs instead of PATCHes. No modal. Each run opens as a chat thread at /r/{id}.
+  // Inline Task editor (ADR 0014). Save creates a new task or patches the current one.
+  // Only prompt runs open as chat threads; price checks stay in History.
   import { onMount } from 'svelte'
   import { api } from '../../transport/api/index.ts'
+  import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
   import { profiles, tasks, pendingTaskEdit, SETTINGS_PAGE } from '../../store.ts'
   import { getActiveProfileId } from '../../lib/profile.ts'
@@ -14,7 +11,7 @@
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
   import { TYPE_LABEL } from '../../lib/providerLabels.ts'
   import { folderGrantDiff, scheduleValue, taskEditPatch } from '../../lib/taskEdit.ts'
-  import type { FolderGrantIntent, FolderGrantState, GrantOp, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
+  import type { FolderGrantIntent, FolderGrantState, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
   import { errText } from '../../lib/errors.ts'
   import { ApiError } from '../../transport/http.ts'
   import { FolderConflict, type Folder, type FsRoots, type GrantMode, type RunStatus, type Task, type TaskWithRuns } from '../../schemas/index.ts'
@@ -23,9 +20,10 @@
   import { MARK_SIZE } from '../ModelSwitcherView.svelte'
   import AppBar from '../AppBar.svelte'
   import AccessSwitch from '../AccessSwitch.svelte'
-import WriteSwitch from '../WriteSwitch.svelte'
+  import WriteSwitch from '../WriteSwitch.svelte'
   import FolderPicker from '../FolderPicker.svelte'
   import ScheduleField from './ScheduleField.svelte'
+  import PriceWatchFields from './PriceWatchFields.svelte'
   import RecallField from './RecallField.svelte'
   import { fmtStamp, fmtNextIn } from '../../lib/time.ts'
 
@@ -51,6 +49,8 @@ import WriteSwitch from '../WriteSwitch.svelte'
   let ename = $state('')
   let edesc = $state('')
   let eprompt = $state('')
+  let createWatch = $state(false)
+  let watchDraft = $state<WatchDraft | null>(null)
   let emodel = $state<string | null>(null)
   let eschedule = $state<ScheduleValue>({ kind: 'manual', at: null, cron: null })
   let erecall = $state(0)
@@ -65,6 +65,17 @@ import WriteSwitch from '../WriteSwitch.svelte'
   // directly (not just the `editing` flag), so the very first render can't fall into
   // the read-only branch and dereference the still-null `task` before load() runs.
   const inEdit = $derived(editing || isNew)
+  const watching = $derived(isNew ? createWatch : !!task?.price_watch)
+  const newDraft = $derived.by((): TaskDraft | null => {
+    if (!isNew) return null
+    const meta = { name: ename.trim(), description: edesc.trim() }
+    if (createWatch) return watchDraft && { ...meta, ...watchDraft }
+    const prompt = eprompt.trim()
+    return prompt ? { ...meta, prompt, model: emodel ?? '', schedule: eschedule, recall_depth: erecall } : null
+  })
+  const canSave = $derived(isNew ? !!newDraft : watching || !!eprompt.trim())
+  let checkId = $state('')
+  const checking = $derived(watching && !!checkId && task?.runs.some((run) => run.id === checkId && run.status === 'running'))
 
   // Live Folder snapshot — mirror TaskFolders' effective-access model exactly: a task
   // reaches its own task-scope folders AND the profile folders, with a task-scope grant
@@ -82,7 +93,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
   const activeProfile = $derived($profiles.list.find((p) => p.id === $profiles.activeId))
   const effModelId = $derived(inEdit ? emodel : task?.model)
   const taskModel = $derived($llmConfigs.configs.find((c) => c.id === (effModelId || $llmConfigs.active)))
-  const subtitle = $derived([activeProfile?.name, taskModel?.name].filter(Boolean).join(' • '))
+  const subtitle = $derived([activeProfile?.name, watching ? 'Price watch' : taskModel?.name].filter(Boolean).join(' • '))
   // The Model row's read-only label: the task's chosen config, else "Profile default".
   const modelRowLabel = $derived.by(() => {
     const id = task?.model
@@ -180,6 +191,27 @@ import WriteSwitch from '../WriteSwitch.svelte'
   let _lastId: string | null = ''
   $effect(() => { const id = $route.id; if (id !== _lastId) { _lastId = id; load(id) } })
 
+  async function refreshWatch(id: string) {
+    const seq = ++_loadSeq
+    try {
+      const updated = await api.task(id)
+      if (seq !== _loadSeq || inEdit || id !== $route.id) return
+      task = updated
+      patchTaskInStore(updated)
+    } catch (e) {
+      if (seq !== _loadSeq) return
+      checkId = ''
+      error = errText(e, 'Could not refresh check history.')
+    }
+  }
+
+  $effect(() => {
+    if (!checking || !task || inEdit || task.id !== $route.id) return
+    const id = task.id
+    const timer = setTimeout(() => refreshWatch(id), 750)
+    return () => clearTimeout(timer)
+  })
+
   // Honour a one-shot "open Edit" request from the Drawer's task-row menu: it sets
   // pendingTaskEdit then navigates here, so enter edit state once the matching task
   // has loaded (guarded on id so a stale request can't pop Edit on the wrong task).
@@ -205,7 +237,10 @@ import WriteSwitch from '../WriteSwitch.svelte'
     const cur = task
     if (!cur) return
     const row = $tasks.find((x) => x.id === cur.id)
-    if (row && (row.name !== cur.name || row.paused !== cur.paused)) {
+    if (row && cur.price_watch && !inEdit && !checking && cur.id === $route.id &&
+      (row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
+      void refreshWatch(cur.id)
+    } else if (row && (row.name !== cur.name || row.paused !== cur.paused)) {
       task = { ...cur, name: row.name, paused: row.paused }
     }
   })
@@ -219,6 +254,8 @@ import WriteSwitch from '../WriteSwitch.svelte'
     ename = t?.name || ''
     edesc = t?.description || ''
     eprompt = t?.prompt || ''
+    createWatch = false
+    watchDraft = null
     emodel = t?.model ?? null
     eschedule = t ? scheduleValue($state.snapshot(t.schedule)) : { kind: 'manual', at: null, cron: null }
     erecall = t?.recall_depth ?? 0
@@ -264,7 +301,10 @@ import WriteSwitch from '../WriteSwitch.svelte'
   // Apply the ordered op list from folderGrantDiff against `taskId`, resolving
   // freshly-created folders by path. 409 on create means the path is already a Folder —
   // fall back to the existing snapshot. Mirrors TaskFolders / the old modal's grant glue.
-  async function applyFolderOps(ops: GrantOp[], taskId: string) {
+  async function saveFolders(saved: Task, previous: FolderGrantState[]) {
+    if (saved.price_watch) return
+    const taskId = saved.id
+    const ops = folderGrantDiff(previous, $state.snapshot(efolders))
     const byPath: Record<string, string> = {}
     for (const op of ops) {
       if (op.kind === 'create-folder') {
@@ -293,28 +333,18 @@ import WriteSwitch from '../WriteSwitch.svelte'
   }
 
   async function save() {
-    if (!eprompt.trim() || saving) return
+    if (!canSave || saving) return
     const cur = task
     if (!isNew && !cur) return    // nothing loaded yet, so nothing to PATCH
     saving = true
     error = ''
     try {
-      if (isNew || !cur) {
-        // Create: POST (auto-names from the prompt when name is blank), then mint the
-        // buffered folders against the new id. Folder attach is best-effort — the task
-        // is already saved, so a folder failure must not sink the create.
-        const created = await api.createTask({
-          name: ename.trim(),
-          description: edesc.trim(),
-          prompt: eprompt.trim(),
-          model: emodel ?? '',
-          schedule: $state.snapshot(eschedule),
-          recall_depth: erecall,
-        })
+      if (newDraft) {
+        const created = await api.createTask($state.snapshot(newDraft))
         patchTaskInStore(created)
-        try { await applyFolderOps(folderGrantDiff([], $state.snapshot(efolders)), created.id) } catch { /* task saved */ }
+        try { await saveFolders(created, []) } catch { /* task saved */ }
         go('/t/' + created.id)
-      } else {
+      } else if (cur) {
         // Edit: build a minimal PATCH of changed task fields, then reconcile folders.
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
         const updated = Object.keys(patch).length ? await api.updateTask(cur.id, patch) : cur
@@ -322,7 +352,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
         patchTaskInStore(updated)
         // Task is saved; apply the folder diff. A folder failure surfaces without
         // corrupting the saved task (we stay in edit mode with the error shown).
-        await applyFolderOps(folderGrantDiff(currentFolderState(), $state.snapshot(efolders)), cur.id)
+        await saveFolders(updated, currentFolderState())
         editing = false
       }
     } catch (e) { error = errText(e, 'save failed') }
@@ -332,7 +362,15 @@ import WriteSwitch from '../WriteSwitch.svelte'
   async function runNow() {
     if (running || !task) return
     running = true
-    try { const run = await api.runTask(task.id); go('/r/' + run.id) }
+    const cur = task
+    try {
+      const run = await api.runTask(cur.id)
+      if (!cur.price_watch) go('/r/' + run.id)
+      else if ($route.id === cur.id && !editing) {
+        checkId = run.id
+        await refreshWatch(cur.id)
+      }
+    }
     catch (e) { error = errText(e, 'run failed') } finally { running = false }
   }
 
@@ -391,11 +429,12 @@ import WriteSwitch from '../WriteSwitch.svelte'
       <div class="tphead">
         <div class="tpheadmain">
           {#if inEdit}
-            <input class="tpnameinput" bind:value={ename} placeholder="Name — generated from the prompt if blank" />
+            <input class="tpnameinput" bind:value={ename} placeholder={watching ? 'Watch name (optional)' : 'Name — generated from the prompt if blank'} />
             <input class="tpdescinput" bind:value={edesc} placeholder="Description (optional)" />
           {:else if task}
             <h1>{task.name}</h1>
             {#if task.description}<div class="tpdesc">{task.description}</div>{/if}
+            {#if !watching}
             <div class="tpstatus">
               <label class="tpswitch">
                 <input type="checkbox" checked={!task.paused} disabled={pausing} onchange={togglePause} />
@@ -404,6 +443,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
               <span class="badge" class:paused={task.paused}>{task.paused ? 'Paused' : 'Active'}</span>
               {#if task.next_run_at && !task.paused}<span class="muted">Next run: {fmtNextIn(task.next_run_at)}</span>{/if}
             </div>
+            {/if}
           {/if}
         </div>
         <div class="tpactions">
@@ -411,7 +451,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
             {#if !isNew}
               <button class="open" disabled={saving} onclick={cancel}>Cancel</button>
             {/if}
-            <button class="open primary" disabled={!eprompt.trim() || saving} onclick={save}>
+            <button class="open primary" disabled={!canSave || saving} onclick={save}>
               {saving ? 'Saving…' : 'Save'}
             </button>
           {:else}
@@ -426,8 +466,8 @@ import WriteSwitch from '../WriteSwitch.svelte'
                 </span>
               {/if}
             </span>
-            <button class="open primary" disabled={running} onclick={runNow}>
-              <Icon name="play" size={14} /> {running ? 'Starting…' : 'Run now'}
+            <button class="open primary" disabled={running || checking} onclick={runNow}>
+              <Icon name="play" size={14} /> {checking ? 'Checking…' : running ? 'Starting…' : watching ? 'Check now' : 'Run now'}
             </button>
           {/if}
         </div>
@@ -444,19 +484,43 @@ import WriteSwitch from '../WriteSwitch.svelte'
                 </button>
               {/if}
             </div>
-            {#if !task.runs.length}<div class="none">No runs yet — hit Run now, or wait for the schedule.</div>{/if}
+            {#if !task.runs.length}<div class="none">{watching ? 'Check now to set the baseline.' : 'No runs yet — hit Run now, or wait for the schedule.'}</div>{/if}
             <div class="runslist">
               {#each task.runs as r (r.id)}
+                {#if watching}
+                  <div class="runrow sample">
+                    <span class="runwhen">{fmtStamp(r.ended_at || r.started_at)} · {r.status}</span>
+                    {#if r.summary || r.error}<span>{r.summary || r.error}</span>{/if}
+                  </div>
+                {:else}
                 <button class="runrow" class:unseen={TERMINAL.includes(r.status) && !r.seen} onclick={() => go('/r/' + r.id)}>
                   <span class="statusicon {r.status}"><Icon name={STAT_ICON[r.status] || 'clock'} size={13} /></span>
                   <span class="runwhen">{fmtStamp(r.started_at)}</span>
                   <span class="runsum">{r.summary || r.error || r.status}</span>
                 </button>
+                {/if}
               {/each}
             </div>
           </section>
         {/if}
         <section>
+          {#if isNew}
+            <h2>Task type</h2>
+            <select class="tpinput" aria-label="Task type" bind:value={createWatch}>
+              <option value={false}>Agent task</option>
+              <option value={true}>Price watch</option>
+            </select>
+          {/if}
+          {#if watching}
+            <h2>Price watch</h2>
+            {#if task?.price_watch}
+              {@const saved = task.price_watch}
+              <p class="tpmeta">{saved.symbol} {saved.comparison} {saved.threshold} {saved.currency} · {saved.path} ({saved.source_id})</p>
+            {:else}
+              <PriceWatchFields bind:watchDraft />
+            {/if}
+            <p class="muted">Manual checks only. The first valid price sets the baseline. No model or alerts.</p>
+          {:else}
           <h2>Instructions</h2>
           {#if inEdit}
             <textarea class="tpinput tpprompt-input" rows="6" bind:value={eprompt}
@@ -622,6 +686,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
               <p class="muted">Approvals you grant during a run appear here.</p>
             {/if}
           {/if}
+          {/if}
         </section>
       </div>
     {:else if !isNew}
@@ -733,7 +798,8 @@ import WriteSwitch from '../WriteSwitch.svelte'
     padding: 9px 12px; cursor: pointer; font: inherit;
     transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
   }
-  .runrow:hover { background: var(--code); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .runrow.sample { cursor: auto; flex-wrap: wrap; overflow-wrap: anywhere; font-size: 13px; box-sizing: border-box; }
+  button.runrow:hover { background: var(--code); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
   .runrow:focus-visible { outline: none; box-shadow: var(--focus-ring); }
   .runrow.unseen { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .runrow.unseen .runsum { color: var(--ink); font-weight: var(--fw-semibold); }

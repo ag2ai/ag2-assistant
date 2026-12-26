@@ -56,6 +56,15 @@ class CardSource(SourceDefinition):
     path: str = ""
     secrets: dict[str, str] = Field(default_factory=dict)
 
+    @property
+    def result_schema(self) -> dict:
+        return {
+            "type": "object",
+            "properties": self.fields,
+            "required": self.required,
+            "additionalProperties": False,
+        }
+
     @model_validator(mode="after")
     def target(self):
         if self.path and (not self.path.startswith("/_cards/") or self.path.count("/") != 2):
@@ -66,14 +75,8 @@ class CardSource(SourceDefinition):
             raise ValueError("Required source fields must be declared")
         if set(self.secrets) - set(self.secret_names):
             raise ValueError("Secret bindings must be declared by the source")
-        contract = {
-            "type": "object",
-            "properties": self.fields,
-            "required": self.required,
-            "additionalProperties": False,
-        }
         try:
-            Draft202012Validator.check_schema(contract)
+            Draft202012Validator.check_schema(self.result_schema)
         except SchemaError as exc:
             raise ValueError(f"Invalid source field contract: {exc.message}") from exc
         pending: list[Any] = [self.fields]
@@ -90,6 +93,17 @@ class CardSource(SourceDefinition):
                 pending.extend(value)
         bind_arguments(self.args, self.parameters)
         return self
+
+    def target_data(self, data: dict, *, create: bool = False) -> dict:
+        """Locate the root or nested Card that owns the source fields."""
+        target = data
+        if self.path:
+            for part in self.path.lstrip("/").split("/"):
+                name = part.replace("~1", "/").replace("~0", "~")
+                target = target.setdefault(name, {}) if create else target.get(name, {})
+                if not isinstance(target, dict):
+                    raise ValueError("Source data target is not an object")
+        return target
 
     @property
     def code_version(self) -> str:

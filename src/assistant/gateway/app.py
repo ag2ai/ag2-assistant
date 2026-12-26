@@ -142,6 +142,7 @@ from assistant.gateway.routes import (
     system,
     task,
 )
+from assistant.gateway.routes.common import with_card_sources
 from assistant.gateway.routes.deps import GatewayDeps
 from assistant.gateway.schemas import ERROR_RESPONSES
 from assistant.gateway.wire import as_drawn, to_wire
@@ -460,12 +461,11 @@ def create_app(
     p.include_router(card.build_profile_router(deps, get_runtime))
     p.include_router(card_instance.build_profile_router(deps, get_runtime))
     p.include_router(screen.build_profile_router(get_runtime))
-    p.include_router(
-        card_source.build_profile_router(
-            get_runtime, tools=card_source_tools, executor=card_source_executor
-        )
+    source_runtime = with_card_sources(
+        get_runtime, tools=card_source_tools, executor=card_source_executor
     )
-    p.include_router(task.build_profile_router(deps, get_runtime))
+    p.include_router(card_source.build_profile_router(source_runtime))
+    p.include_router(task.build_profile_router(deps, source_runtime))
     p.include_router(permission.build_profile_router(deps, get_runtime))
 
     # The profile's own Skills slice — Suppression of shared skills, own-skill state,

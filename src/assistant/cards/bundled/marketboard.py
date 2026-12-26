@@ -1,9 +1,9 @@
 """MarketBoard's global equity, index and crypto quotes from Yahoo Finance."""
 
-import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from decimal import Decimal
 from urllib.parse import quote as urlquote
 
 import httpx
@@ -12,9 +12,10 @@ _CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=1d&inter
 _SEARCH = "https://query1.finance.yahoo.com/v1/finance/search?q={q}&quotesCount=1&newsCount=0"
 _UA = {"User-Agent": "Mozilla/5.0"}  # Yahoo serves JSON to browser-like UAs
 _MAX_SYMBOLS = 10
+_MAX_SPARK_POINTS = 16
 
 
-def normalize_spark(closes, n: int = 16) -> list[int]:
+def normalize_spark(closes, n: int = _MAX_SPARK_POINTS) -> list[int]:
     """Downsample intraday closes to at most n points normalized to 0..100."""
     pts = [c for c in (closes or []) if c is not None]
     if len(pts) < 2:
@@ -101,12 +102,27 @@ def build_board(results: list[tuple[dict, list]], title: str = "") -> dict:
     return board
 
 
+class RoundedQuoteValue(float):
+    """A displayable value that cannot be recorded as an exact Price Watch sample."""
+
+
+def quote_float(text: str) -> float:
+    """Flag lost decimal precision without rejecting a whole board for an unrelated field."""
+    value = float(text)
+    original = Decimal(text)
+    if value == 0 and original:
+        raise ValueError("Quote value is too small to represent")
+    if original != Decimal(str(value)):
+        return RoundedQuoteValue(value)
+    return value
+
+
 def _chart(client, symbol: str):
     """Fetch one symbol's chart → (meta, closes), or None on miss."""
     try:
         r = client.get(_CHART.format(sym=urlquote(symbol.strip())), headers=_UA, timeout=15.0)
         r.raise_for_status()
-        result = (r.json().get("chart") or {}).get("result") or []
+        result = (r.json(parse_float=quote_float).get("chart") or {}).get("result") or []
         if not result:
             return None
         meta = result[0].get("meta") or {}
@@ -141,9 +157,51 @@ def _fetch_one(client, item: str):
     return hit
 
 
-def fetch_quotes(symbols: str, title: str = "", *, client: httpx.Client | None = None) -> str:
-    """Fetch MarketBoard fields as JSON, preserving the requested symbol order."""
-    wanted = [s.strip() for s in str(symbols).split(",") if s.strip()][:_MAX_SYMBOLS]
+class ResultArray(list):
+    """The longest provider result and the minimum number of items when present."""
+
+    def __init__(self, items: list, *, minimum: int):
+        super().__init__(items)
+        self.minimum = minimum
+
+
+def quote_result_shape(tickers: list[str], title: str, *, required: set[str] | None = None) -> dict:
+    """Describe a full board or one with only the required optional quote fields."""
+    row: dict = {
+        "name": str,
+        "price": float,
+        "change": float,
+        "changePercent": float,
+        "currency": str,
+        "exchange": str,
+    }
+    if required is None or required & {"dayLow", "dayHigh"}:
+        row.update(dayLow=float, dayHigh=float)
+    if required is None or "spark" in required:
+        row["spark"] = ResultArray([int] * _MAX_SPARK_POINTS, minimum=2)
+    board: dict = {
+        "title": title or "Markets",
+        "source": "Yahoo Finance",
+        "currency": str,
+        "asOf": str,
+    }
+    if required is None or "state" in required:
+        row["state"] = str
+        board["status"] = str
+    board["quotes"] = [{"symbol": ticker, **row} for ticker in tickers]
+    return board
+
+
+def requested_symbols(symbols: str) -> list[str]:
+    """The configured symbols this provider will actually request, in order."""
+    return [s.strip() for s in symbols.split(",") if s.strip()][:_MAX_SYMBOLS]
+
+
+def fetch_quotes(
+    symbols: str, title: str = "", *, client: httpx.Client | None = None
+) -> dict | str:
+    """Return MarketBoard fields in request order with quote precision intact, or an error."""
+    wanted = requested_symbols(symbols)
     if not wanted:
         return "No symbols requested."
 
@@ -163,4 +221,4 @@ def fetch_quotes(symbols: str, title: str = "", *, client: httpx.Client | None =
     if not results:
         return f"No market data found for: {symbols}."
 
-    return json.dumps(build_board(results, title), ensure_ascii=False)
+    return build_board(results, title)
