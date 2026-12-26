@@ -194,7 +194,7 @@ def quote_result_shape(tickers: list[str], title: str, *, required: set[str] | N
 
 def requested_symbols(symbols: str) -> list[str]:
     """The configured symbols this provider will actually request, in order."""
-    return [s.strip() for s in str(symbols).split(",") if s.strip()][:_MAX_SYMBOLS]
+    return [s.strip() for s in symbols.split(",") if s.strip()][:_MAX_SYMBOLS]
 
 
 def fetch_quotes(
