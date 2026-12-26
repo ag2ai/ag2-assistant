@@ -141,6 +141,36 @@ def _fetch_one(client, item: str):
     return hit
 
 
+def example_board(tickers: dict[str, dict], title: str, saved: dict) -> dict:
+    """Probe the full provider output shape using saved board and quote values when available."""
+    meta = {
+        "currency": "USD",
+        "exchangeName": "Nasdaq",
+        "regularMarketPrice": 123.45,
+        "chartPreviousClose": 120,
+        "regularMarketDayLow": 119.5,
+        "regularMarketDayHigh": 124.5,
+        "regularMarketTime": 1500,
+        "currentTradingPeriod": {"regular": {"start": 1000, "end": 2000}},
+    }
+    results = [({**meta, "symbol": symbol}, [120, 123.45]) for symbol in tickers]
+    board = build_board(results, title)
+    for key in ("currency", "status", "asOf"):
+        if isinstance(saved.get(key), str):
+            board[key] = saved[key]
+    # A partial response still supplies example values for the same source's other symbols.
+    sample = next((row for row in tickers.values() if row), {})
+    for quote in board["quotes"]:
+        row = tickers[quote["symbol"]] or sample
+        for key, example in quote.items():
+            if key == "symbol":
+                continue
+            value = row.get(key)
+            if type(value) is type(example) or (isinstance(example, float) and type(value) is int):
+                quote[key] = value
+    return board
+
+
 def requested_symbols(symbols: str) -> list[str]:
     """The configured symbols this provider will actually request, in order."""
     return [s.strip() for s in str(symbols).split(",") if s.strip()][:_MAX_SYMBOLS]

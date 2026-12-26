@@ -91,6 +91,17 @@ class CardSource(SourceDefinition):
         bind_arguments(self.args, self.parameters)
         return self
 
+    def target_data(self, data: dict, *, create: bool = False) -> dict:
+        """Locate the root or nested Card that owns the source fields."""
+        target = data
+        if self.path:
+            for part in self.path.lstrip("/").split("/"):
+                name = part.replace("~1", "/").replace("~0", "~")
+                target = target.setdefault(name, {}) if create else target.get(name, {})
+                if not isinstance(target, dict):
+                    raise ValueError("Source data target is not an object")
+        return target
+
     @property
     def code_version(self) -> str:
         return hashlib.sha256(

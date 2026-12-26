@@ -9,9 +9,14 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from assistant.card_sources.watch import PriceSample, PriceWatch
+from assistant.card_sources.watch import PriceWatch
 
 RunStatusOut = Literal["running", "needs_input", "completed", "failed", "cancelled"]
+
+
+class PriceSampleOut(BaseModel):
+    price: int | float
+    matched: bool
 
 
 class RunOut(BaseModel):
@@ -31,7 +36,7 @@ class RunOut(BaseModel):
     summary: str | None
     error: str
     seen: bool
-    price_sample: PriceSample | None = None
+    price_sample: PriceSampleOut | None = None
 
 
 class ScheduleOut(BaseModel):

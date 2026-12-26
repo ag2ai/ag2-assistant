@@ -11,7 +11,7 @@ from weakref import WeakValueDictionary
 from ag2 import Agent
 
 from assistant.activity import Activity, iso_utc
-from assistant.card_sources.watch import PriceWatch
+from assistant.card_sources.watch import BoundPriceWatch, PriceWatch
 from assistant.config import Config, load_config
 from assistant.connections import ConnectionStore
 from assistant.hitl import NullAsker
@@ -33,6 +33,7 @@ from assistant.tasks.summary import default_summarizer, suggest_task_meta, summa
 
 if TYPE_CHECKING:
     # Annotation-only imports: the runtime ones are lazy, inside the methods that use them.
+    from assistant.card_sources.service import CardSources
     from assistant.gateway.core import Gateway
     from assistant.hitl import InquiryStore
     from assistant.scheduler_lock import SchedulerLock
@@ -167,7 +168,7 @@ def _run_view(r: Run) -> dict:
         "summary": r.summary,
         "error": r.error or "",
         "seen": r.seen_at is not None,
-        "price_sample": r.price_sample,
+        "price_sample": r.sample_data(),
     }
 
 
@@ -181,7 +182,7 @@ def _task_row(
         "id": t.id,
         "name": t.name,
         "prompt": t.prompt,
-        "price_watch": t.price_watch,
+        "price_watch": t.watch_rule(),
         "model": t.model,
         "description": t.description,
         "schedule": t.schedule,
@@ -279,6 +280,11 @@ class TaskService:
         if self._store is None:
             raise RuntimeError("task service is not started")
         return self._store
+
+    def _require_card_sources(self) -> "CardSources":
+        if self._gateway is None:
+            raise ValueError("Card sources are unavailable")
+        return self._gateway.card_sources
 
     def _require_inquiries(self) -> "InquiryStore":
         """The inquiry store, which exists once ``start()`` has run."""
@@ -487,15 +493,13 @@ class TaskService:
         _validate_recall(recall_depth)
         name = (name or "").strip()
         description = (description or "").strip()
-        revision = ""
+        bound_watch = None
         if price_watch is not None:
             if schedule["kind"] != ScheduleKind.MANUAL:
                 raise ValueError("Price watches support manual checks only")
             if prompt or model or recall_depth:
                 raise ValueError("A price watch cannot run a prompt, model or recall earlier runs")
-            if self._gateway is None:
-                raise ValueError("Card sources are unavailable")
-            revision = price_watch.bind(self._gateway.card_sources, selected_revision)
+            bound_watch = price_watch.bind(self._require_card_sources(), selected_revision)
             name = name or f"Watch {price_watch.label}"
         if not name:
             gen_name, gen_desc = await suggest_task_meta(
@@ -512,8 +516,7 @@ class TaskService:
             origin_chat=origin_chat,
             description=description,
             recall_depth=recall_depth,
-            price_watch=price_watch.model_dump() if price_watch else None,
-            watch_revision=revision,
+            price_watch=bound_watch,
         )
         await self.refresh_scheduled()
         return _task_row(task, None, 0, False, local_timed_tasks=self.local_timed_tasks)
@@ -527,11 +530,8 @@ class TaskService:
         if current is None:
             return None
         schedule = patch.get("schedule", current.schedule)
-        if current.price_watch is not None:
-            if {"prompt", "model", "recall_depth"} & patch.keys():
-                raise ValueError("Price watches do not use prompts, models or recall")
-            if schedule["kind"] != ScheduleKind.MANUAL:
-                raise ValueError("Price watches support manual checks only")
+        if current.price_watch is not None and patch.keys() - {"name", "description", "starred"}:
+            raise ValueError("Only the name, description and star can change on a price watch")
         if not self.local_timed_tasks:
             if schedule["kind"] != ScheduleKind.MANUAL and (
                 "schedule" in patch
@@ -577,13 +577,28 @@ class TaskService:
         await self.refresh_scheduled()
         return True
 
+    async def _run_history(self, task_id: str | None = None) -> list[Run]:
+        """Label each watch's first completed observation from the durable history."""
+        runs = await self._require_store().list_runs(task_id)
+        first: dict[str, tuple[datetime, Run]] = {}
+        for run in runs:
+            if run.price_sample is None or (ended := parse_dt(run.ended_at)) is None:
+                continue
+            run.summary = run.summary.removeprefix("Baseline: ")
+            earliest, baseline = first.setdefault(run.task_id, (ended, run))
+            if (ended, run.id) < (earliest, baseline.id):
+                first[run.task_id] = (ended, run)
+        for _, run in first.values():
+            run.summary = "Baseline: " + run.summary
+        return runs
+
     async def list_tasks(self) -> list[dict]:
         """Task rows for the drawer: needs-input first, then newest."""
         tasks = await self._require_store().list_tasks()
         latest: dict[str, Run] = {}
         unread: dict[str, int] = {}
         needs: set[str] = set()
-        for r in await self._require_store().list_runs():  # newest first
+        for r in await self._run_history():  # newest first
             latest.setdefault(r.task_id, r)
             if r.status in RunStatus.TERMINAL and r.seen_at is None:
                 unread[r.task_id] = unread.get(r.task_id, 0) + 1
@@ -606,7 +621,7 @@ class TaskService:
         t = await self._require_store().get_task(task_id)
         if t is None:
             return None
-        runs = await self._require_store().list_runs(task_id)
+        runs = await self._run_history(task_id)
         unread = sum(1 for r in runs if r.status in RunStatus.TERMINAL and r.seen_at is None)
         needs = any(r.status == RunStatus.NEEDS_INPUT for r in runs)
         row = _task_row(
@@ -619,6 +634,9 @@ class TaskService:
         r = await self._require_store().get_run(run_id)
         if r is None:
             return None
+        if r.price_sample is not None:
+            history = await self._run_history(r.task_id)
+            r = next((run for run in history if run.id == run_id), r)
         t = await self._require_store().get_task(r.task_id)
         view = _run_view(r)
         view["task_name"] = t.name if t else ""
@@ -722,7 +740,7 @@ class TaskService:
             if task.price_watch is not None:
                 lock = self._watch_locks.setdefault(task.id, asyncio.Lock())
                 async with lock, self._sem:
-                    await self._check_watch(run_id, task)
+                    await self._check_watch(run_id, task.price_watch)
             else:
                 async with self._sem:
                     await self._turn(run_id)
@@ -733,27 +751,21 @@ class TaskService:
             )
             raise
 
-    async def _check_watch(self, run_id: str, task: Task) -> None:
-        """The newest successful Run is the durable baseline, independent of read status."""
+    async def _check_watch(self, run_id: str, watch: BoundPriceWatch) -> None:
+        """Record a fresh price or a visible failure without starting a Turn."""
         try:
-            if self._gateway is None:
-                raise ValueError("Card sources are unavailable")
-            watch = PriceWatch.model_validate(task.price_watch)
-            prior = await self._require_store().list_runs(task.id)
-            sample = await watch.check(self._gateway.card_sources, task.watch_revision)
+            sample = await watch.check(self._require_card_sources())
         except Exception as exc:
             await self._finish(
                 run_id, RunStatus.FAILED, error=_failure_text(exc), seen_at=now_iso()
             )
             return
-        summary = f"{watch.symbol}: {sample.price} {watch.currency}"
-        if not any(r.price_sample is not None for r in prior):
-            summary = "Baseline: " + summary
+        summary = f"{watch.rule.symbol}: {sample.price} {watch.rule.currency}"
         await self._finish(
             run_id,
             RunStatus.COMPLETED,
             summary=summary,
-            price_sample=sample.model_dump(),
+            price_sample=sample,
             seen_at=now_iso(),
         )
 

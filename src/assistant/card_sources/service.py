@@ -25,6 +25,7 @@ from assistant.card_sources.schema import (
     MAX_OUTPUT,
     SOURCE_KEY,
     TIMEOUT,
+    CardSource,
     bind_arguments,
     sources_from,
 )
@@ -55,7 +56,7 @@ class CardSources:
         self.pending: dict[tuple, asyncio.Task] = {}
         self.overlays: dict[str, tuple[str, dict]] = {}
         self.file_stream = MemoryStream()
-        self.automatic_results: dict[tuple, tuple[float, dict]] = {}
+        self.automatic_results: dict[tuple, tuple[float, CardSourceUpdated]] = {}
 
     def _consent_path(self) -> Path:
         return self.config().data_dir / "card-source-consent.json"
@@ -88,10 +89,16 @@ class CardSources:
         projected.approval_required = self.requires_approval(source) if source else True
         return projected
 
-    def saved_target(self, path: str, *, single_link: bool = False):
-        envelope, revision = read_versioned_instance(
-            self.config().workspace_dir, path, single_link=single_link
-        )
+    def watch_target(self, path: str):
+        """The authored instance, without any transient source overlays or path links."""
+        config = self.config()
+        return read_versioned_instance(config.workspace_dir, path, unlinked_from=config.root_dir)
+
+    def saved_target(self, path: str, *, for_watch: bool = False):
+        if for_watch:
+            envelope, revision = self.watch_target(path)
+        else:
+            envelope, revision = read_versioned_instance(self.config().workspace_dir, path)
         cached = self.overlays.get(path)
         if cached and cached[0] == revision:
             envelope.message.data = copy.deepcopy(cached[1])
@@ -100,11 +107,13 @@ class CardSources:
     def file_instance(self, path: str):
         return self.saved_target(path)[0]
 
-    async def _target(self, *, path="", chat_id="", surface_id="") -> tuple[dict, str, str]:
+    async def _target(
+        self, *, path="", chat_id="", surface_id="", for_watch=False
+    ) -> tuple[dict, str, str]:
         if bool(path) == bool(chat_id and surface_id) or (path and (chat_id or surface_id)):
             raise InstanceError("Select one file or Chat surface")
         if path:
-            envelope, revision = self.saved_target(path)
+            envelope, revision = self.saved_target(path, for_watch=for_watch)
             return envelope.message.data, revision, envelope.message.surface_id
         if not any(row["chat_id"] == chat_id for row in await self.gateway.list_chats()):
             raise InstanceError("Chat not found", 404)
@@ -132,7 +141,7 @@ class CardSources:
         revision = hashlib.sha256(json.dumps(authored, sort_keys=True).encode()).hexdigest()
         return data, revision, surface_id
 
-    async def _publish(self, event, chat_id, emit) -> dict:
+    async def _publish(self, event, chat_id, emit) -> CardSourceUpdated:
         event = self.with_approval(event)
         if chat_id and any(row["chat_id"] == chat_id for row in await self.gateway.list_chats()):
             await emit(chat_id, event)
@@ -141,12 +150,15 @@ class CardSources:
                 await self.file_stream.send(event, ConversationContext(stream=self.file_stream))
             finally:
                 await self.file_stream.history.replace(())
-        return {
-            "status": event.status,
-            "events": [
-                {"type": f"assistant.events.{type(event).__name__}", "data": event.to_dict()}
-            ],
-        }
+        return event
+
+    async def refresh_saved(self, source_id: str, path: str, revision: str) -> dict:
+        """Return only the refreshed source's data from the pinned saved instance."""
+        event = await self.refresh(source_id, path=path, expected_revision=revision)
+        if event.status != "updated":
+            raise ValueError(event.error or "Source refresh failed")
+        source = sources_from(event.data)[source_id]
+        return source.target_data(event.data)
 
     async def refresh(
         self,
@@ -155,7 +167,9 @@ class CardSources:
         trigger: str = "manual",
         expected_revision: str | None = None,
         **target,
-    ) -> dict:
+    ) -> CardSourceUpdated:
+        if expected_revision is not None:
+            target["for_watch"] = True
         data, revision, surface = await self._target(**target)
         source = sources_from(data).get(source_id)
         if source is None:
@@ -170,12 +184,12 @@ class CardSources:
             and cached
             and time.monotonic() - cached[0] < source.interval_seconds
         ):
-            result = copy.deepcopy(cached[1])
-            for event in result["events"]:
-                event["data"]["data"] = data
-                event["data"]["approval_required"] = self.requires_approval(source)
-            return result
-        if key not in self.pending:
+            event = copy.copy(cached[1])
+            event.data = data
+            event.approval_required = self.requires_approval(source)
+            return event
+        joined = key in self.pending
+        if not joined:
             self.pending[key] = asyncio.create_task(
                 self._refresh(source_id, source, data, revision, surface, target)
             )
@@ -183,7 +197,12 @@ class CardSources:
         task = self.pending[key]
         try:
             result = await asyncio.shield(task)
-            if result["status"] != "discarded":
+            # A joined file refresh may have used the ordinary Files link policy.
+            if joined and expected_revision is not None and result.status == "updated":
+                _, current = self.watch_target(target["path"])
+                if current != expected_revision:
+                    raise InstanceError("Instance changed while refreshing", 409)
+            if result.status != "discarded":
                 if len(self.automatic_results) >= 128:
                     self.automatic_results.pop(next(iter(self.automatic_results)))
                 self.automatic_results[key] = (time.monotonic(), copy.deepcopy(result))
@@ -333,16 +352,10 @@ class CardSources:
         self.pending.clear()
 
 
-def apply_result(data, source, values):
+def apply_result(data, source: CardSource, values):
     """Replace source-owned fields while retaining other sources and authored values."""
     updated = copy.deepcopy(data)
-    target = updated
-    if source.path:
-        for part in source.path.lstrip("/").split("/"):
-            name = part.replace("~1", "/").replace("~0", "~")
-            target = target.setdefault(name, {})
-            if not isinstance(target, dict):
-                raise InstanceError("Source data target is not an object")
+    target = source.target_data(updated, create=True)
     for name in source.fields:
         target.pop(name, None)
     target.update(values)

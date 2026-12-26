@@ -46,9 +46,9 @@ export const PriceWatchSources = z.object({
 })
 
 export const PriceWatch = z.object({
-  path: z.string().min(1).max(1024),
+  path: z.string().min(1).max(4096),
   source_id: z.string().min(1).max(200).optional(),
-  symbol: z.string().regex(/^[A-Za-z0-9.^=_-]{1,40}$/),
+  symbol: z.string().regex(/^[^\s,\x00-\x1f\x7f]{1,40}$/u),
   currency: z.string().regex(/^[A-Za-z]{3}$/),
   comparison: z.enum(['<', '<=', '==', '>=', '>']),
   threshold: z.number(),

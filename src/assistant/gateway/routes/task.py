@@ -1,7 +1,10 @@
 """Tasks, their runs and the durable HITL inquiries a prompt run can block on.
 Task permissions live in routes/permission.py alongside their schema contract."""
 
-from fastapi import APIRouter, Depends
+import json
+from decimal import Decimal, InvalidOperation
+
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
@@ -31,6 +34,21 @@ class TaskCreate(BaseModel):
     schedule: dict | None = None
     description: str = ""
     recall_depth: int = 0
+
+
+def _validate_threshold(body: bytes, threshold: int | float) -> None:
+    """Compare the original JSON number with the browser's round-trip decimal spelling."""
+    raw = json.loads(body, parse_float=str)["price_watch"]["threshold"]
+    try:
+        original = Decimal(raw)
+        value = float(threshold)
+    except (InvalidOperation, OverflowError) as exc:
+        raise ValueError("Threshold is out of range") from exc
+    if not original.is_finite() or original != Decimal(str(value)):
+        raise ValueError("Enter a finite threshold that can be saved without rounding")
+    # Below 1e21 the browser serializes integral values as JSON integers, not exponents.
+    if value.is_integer() and abs(value) < 1e21 and original != int(value):
+        raise ValueError("Threshold would round to a different integer")
 
 
 class TaskPatch(BaseModel):
@@ -68,13 +86,17 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
         return {"revision": revision, "sources": sources}
 
     @r.post("/tasks", response_model=NewTaskEnvelopeResponse)
-    async def create_task(req: TaskCreate, runtime: ProfileRuntime = Depends(get_runtime)):
+    async def create_task(
+        req: TaskCreate, request: Request, runtime: ProfileRuntime = Depends(get_runtime)
+    ):
         """Create a prompt task or a manual price watch."""
         if req.price_watch is None and "prompt" not in req.model_fields_set:
             return JSONResponse(
                 {"error": "A task requires a prompt or price watch"}, status_code=422
             )
         try:
+            if req.price_watch is not None:
+                _validate_threshold(await request.body(), req.price_watch.threshold)
             task = await runtime.require_tasks().create_task(
                 name=req.name,
                 prompt=req.prompt,

@@ -3,7 +3,7 @@
   // Only prompt runs open as chat threads; price checks stay in History.
   import { onMount } from 'svelte'
   import { api } from '../../transport/api/index.ts'
-  import type { WatchDraft } from '../../transport/api/tasks.ts'
+  import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
   import { profiles, tasks, pendingTaskEdit, SETTINGS_PAGE } from '../../store.ts'
   import { getActiveProfileId } from '../../lib/profile.ts'
@@ -11,7 +11,7 @@
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
   import { TYPE_LABEL } from '../../lib/providerLabels.ts'
   import { folderGrantDiff, scheduleValue, taskEditPatch } from '../../lib/taskEdit.ts'
-  import type { FolderGrantIntent, FolderGrantState, GrantOp, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
+  import type { FolderGrantIntent, FolderGrantState, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
   import { errText } from '../../lib/errors.ts'
   import { ApiError } from '../../transport/http.ts'
   import { FolderConflict, type Folder, type FsRoots, type GrantMode, type RunStatus, type Task, type TaskWithRuns } from '../../schemas/index.ts'
@@ -20,7 +20,7 @@
   import { MARK_SIZE } from '../ModelSwitcherView.svelte'
   import AppBar from '../AppBar.svelte'
   import AccessSwitch from '../AccessSwitch.svelte'
-import WriteSwitch from '../WriteSwitch.svelte'
+  import WriteSwitch from '../WriteSwitch.svelte'
   import FolderPicker from '../FolderPicker.svelte'
   import ScheduleField from './ScheduleField.svelte'
   import PriceWatchFields from './PriceWatchFields.svelte'
@@ -66,9 +66,16 @@ import WriteSwitch from '../WriteSwitch.svelte'
   // the read-only branch and dereference the still-null `task` before load() runs.
   const inEdit = $derived(editing || isNew)
   const watching = $derived(isNew ? createWatch : !!task?.price_watch)
-  const canSave = $derived(watching ? !isNew || !!watchDraft : !!eprompt.trim())
+  const newDraft = $derived.by((): TaskDraft | null => {
+    if (!isNew) return null
+    const meta = { name: ename.trim(), description: edesc.trim() }
+    if (createWatch) return watchDraft && { ...meta, ...watchDraft }
+    const prompt = eprompt.trim()
+    return prompt ? { ...meta, prompt, model: emodel ?? '', schedule: eschedule, recall_depth: erecall } : null
+  })
+  const canSave = $derived(isNew ? !!newDraft : watching || !!eprompt.trim())
   let checkId = $state('')
-  const checking = $derived(watching && task?.last_run?.id === checkId && task.last_run.status === 'running')
+  const checking = $derived(watching && !!checkId && task?.runs.some((run) => run.id === checkId && run.status === 'running'))
 
   // Live Folder snapshot — mirror TaskFolders' effective-access model exactly: a task
   // reaches its own task-scope folders AND the profile folders, with a task-scope grant
@@ -184,10 +191,24 @@ import WriteSwitch from '../WriteSwitch.svelte'
   let _lastId: string | null = ''
   $effect(() => { const id = $route.id; if (id !== _lastId) { _lastId = id; load(id) } })
 
+  async function refreshWatch(id: string) {
+    const seq = ++_loadSeq
+    try {
+      const updated = await api.task(id)
+      if (seq !== _loadSeq || inEdit || id !== $route.id) return
+      task = updated
+      patchTaskInStore(updated)
+    } catch (e) {
+      if (seq !== _loadSeq) return
+      checkId = ''
+      error = errText(e, 'Could not refresh check history.')
+    }
+  }
+
   $effect(() => {
     if (!checking || !task || inEdit || task.id !== $route.id) return
     const id = task.id
-    const timer = setTimeout(() => load(id), 750)
+    const timer = setTimeout(() => refreshWatch(id), 750)
     return () => clearTimeout(timer)
   })
 
@@ -218,7 +239,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
     const row = $tasks.find((x) => x.id === cur.id)
     if (row && cur.price_watch && !inEdit && !checking && cur.id === $route.id &&
       (row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
-      void load(cur.id)
+      void refreshWatch(cur.id)
     } else if (row && (row.name !== cur.name || row.paused !== cur.paused)) {
       task = { ...cur, name: row.name, paused: row.paused }
     }
@@ -280,7 +301,10 @@ import WriteSwitch from '../WriteSwitch.svelte'
   // Apply the ordered op list from folderGrantDiff against `taskId`, resolving
   // freshly-created folders by path. 409 on create means the path is already a Folder —
   // fall back to the existing snapshot. Mirrors TaskFolders / the old modal's grant glue.
-  async function applyFolderOps(ops: GrantOp[], taskId: string) {
+  async function saveFolders(saved: Task, previous: FolderGrantState[]) {
+    if (saved.price_watch) return
+    const taskId = saved.id
+    const ops = folderGrantDiff(previous, $state.snapshot(efolders))
     const byPath: Record<string, string> = {}
     for (const op of ops) {
       if (op.kind === 'create-folder') {
@@ -315,17 +339,12 @@ import WriteSwitch from '../WriteSwitch.svelte'
     saving = true
     error = ''
     try {
-      if (isNew || !cur) {
-        const meta = { name: ename.trim(), description: edesc.trim() }
-        const created = await api.createTask(watching && watchDraft
-          ? { ...meta, ...$state.snapshot(watchDraft) }
-          : { ...meta, prompt: eprompt.trim(), model: emodel ?? '', schedule: $state.snapshot(eschedule), recall_depth: erecall })
+      if (newDraft) {
+        const created = await api.createTask($state.snapshot(newDraft))
         patchTaskInStore(created)
-        if (!created.price_watch) {
-          try { await applyFolderOps(folderGrantDiff([], $state.snapshot(efolders)), created.id) } catch { /* task saved */ }
-        }
+        try { await saveFolders(created, []) } catch { /* task saved */ }
         go('/t/' + created.id)
-      } else {
+      } else if (cur) {
         // Edit: build a minimal PATCH of changed task fields, then reconcile folders.
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
         const updated = Object.keys(patch).length ? await api.updateTask(cur.id, patch) : cur
@@ -333,7 +352,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
         patchTaskInStore(updated)
         // Task is saved; apply the folder diff. A folder failure surfaces without
         // corrupting the saved task (we stay in edit mode with the error shown).
-        if (!cur.price_watch) await applyFolderOps(folderGrantDiff(currentFolderState(), $state.snapshot(efolders)), cur.id)
+        await saveFolders(updated, currentFolderState())
         editing = false
       }
     } catch (e) { error = errText(e, 'save failed') }
@@ -349,7 +368,7 @@ import WriteSwitch from '../WriteSwitch.svelte'
       if (!cur.price_watch) go('/r/' + run.id)
       else if ($route.id === cur.id && !editing) {
         checkId = run.id
-        await load(cur.id)
+        await refreshWatch(cur.id)
       }
     }
     catch (e) { error = errText(e, 'run failed') } finally { running = false }

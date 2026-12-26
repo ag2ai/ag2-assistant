@@ -903,10 +903,18 @@ the single-shot `ag2-assistant agent` CLI command doesn't carry task tools.)
 
 ### Price watches
 
-1. Save a card with a quotes source in **Files**.
+1. Save a MarketBoard card in **Files**. The quotes source must retain the full
+   MarketBoard result fields (`title`, `source`, `quotes`, `currency`, `status`,
+   `asOf`). The saved file must have no hard links. The path from the install
+   root through the Profile and workspace to the file must not contain symlinks.
 2. In **Tasks → New task**, choose **Price watch**. Select the saved card, its
-   quotes source and a ticker. Enter the exact three-letter quote currency and a
-   threshold condition, such as `NVDA < 150 USD`.
+   quotes source and a ticker. Use exact ticker symbols in the source, not
+   company names. Use uppercase tickers unless the saved quotes confirm the
+   exact spelling. A partial set of saved quotes doesn't hide uppercase tickers.
+   Enter the exact three-letter quote currency and a threshold condition, such
+   as `NVDA < 150 USD`. Fractional and exponential notation are supported. Both
+   the editor and the Gateway reject thresholds that would silently round to a
+   different number.
 3. Click **Save**. Leave the name blank to use the rule as the name.
 4. Click **Check now** to fetch a fresh price. **History** shows the result and
    time of each check. The first valid price sets the baseline, even if the

@@ -1,19 +1,20 @@
 """Threshold rules for saved MarketBoard sources."""
 
-import math
 import operator
 import re
+import sys
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, StrictInt
 
-from assistant.card_sources.schema import bind_arguments, sources_from
-from assistant.cards.bundled.marketboard import requested_symbols
+from assistant.card_sources.schema import CardSource, bind_arguments, sources_from
+from assistant.cards import CardError, validate_card_data
+from assistant.cards.bundled.marketboard import example_board, requested_symbols
 
 if TYPE_CHECKING:
     from assistant.card_sources.service import CardSources
 
-_TICKER = r"^[A-Za-z0-9.^=_-]{1,40}$"
+_TICKER = r"^[^\s,\x00-\x1f\x7f]{1,40}$"
 _COMPARISONS = {
     "<": operator.lt,
     "<=": operator.le,
@@ -23,35 +24,77 @@ _COMPARISONS = {
 }
 
 
+def _exact_tickers(symbols: str, rows: object) -> dict[str, dict]:
+    """Match configured tokens to saved symbols, never to a provider's fuzzy search result."""
+    configured = dict.fromkeys(requested_symbols(symbols))
+    if not isinstance(rows, list):
+        return {}
+    saved = {
+        row["symbol"]: row
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+    }
+    return {
+        ticker: saved.get(ticker, {})
+        for ticker in configured
+        if re.fullmatch(_TICKER, ticker) and (ticker in saved or ticker == ticker.upper())
+    }
+
+
+def _compatible_tickers(source: CardSource, board: dict) -> list[str]:
+    """Try the full board, then individual quotes as partial provider results."""
+
+    def accepts(data: dict) -> bool:
+        try:
+            validate_card_data(source.fields, tuple(source.required), data)
+        except CardError:
+            return False
+        return True
+
+    quotes = board["quotes"]
+    if accepts(board):
+        return [row["symbol"] for row in quotes]
+    return [row["symbol"] for row in quotes if accepts({**board, "quotes": [row]})]
+
+
 def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[str]]]:
     """List selectable tickers from the saved source arguments, without a refresh."""
     try:
-        envelope, revision = sources.saved_target(path, single_link=True)
+        envelope, revision = sources.watch_target(path)
     except OSError as exc:
         raise ValueError("Cannot open the saved card in this profile's Files") from exc
     options = {}
     for name, source in sources_from(envelope.message.data).items():
-        quotes = source.fields.get("quotes")
-        if (
-            source.tool != "get_quotes"
-            or not isinstance(quotes, dict)
-            or quotes.get("type") != "array"
-        ):
+        if source.tool != "get_quotes":
             continue
         args = bind_arguments(source.args, source.parameters)
-        if not isinstance(args, dict) or args.keys() - {"symbols", "title"}:
+        if (
+            not isinstance(args, dict)
+            or args.keys() - {"symbols", "title"}
+            or not isinstance(args.get("title", ""), str)
+        ):
             continue
         symbols = args.get("symbols")
-        if isinstance(symbols, str):
-            tickers = [s for s in requested_symbols(symbols) if re.fullmatch(_TICKER, s)]
-            if tickers:
-                options[name] = list(dict.fromkeys(tickers))
+        if not isinstance(symbols, str):
+            continue
+        try:
+            saved = source.target_data(envelope.message.data)
+            tickers = _exact_tickers(symbols, saved.get("quotes", []))
+            if not tickers:
+                continue
+            board = example_board(tickers, args.get("title", ""), saved)
+            compatible = _compatible_tickers(source, board)
+        except ValueError, OverflowError:
+            continue
+        if compatible:
+            options[name] = compatible
     return revision, options
 
 
 class PriceSample(BaseModel):
     """The unrounded observation and condition result from one successful Run."""
 
+    model_config = ConfigDict(strict=True, frozen=True)
     price: int | FiniteFloat
     matched: bool
 
@@ -59,8 +102,8 @@ class PriceSample(BaseModel):
 class PriceWatch(BaseModel):
     """One exact symbol and currency on one source in a Profile's saved card."""
 
-    model_config = ConfigDict(extra="forbid")
-    path: str = Field(min_length=1, max_length=1024)
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    path: str = Field(min_length=1, max_length=4096)
     source_id: str = Field(default="root", min_length=1, max_length=200)
     symbol: str = Field(pattern=_TICKER)
     currency: str = Field(pattern=r"^[A-Za-z]{3}$")
@@ -71,10 +114,11 @@ class PriceWatch(BaseModel):
     def label(self) -> str:
         return f"{self.symbol} {self.comparison} {self.threshold} {self.currency}"
 
-    def bind(self, sources: CardSources, selected_revision: str | None) -> str:
+    def bind(self, sources: CardSources, selected_revision: str | None) -> "BoundPriceWatch":
         """Pin the saved file revision; never follow a rename or a replacement."""
-        if isinstance(self.threshold, float) and not math.isfinite(self.threshold):
-            raise ValueError("The threshold must be a finite number")
+        limit = sys.float_info.max
+        if not -limit <= self.threshold <= limit or float(self.threshold) != self.threshold:
+            raise ValueError("Use a finite threshold that the browser can represent exactly")
         revision, options = watch_options(sources, self.path)
         if selected_revision is not None and revision != selected_revision:
             raise ValueError("Saved card changed; select it again before saving")
@@ -82,21 +126,12 @@ class PriceWatch(BaseModel):
             raise ValueError("Select a saved card with a configured get_quotes source")
         if self.symbol not in options[self.source_id]:
             raise ValueError(f"{self.symbol} is not in this source's configured symbols")
-        return revision
+        return BoundPriceWatch(rule=self, revision=revision)
 
-    async def check(self, sources: CardSources, revision: str) -> PriceSample:
-        result = await sources.refresh(self.source_id, path=self.path, expected_revision=revision)
-        event = result["events"][0]["data"]
-        if result["status"] != "updated":
-            raise ValueError(event["error"] or "Price refresh failed")
-        data = event["data"]
-        source = sources_from(data)[self.source_id]
-        if source.path:
-            key = source.path.removeprefix("/_cards/").replace("~1", "/").replace("~0", "~")
-            data = data["_cards"][key]
+    def observe(self, quotes: list) -> PriceSample:
         matches = [
             q
-            for q in data.get("quotes", [])
+            for q in quotes
             if isinstance(q, dict)
             and q.get("symbol") == self.symbol
             and q.get("currency") == self.currency
@@ -109,3 +144,13 @@ class PriceWatch(BaseModel):
         return PriceSample(
             price=price, matched=_COMPARISONS[self.comparison](price, self.threshold)
         )
+
+
+class BoundPriceWatch(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    rule: PriceWatch
+    revision: str = Field(min_length=1)
+
+    async def check(self, sources: CardSources) -> PriceSample:
+        data = await sources.refresh_saved(self.rule.source_id, self.rule.path, self.revision)
+        return self.rule.observe(data.get("quotes", []))

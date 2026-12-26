@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 
 import yaml
 from pydantic import ValidationError
@@ -144,9 +145,9 @@ def decode_instance(data: bytes) -> CardInstanceResponse:
 
 @contextmanager
 def document_location(
-    root: str | os.PathLike[str], rel: str, suffix: str
+    root: str | os.PathLike[str], rel: str, suffix: str, *, nofollow_root: bool = False
 ) -> Generator[tuple[int, str], None, None]:
-    """Open an existing Files Directory without following links or escaping its root."""
+    """Open a Files Directory without following links below its configured root."""
     parts = rel.split("/")
     if (
         not rel.endswith(suffix)
@@ -154,7 +155,8 @@ def document_location(
         or any("\\" in part or "\x00" in part for part in parts)
     ):
         raise InstanceError(f"Use a Files relative path ending {suffix}")
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open(root, flags | os.O_NOFOLLOW if nofollow_root else flags)
     try:
         for part in parts[:-1]:
             try:
@@ -197,12 +199,17 @@ def _read_at(directory: int, filename: str) -> tuple[bytes, os.stat_result]:
 
 
 def read_versioned_instance(
-    root: str | os.PathLike[str], rel: str, *, single_link: bool = False
+    root: str | os.PathLike[str], rel: str, *, unlinked_from: Path | None = None
 ) -> tuple[CardInstanceResponse, str]:
-    """Read the revision and the document from the same bounded file descriptor."""
-    with instance_location(root, rel) as (directory, filename):
-        data, info = _read_at(directory, filename)
-    if single_link and info.st_nlink != 1:
+    """Read one revision, optionally walking every directory from the install root without links."""
+    if unlinked_from is not None:
+        workspace = Path(root).relative_to(unlinked_from)
+        root, rel = unlinked_from, f"{workspace.as_posix()}/{rel}"
+    with document_location(
+        root, rel, INSTANCE_SUFFIX, nofollow_root=unlinked_from is not None
+    ) as location:
+        data, info = _read_at(*location)
+    if unlinked_from is not None and info.st_nlink != 1:
         raise InstanceError("Select a saved card without hard links")
     identity = f"{info.st_dev}:{info.st_ino}:{info.st_nlink}:{info.st_mtime_ns}:"
     revision = hashlib.sha256(identity.encode())

@@ -4,6 +4,7 @@
   import { INSTANCE_SUFFIX } from '../../lib/cardInstances.ts'
   import type { WatchDraft } from '../../transport/api/tasks.ts'
   import { errText } from '../../lib/errors.ts'
+  import { watchThreshold } from '../../lib/taskEdit.ts'
   import { PriceWatch } from '../../schemas/task.ts'
 
   let { watchDraft = $bindable() }: { watchDraft: WatchDraft | null } = $props()
@@ -15,7 +16,8 @@
   let symbol = $state('')
   let currency = $state('')
   let comparison = $state<PriceWatch['comparison']>('<')
-  let threshold = $state<number | undefined>()
+  let thresholdText = $state('')
+  const threshold = $derived(watchThreshold(thresholdText))
   let message = $state('Loading saved cards…')
   const symbols = $derived(sources.find((source) => source.id === sourceId)?.symbols ?? [])
 
@@ -79,7 +81,12 @@
       {#each PriceWatch.shape.comparison.options as op}<option value={op}>{op}</option>{/each}
     </select>
   </label>
-  <label>Threshold<input type="number" step="any" bind:value={threshold} /></label>
+  <label>Threshold
+    <input type="number" step="any" oninput={(e) => thresholdText = e.currentTarget.value} />
+  </label>
+  {#if thresholdText && threshold == null}
+    <span role="status">Enter a finite threshold that can be saved without rounding.</span>
+  {/if}
 </div>
 
 <style>

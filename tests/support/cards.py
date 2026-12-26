@@ -53,9 +53,21 @@ QUOTE_SOURCE = {
     "args": {"symbols": {"parameter": "tickers"}},
     "parameters": {"tickers": "AAPL, NVDA"},
     "interval_seconds": 60,
-    "fields": {"quotes": {"type": "array"}},
-    "required": ["quotes"],
+    "fields": {
+        "title": {"type": "string"},
+        "currency": {"type": "string"},
+        "source": {"type": "string"},
+        "status": {"type": "string"},
+        "asOf": {"type": "string"},
+        "quotes": {"type": "array"},
+    },
+    "required": ["title", "quotes"],
 }
+
+
+def fields_with_price(schema):
+    quotes = {"type": "array", "items": {"properties": {"price": schema}}}
+    return {**QUOTE_SOURCE["fields"], "quotes": quotes}
 
 
 def price_board(**data):
@@ -90,15 +102,35 @@ def quote(price, symbol="NVDA", currency="USD"):
     return {"symbol": symbol, "currency": currency, "price": price}
 
 
-def watch_gateway(paths, *samples, models=None):
+def link_workspace(paths, pid):
+    """Keep the same files reachable through a symlink at the workspace root."""
+    root = paths.profile_dir(pid) / "workspace"
+    original = root.rename(root.with_name("original"))
+    root.symlink_to(original, target_is_directory=True)
+
+
+def watch_gateway(paths, *samples, models=None, provider=None):
     queue = iter(samples)
 
     async def quotes(symbols):
         assert symbols == "AAPL, NVDA"
-        return json.dumps({"quotes": next(queue)})
+        return json.dumps({"title": "Markets", "source": "Yahoo Finance", "quotes": next(queue)})
 
     manager = make_manager(paths, model_factory=models, persist=True)
-    return TestClient(create_app(manager, card_source_tools={"get_quotes": quotes}))
+    return TestClient(create_app(manager, card_source_tools={"get_quotes": provider or quotes}))
+
+
+def run_with_saved_board(paths, pid, quotes, scenario):
+    """Run concurrent source operations on the Profile Gateway's event loop."""
+    manager = make_manager(paths, persist=True)
+    app = create_app(manager, card_source_tools={"get_quotes": quotes})
+    with TestClient(app) as client:
+        upload_board(client, pid)
+        url = api(pid, "/tasks/price-watch/sources")
+        revision = client.get(url, params={"path": PRICE_PATH}).json()["revision"]
+        sources = manager.get(pid).require_gateway().card_sources
+        assert client.portal is not None
+        client.portal.call(scenario, sources, revision)
 
 
 def check_now(client, pid, tid):

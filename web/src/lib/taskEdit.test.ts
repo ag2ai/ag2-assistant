@@ -1,7 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { folderGrantDiff, recallCount, scheduleValue, taskEditPatch } from './taskEdit.ts'
+import { folderGrantDiff, recallCount, scheduleValue, taskEditPatch, watchThreshold } from './taskEdit.ts'
 import type { FolderGrantIntent, FolderGrantState } from './taskEdit.ts'
+
+test('watchThreshold accepts equivalent decimals, not silent rounding or overflow', () => {
+  for (const raw of ['0', '-0.25', '.125', '150.00', '1e20', '-1.5e-3', '9007199254740992']) {
+    assert.equal(watchThreshold(raw), Number(raw))
+  }
+  for (const raw of [
+    '', 'NaN', '1e999', '1e-999', '149.99999999999999', '9007199254740993',
+    '9.007199254740993e15', '1000000000000000100', '1.0000000000000001e18',
+  ]) {
+    assert.equal(watchThreshold(raw), undefined, raw)
+  }
+})
 
 // folderGrantDiff — current/intended entries are keyed by folder identity and carry
 // the profile-scope mode behind them; ops are tagged {kind, ...}. See module header.
