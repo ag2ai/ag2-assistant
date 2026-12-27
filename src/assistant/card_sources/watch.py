@@ -9,9 +9,8 @@ from typing import TYPE_CHECKING
 
 from jsonschema import Draft202012Validator, validators
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, StrictInt
-from referencing.exceptions import Unresolvable
 
-from assistant.card_sources.schema import CardSource, bind_arguments, sources_from
+from assistant.card_sources.schema import CardSource, bind_arguments
 from assistant.cards.bundled.marketboard import (
     ResultArray,
     RoundedQuoteValue,
@@ -120,10 +119,18 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
         required.add("state")
 
     def compatible(tickers):
-        return any(
-            validator.is_valid(quote_result_shape(tickers, title, required=fields))
-            for fields in (None, required)
-        )
+        for fields in (None, required):
+            shape = quote_result_shape(tickers, title, required=fields)
+            # A multi-ticker result can have per-quote currencies without a shared currency.
+            if len(tickers) > 1 and "currency" not in source.fields:
+                del shape["currency"]
+            try:
+                if validator.is_valid(shape):
+                    return True
+            except Exception as exc:
+                # Reject only the contract that failed during validation.
+                raise ValueError("Unusable quote contract") from exc
+        return False
 
     if compatible(symbols):
         return symbols
@@ -140,14 +147,10 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
     return [symbol for symbol in symbols if symbol in accepted]
 
 
-def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[str]]]:
-    """List selectable tickers from the saved source arguments, without a refresh."""
-    try:
-        envelope, revision = sources.watch_target(path)
-    except OSError as exc:
-        raise ValueError("Cannot open the saved card in this profile's Files") from exc
+def watchable_sources(data: dict, sources: dict[str, CardSource]) -> dict[str, list[str]]:
+    """Use retained arguments and contracts from the authored instance, not live overlays."""
     options = {}
-    for name, source in sources_from(envelope.message.data).items():
+    for name, source in sources.items():
         if source.tool != "get_quotes":
             continue
         args = bind_arguments(source.args, source.parameters)
@@ -161,18 +164,18 @@ def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[
         if not isinstance(symbols, str):
             continue
         try:
-            saved = source.target_data(envelope.message.data)
+            saved = source.target_data(data)
             configured = list(dict.fromkeys(requested_symbols(symbols)))
             tickers = _exact_tickers(configured, saved.get("quotes", []))
             if not tickers:
                 continue
             supported = _compatible_tickers(source, configured, args.get("title", ""))
-            compatible = [ticker for ticker in supported if ticker in tickers]
-        except ValueError, Unresolvable:
+        except ValueError:
             continue
+        compatible = [ticker for ticker in supported if ticker in tickers]
         if compatible:
             options[name] = compatible
-    return revision, options
+    return options
 
 
 class PriceSample(BaseModel):
@@ -184,7 +187,7 @@ class PriceSample(BaseModel):
 
 
 class PriceWatch(BaseModel):
-    """One exact symbol and currency on one source in a Profile's saved card."""
+    """One exact symbol and currency on one source in a Profile's saved Card instance."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     path: str = Field(min_length=1, max_length=4096)
@@ -203,14 +206,14 @@ class PriceWatch(BaseModel):
         limit = sys.float_info.max
         if not -limit <= self.threshold <= limit or float(self.threshold) != self.threshold:
             raise ValueError("Use a finite threshold that the browser can represent exactly")
-        revision, options = watch_options(sources, self.path)
-        if selected_revision is not None and revision != selected_revision:
-            raise ValueError("Saved card changed; select it again before saving")
-        if self.source_id not in options:
-            raise ValueError("Select a saved card with a configured get_quotes source")
-        if self.symbol not in options[self.source_id]:
+        selection = sources.watch_selection(self.path)
+        if selected_revision is not None and selection.revision != selected_revision:
+            raise ValueError("Saved Card instance changed; select it again before saving")
+        if self.source_id not in selection.sources:
+            raise ValueError("Select a saved Card instance with a configured get_quotes source")
+        if self.symbol not in selection.sources[self.source_id]:
             raise ValueError(f"{self.symbol} is not in this source's configured symbols")
-        return BoundPriceWatch(rule=self, revision=revision)
+        return BoundPriceWatch(rule=self, revision=selection.revision)
 
     def matches_event(self, event: WatchTriggered, sample: PriceSample) -> bool:
         return (

@@ -53,7 +53,7 @@ const nextSurfaceId = () => `a2ui-${Date.now()}-${++_seq}`
 
 export const BETA_CATALOG_ID = 'https://ag2.ai/assistant/a2ui/catalog.json'
 
-function pointerParts(path: unknown): string[] {
+export function pointerParts(path: unknown): string[] {
   return String(path || '').replace(/^\//, '').split('/').filter(Boolean)
     .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
 }

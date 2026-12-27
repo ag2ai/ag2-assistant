@@ -21,6 +21,7 @@ from assistant.card_instances import (
     decode_instance,
     read_document,
     read_instance,
+    read_versioned_instance,
 )
 from assistant.cards import (
     expand_components,
@@ -142,7 +143,7 @@ class ScreenSkillRuntime(MemoryRuntime):
             message = expand_screen(
                 document,
                 values.get("path", "preview.screen.yaml"),
-                partial(read_instance, self.root),
+                partial(read_versioned_instance, self.root),
             ).message
         elif "definition" in values:
             if set(values) != {"definition", "data"}:
@@ -170,7 +171,9 @@ class ScreenSkillRuntime(MemoryRuntime):
                 message = read_instance(self.root, path).message
             else:
                 document = decode_screen(read_document(self.root, path, SCREEN_SUFFIX))
-                message = expand_screen(document, path, partial(read_instance, self.root)).message
+                message = expand_screen(
+                    document, path, partial(read_versioned_instance, self.root)
+                ).message
         else:
             raise ValueError("Pass path, document, definition/data, or draft_id; read preview.md")
         return await self.preview.render(message.component, message.data, **options)
@@ -205,7 +208,7 @@ class ScreenSkillRuntime(MemoryRuntime):
         if script == "save_screen":
             encoded = yaml.safe_dump(values["document"], sort_keys=False).encode()
             document = decode_screen(encoded)
-            expand_screen(document, values["path"], partial(read_instance, self.root))
+            expand_screen(document, values["path"], partial(read_versioned_instance, self.root))
             create_document(self.root, values["path"], SCREEN_SUFFIX, encoded)
             return f"Saved Screen {values['path']}. Open it from Screens."
         if script == "save_instance":

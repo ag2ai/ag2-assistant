@@ -25,19 +25,25 @@ test('typed file events update all references while keeping independent copies u
     },
     sources: Object.fromEntries(['one', 'two', 'copy'].map(slot => [slot, {
       slot, path: slot === 'copy' ? 'copy.card-instance.yaml' : 'reading.card-instance.yaml',
-      surface_id: 'same-copied-identity', source_id: 'root', source: { tool: 'get_weather', fields: {} },
+      surface_id: 'same-copied-identity', revision: 'shown', source_id: 'root', source: { tool: 'get_weather', fields: {} },
     }])),
   })
   const data = { summary: 'Fresh', _sources: { root: { tool: 'get_weather', fields: {} } } }
   const event = { type: 'assistant.events.CardSourceUpdated', data: {
     surface_id: 'same-copied-identity', source_id: 'root', path: 'reading.card-instance.yaml',
-    status: 'updated', error: '', data, code_version: '', approval_required: false,
+    revision: 'shown', status: 'updated', error: '', data, code_version: '', approval_required: false,
   } }
   assert.deepEqual(Object.keys(projectScreenEvent(screen, event)), ['one', 'two'])
   assert.deepEqual(screen.message.data._cards, { one: data, two: data, copy: { summary: 'Copied' } })
   projectScreenEvent(screen, { ...event, data: { ...event.data, status: 'error', data: {} } })
   assert.deepEqual(screen.message.data._cards, { one: data, two: data, copy: { summary: 'Copied' } })
   assert.deepEqual(projectScreenEvent(screen, { ...event, data: { ...event.data, surface_id: 'other-profile' } }), {})
+  const configured = { ...event.data, status: 'configured', previous_revision: 'shown', revision: 'approved' }
+  projectScreenEvent(screen, { ...event, data: configured })
+  assert.equal(screen.sources.one.revision, 'approved')
+  assert.equal(screen.sources.two.revision, 'approved')
+  assert.equal(screen.sources.copy.revision, 'shown')
+  assert.deepEqual(projectScreenEvent(screen, event), {})
 })
 
 test('namespaced absolute paths and repeated relative paths resolve in the browser', () => {

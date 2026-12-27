@@ -1,17 +1,17 @@
 <script lang="ts">
   // Inline Task editor (ADR 0014). Save creates a new task or patches the current one.
   // Only prompt runs open as chat threads; price checks stay in History.
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import { api } from '../../transport/api/index.ts'
   import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
-  import { profiles, profileEpoch, tasks, pendingTaskEdit, SETTINGS_PAGE } from '../../store.ts'
+  import { profiles, profileEpoch, tasks, pendingTaskEdit, pendingPriceWatch, type WatchSelection, SETTINGS_PAGE } from '../../store.ts'
   import { getActiveProfileId } from '../../lib/profile.ts'
   import { foldersStore, loadFolders, applyFolders } from '../../lib/folders.ts'
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
   import { TYPE_LABEL } from '../../lib/providerLabels.ts'
   import { folderGrantDiff, scheduleValue, taskEditPatch } from '../../lib/taskEdit.ts'
-  import type { FolderGrantIntent, FolderGrantState, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
+  import type { FolderGrantIntent, FolderGrantState, GrantOp, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
   import { errText } from '../../lib/errors.ts'
   import { ApiError } from '../../transport/http.ts'
   import { FolderConflict, type Folder, type FsRoots, type GrantMode, type RunStatus, type Task, type TaskWithRuns } from '../../schemas/index.ts'
@@ -50,6 +50,7 @@
   let edesc = $state('')
   let eprompt = $state('')
   let createWatch = $state(false)
+  let watchSelection = $state<WatchSelection | null>(null)
   let watchDraft = $state<WatchDraft | null>(null)
   let emodel = $state<string | null>(null)
   let eschedule = $state<ScheduleValue>({ kind: 'manual', at: null, cron: null })
@@ -166,13 +167,14 @@
   // resolve after B's has started. Each call claims the next token and checks
   // it's still current before committing ANY state.
   let _loadSeq = 0
-  async function load(id: string | null) {
+  onDestroy(() => { _loadSeq++ })
+  async function load(id: string | null, selection: WatchSelection | null = null) {
     const seq = ++_loadSeq
     error = ''
     confirmDel = false
     editing = false
     _createFoldersSeeded = false
-    if (id === 'new') { task = null; perms = []; seedBuffer(null); editing = true; return }
+    if (id === 'new') { task = null; perms = []; seedBuffer(null, selection); editing = true; return }
     // The shell only mounts this page for /t/{id}, so a missing id means there is
     // nothing to load rather than a task to report as absent.
     if (!id) { task = null; perms = []; return }
@@ -187,9 +189,16 @@
       patchTaskInStore(t)
     } catch { if (seq === _loadSeq) { error = 'Task not found.'; task = null; perms = [] } }
   }
-  // reload when the route's id changes
+  // A Files selection starts a fresh draft even when /t/new is already open.
   let _lastId: string | null = ''
-  $effect(() => { const id = $route.id; if (id !== _lastId) { _lastId = id; load(id) } })
+  $effect(() => {
+    const id = $route.id
+    const selection = isNew ? $pendingPriceWatch : null
+    if (id === _lastId && !selection) return
+    _lastId = id
+    if (selection) pendingPriceWatch.set(null)
+    void load(id, selection)
+  })
 
   async function refreshWatch(id: string) {
     const seq = ++_loadSeq
@@ -250,11 +259,12 @@
   // Snapshot the task (and its effective folder set) into the local buffer. `t` may be
   // null for create. $state.snapshot, not structuredClone: `task` is a $state proxy and
   // structuredClone throws DataCloneError on proxies.
-  function seedBuffer(t: TaskWithRuns | null) {
+  function seedBuffer(t: TaskWithRuns | null, selection: WatchSelection | null = null) {
     ename = t?.name || ''
     edesc = t?.description || ''
     eprompt = t?.prompt || ''
-    createWatch = false
+    createWatch = !!selection
+    watchSelection = selection
     watchDraft = null
     emodel = t?.model ?? null
     eschedule = t ? scheduleValue($state.snapshot(t.schedule)) : { kind: 'manual', at: null, cron: null }
@@ -301,10 +311,7 @@
   // Apply the ordered op list from folderGrantDiff against `taskId`, resolving
   // freshly-created folders by path. 409 on create means the path is already a Folder —
   // fall back to the existing snapshot. Mirrors TaskFolders / the old modal's grant glue.
-  async function saveFolders(saved: Task, previous: FolderGrantState[]) {
-    if (saved.price_watch) return
-    const taskId = saved.id
-    const ops = folderGrantDiff(previous, $state.snapshot(efolders))
+  async function saveFolders(taskId: string, profileId: string, ops: GrantOp[]) {
     const byPath: Record<string, string> = {}
     for (const op of ops) {
       if (op.kind === 'create-folder') {
@@ -324,10 +331,10 @@
         if (folder) { byPath[op.path] = folder.id; applyFolders(snap) }
       } else if (op.kind === 'set-grant') {
         const id = op.id ?? byPath[op.path]
-        if (id) applyFolders(await api.setGrant(id, pid, op.mode, '', taskId))
+        if (id) applyFolders(await api.setGrant(id, profileId, op.mode, '', taskId))
       } else if (op.kind === 'revoke') {
         const id = op.id ?? byPath[op.path]
-        if (id) applyFolders(await api.revokeGrant(id, pid, '', taskId))
+        if (id) applyFolders(await api.revokeGrant(id, profileId, '', taskId))
       }
     }
   }
@@ -338,29 +345,33 @@
     if (!isNew && !cur) return    // nothing loaded yet, so nothing to PATCH
     saving = true
     error = ''
+    const epoch = $profileEpoch
+    const seq = _loadSeq
+    const profileId = pid
+    const isCurrent = () => seq === _loadSeq && epoch === $profileEpoch
+    const grants = watching ? [] : folderGrantDiff(isNew ? [] : currentFolderState(), $state.snapshot(efolders))
     try {
       if (newDraft) {
-        const epoch = $profileEpoch
         const created = await api.createTask($state.snapshot(newDraft))
-        if (created.price_watch) {
-          if (epoch !== $profileEpoch) return
-          tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
-        } else patchTaskInStore(created)
-        try { await saveFolders(created, []) } catch { /* task saved */ }
-        go('/t/' + created.id)
+        if (epoch === $profileEpoch) {
+          if (created.price_watch) {
+            tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
+          } else patchTaskInStore(created)
+        }
+        try { await saveFolders(created.id, profileId, grants) } catch { /* task saved */ }
+        if (isCurrent()) go('/t/' + created.id)
       } else if (cur) {
         // Edit: build a minimal PATCH of changed task fields, then reconcile folders.
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
         const updated = Object.keys(patch).length ? await api.updateTask(cur.id, patch) : cur
-        task = updated
-        patchTaskInStore(updated)
-        // Task is saved; apply the folder diff. A folder failure surfaces without
-        // corrupting the saved task (we stay in edit mode with the error shown).
-        await saveFolders(updated, currentFolderState())
-        editing = false
+        if (isCurrent()) task = updated
+        if (epoch === $profileEpoch) patchTaskInStore(updated)
+        await saveFolders(updated.id, profileId, grants)
+        if (isCurrent()) editing = false
       }
-    } catch (e) { error = errText(e, 'save failed') }
-    finally { saving = false }
+    } catch (e) {
+      if (isCurrent()) error = errText(e, 'save failed')
+    } finally { saving = false }
   }
 
   async function runNow() {
@@ -425,7 +436,7 @@
   title={inEdit ? (ename || (isNew ? 'New task' : task?.name) || 'Task') : (task?.name || 'Task')}
   {subtitle} />
 
-<div class="thread taskpage">
+<div class="thread taskpage" class:watching>
   <div class="inner">
     {#if error}<div class="taskerror"><Icon name="x" size={13} /> {error}</div>{/if}
 
@@ -522,7 +533,9 @@
               {@const saved = task.price_watch}
               <p class="tpmeta">{saved.symbol} {saved.comparison} {saved.threshold} {saved.currency} · {saved.path} ({saved.source_id})</p>
             {:else}
-              <PriceWatchFields bind:watchDraft />
+              {#key watchSelection}
+                <PriceWatchFields selection={watchSelection} bind:watchDraft />
+              {/key}
             {/if}
             <p class="muted">Checks are manual and use no model. The first valid price sets the baseline. You’ll see an alert here only when the condition changes from false to true.</p>
           {:else}

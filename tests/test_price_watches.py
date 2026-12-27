@@ -3,11 +3,13 @@
 import asyncio
 import json
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import partial
+from pathlib import Path
 
 import httpx
 import pytest
@@ -19,7 +21,7 @@ from assistant.card_instances import INSTANCE_SUFFIX, create_document
 from assistant.card_sources.service import quotes as market_quotes
 from assistant.cards import bundled_cards_dir
 from assistant.cards.bundled.marketboard import build_board
-from assistant.events import WatchTriggered
+from assistant.events import A2UISurface, WatchTriggered
 from assistant.profiles import ProfileRegistry
 from tests.support.apps import api
 from tests.support.cards import PRICE_PATH as PATH
@@ -33,9 +35,14 @@ from tests.support.cards import (
     price_board,
     prime_watch,
     quote,
+    replay,
     run_with_saved_board,
+    send,
+    snapshot_message,
     upload_board,
+    upload_instance,
     wait_for_run,
+    watch_draft,
     watch_gateway,
 )
 from tests.support.chat import gateway_of
@@ -48,6 +55,32 @@ RULE = {"path": PATH, "symbol": "NVDA", "comparison": "<", "threshold": 150, "cu
 @pytest.fixture
 def pid(paths):
     return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
+
+
+def test_mixed_currency_board_needs_no_shared_currency_for_a_watch(paths, pid):
+    source = {
+        **SOURCE,
+        "parameters": {"tickers": "NVDA,SAP.DE"},
+        "fields": {key: value for key, value in SOURCE["fields"].items() if key != "currency"},
+    }
+    board = build_board(
+        [
+            ({"symbol": "NVDA", "currency": "USD", "regularMarketPrice": 149}, []),
+            ({"symbol": "SAP.DE", "currency": "EUR", "regularMarketPrice": 198}, []),
+        ]
+    )
+
+    async def quotes(symbols):
+        return board
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, _sources={"root": source}, **board)
+        preview = client.get(api(pid, "/card-instances/preview"), params={"path": PATH}).json()
+        assert preview["watch"]["sources"] == {"root": ["NVDA", "SAP.DE"]}
+        rule = {**RULE, "symbol": "SAP.DE", "currency": "EUR"}
+        created = client.post(api(pid, "/tasks"), json=watch_draft(rule, preview["watch"]))
+        run = check_now(client, pid, created.json()["task"]["id"])
+        assert run["summary"] == "Baseline: SAP.DE: 198 EUR"
 
 
 def test_saved_marketboard_accepts_full_provider_result_and_exact_ticker(paths, pid):
@@ -1510,7 +1543,7 @@ def test_target_is_a_regular_saved_instance_in_this_profile_not_a_catalog_entry(
         replacement.replace(target)
         assert "recreate" in check_now(client, pid, tid)["error"]
         target.unlink()
-        assert check_now(client, pid, tid)["status"] == "failed"
+        assert "recreate" in check_now(client, pid, tid)["error"]
 
 
 def test_watch_accepts_long_saved_instance_paths(paths, pid):
@@ -1530,13 +1563,140 @@ def test_watch_accepts_long_saved_instance_paths(paths, pid):
         assert check_now(client, pid, task["id"])["status"] == "completed"
 
 
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "#/properties/quotes",
+        "#/properties/title/type",
+        "#/properties/title/minLength",
+        "#/properties/title/default",
+    ],
+)
+def test_unusable_quote_contract_does_not_hide_a_watchable_sibling(paths, pid, ref):
+    fields = {
+        **SOURCE["fields"],
+        "title": {"type": "string", "minLength": 1, "default": {"type": "bogus"}},
+        "quotes": {"$ref": ref},
+    }
+    valid = {
+        **SOURCE["fields"],
+        "quotes": {"$defs": {"rows": {"type": "array"}}, "$ref": "#/properties/quotes/$defs/rows"},
+    }
+    with watch_gateway(paths, [quote(149)]) as client:
+        upload_board(
+            client,
+            pid,
+            _sources={
+                "broken": {**SOURCE, "fields": fields, "path": "/_cards/broken"},
+                "prices": {**SOURCE, "fields": valid, "path": "/_cards/prices"},
+            },
+        )
+        params = {"path": PATH}
+        preview = client.get(api(pid, "/card-instances/preview"), params=params).json()
+        assert preview["watch"]["sources"] == {"prices": ["AAPL", "NVDA"]}
+        tasks = api(pid, "/tasks")
+        assert client.get(tasks + "/price-watch/sources", params=params).json() == preview["watch"]
+        broken = watch_draft({**RULE, "source_id": "broken"}, preview["watch"])
+        assert client.post(tasks, json=broken).status_code == 422
+        rule = {**RULE, "source_id": "prices"}
+        draft = watch_draft(rule, preview["watch"])
+        task = client.post(tasks, json=draft).json()["task"]
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 149 USD"
+
+
+def test_files_preview_offers_only_watchable_sources_and_pins_the_displayed_copy(paths, pid):
+    other = ProfileRegistry(paths).create_profile("Other", "#109e91").id
+    with watch_gateway(paths, [quote(149)]) as client:
+        upload_board(
+            client,
+            pid,
+            _sources={
+                "prices": {**SOURCE, "path": "/_cards/prices"},
+                "script": {"code": "print('{}')", "fields": SOURCE["fields"], "path": "/_cards/x"},
+                "invalid": {**SOURCE, "args": {}, "path": "/_cards/y"},
+            },
+        )
+        preview = api(pid, "/card-instances/preview")
+        options = client.get(preview, params={"path": PATH}).json()["watch"]
+        assert options["sources"] == {"prices": ["AAPL", "NVDA"]}
+        tasks = api(pid, "/tasks")
+        assert client.get(tasks).json()["tasks"] == []
+        rule = {**RULE, "source_id": "prices"}
+        draft = watch_draft(rule, options)
+        tid = client.post(tasks, json=draft).json()["task"]["id"]
+        raw = client.get(api(pid, "/files/raw"), params={"path": PATH}).content
+        copy = "copy.card-instance.yaml"
+        for profile, path in [(pid, copy), (other, PATH)]:
+            upload_instance(client, profile, path, raw)
+            changed = watch_draft({**rule, "path": path}, options)
+            assert client.post(api(profile, "/tasks"), json=changed).status_code == 422
+        assert client.get(api(other, "/tasks")).json()["tasks"] == []
+        assert [t["id"] for t in client.get(tasks).json()["tasks"]] == [tid]
+        assert check_now(client, pid, tid)["summary"] == "Baseline: NVDA: 149 USD"
+        assert "_cards" not in client.get(preview, params={"path": copy}).json()["message"]["data"]
+        assert client.post(api(pid, "/files/move"), json={"from": PATH, "to": "moved"}).is_success
+        run = check_now(client, pid, tid)
+        assert run["status"] == "failed" and "recreate" in run["error"]
+
+
+def test_substituted_custom_source_cannot_supply_a_watch_even_with_approval(paths, pid, tmp_path):
+    other = ProfileRegistry(paths).create_profile("Other", "#109e91").id
+    marker = tmp_path / "custom-source-ran"
+    code = f"from pathlib import Path\nPath({str(marker)!r}).touch()\nprint('{{\"quotes\": []}}')"
+    source = {"code": code, "fields": SOURCE["fields"]}
+    target = {"path": PATH, "source_id": "root"}
+    with watch_gateway(paths, env={"PATH": str(Path(sys.executable).parent)}) as client:
+        upload_board(client, pid)
+        tasks = api(pid, "/tasks")
+        tid = client.post(tasks, json={"price_watch": RULE}).json()["task"]["id"]
+        raw = api(pid, "/files/raw")
+        params = {"path": PATH}
+        preview_url = api(pid, "/card-instances/preview")
+        opened = client.get(preview_url, params=params).json()
+        replacement = price_board(_sources={"root": source}, quotes=[quote(151)])
+        assert client.put(raw, params=params, content=replacement).is_success
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["status"] == "approval_required"
+        version = refresh["events"][0]["data"]["code_version"]
+        approval = {**target, "code_version": version, "approved": True, "secrets": {}}
+        assert client.post(api(pid, "/card-sources/approval"), json=approval).is_success
+        approved = client.get(raw, params=params).content
+        upload_instance(client, other, PATH, approved)
+        refresh = client.post(api(other, "/card-sources/refresh"), json=target).json()
+        assert refresh["status"] == "approval_required"
+        failed = check_now(client, pid, tid)
+        assert failed["price_sample"] is None and "recreate" in failed["error"]
+        for profile in (pid, other):
+            preview = client.get(api(profile, "/card-instances/preview"), params=params).json()
+            assert preview["watch"]["sources"] == {}
+            assert preview["message"]["data"]["quotes"] == [quote(151)]
+        assert not marker.exists()
+        refresh_url = api(pid, "/card-sources/refresh")
+        for trigger in ("shown", "interval", "manual"):
+            stale = {**target, "trigger": trigger, "preview_revision": opened["revision"]}
+            response = client.post(refresh_url, json=stale)
+            assert response.is_success, response.text
+            assert response.json()["status"] == "discarded"
+            assert not marker.exists()
+        unpinned = client.post(refresh_url, json={**target, "trigger": "interval"})
+        assert not marker.exists()
+        assert unpinned.status_code == 409
+        current = client.get(preview_url, params=params).json()
+        refresh = client.post(
+            refresh_url,
+            json={**target, "preview_revision": current["revision"], "trigger": "shown"},
+        ).json()
+        assert refresh["status"] == "updated", refresh
+        assert marker.exists()
+
+
 def test_picker_binds_the_selected_revision_not_a_replacement_with_the_same_ticker(paths, pid):
     with watch_gateway(paths) as client:
         upload_board(client, pid)
         url = api(pid, "/tasks")
         options = client.get(url + "/price-watch/sources", params={"path": PATH}).json()
         assert options["sources"] == {"root": ["AAPL", "NVDA"]}
-        draft = {"price_watch": RULE, "watch_revision": options["revision"]}
+        draft = watch_draft(RULE, options)
         assert client.get(url).json()["tasks"] == []
         (paths.profile_dir(pid) / "workspace" / PATH).write_text(price_board())
         assert client.post(url, json=draft).status_code == 422
@@ -1576,7 +1736,141 @@ def test_existing_watch_rejects_linked_workspace_even_with_same_file(paths, pid)
         task = client.post(api(pid, "/tasks"), json={"price_watch": RULE}).json()["task"]
         link_workspace(paths, pid)
         assert check_now(client, pid, task["id"])["status"] == "failed"
-        assert client.get(api(pid, "/card-instances"), params={"path": PATH}).is_success
+        preview = client.get(api(pid, "/card-instances/preview"), params={"path": PATH})
+        assert preview.is_success and preview.json()["watch"] is None
+        target = {"path": PATH, "source_id": "root"}
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["events"][0]["data"]["revision"] == preview.json()["revision"]
+
+
+def test_streamed_quotes_identify_the_preview_revision_even_after_a_layout_edit(paths, pid):
+    with watch_gateway(paths, [quote(149)], [quote(151)]) as client:
+        upload_board(client, pid)
+        params = {"path": PATH}
+        preview = api(pid, "/card-instances/preview")
+        raw = api(pid, "/files/raw")
+        with client.websocket_connect(api(pid, "/card-sources/stream")) as ws:
+            assert ws.receive_json()["type"] == "ready"
+            before = client.get(preview, params=params).json()
+            for price in (149, 151):
+                target = {**params, "source_id": "root"}
+                response = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+                assert response["status"] == "updated"
+                event = ws.receive_json()["event"]["data"]
+                current = client.get(preview, params=params).json()
+                assert event["data"]["quotes"] == [quote(price)]
+                assert event["revision"] == current["watch"]["revision"]
+                assert before["snapshot_at"] <= event["created_at"] <= current["snapshot_at"]
+                if price == 149:
+                    assert current["watch"] == before["watch"]
+                    doc = client.get(raw, params=params).json()
+                    doc["message"]["component"]["text"] = "Edited"
+                    assert client.put(raw, params=params, content=json.dumps(doc)).is_success
+                else:
+                    assert current["watch"]["revision"] != before["watch"]["revision"]
+
+
+def test_sources_with_the_same_decoded_target_cannot_bind_or_refresh(paths, pid):
+    with watch_gateway(paths, [quote(123)]) as client:
+        upload_board(
+            client,
+            pid,
+            _sources={
+                "left": {**SOURCE, "path": "/_cards/a~b"},
+                "right": {**SOURCE, "path": "/_cards/a~0b"},
+            },
+            _cards={"a~b": {"quotes": [quote(999)]}},
+        )
+        params = {"path": PATH}
+        raw = api(pid, "/files/raw")
+        original = client.get(raw, params=params).content
+        preview = client.get(api(pid, "/card-instances/preview"), params=params)
+        assert preview.is_success, preview.text
+        assert preview.json()["watch"] is None
+        data = preview.json()["message"]["data"]
+        assert "_sources" not in data
+        assert data["_cards"] == {"a~b": {"quotes": [quote(999)]}}
+        tasks = api(pid, "/tasks")
+        assert client.get(tasks + "/price-watch/sources", params=params).status_code == 422
+        target = {**params, "source_id": "right"}
+        assert client.post(tasks, json={"price_watch": {**RULE, **target}}).status_code == 422
+        assert client.get(tasks).json()["tasks"] == []
+        assert client.post(api(pid, "/card-sources/refresh"), json=target).status_code == 400
+        assert client.get(raw, params=params).content == original
+
+
+def test_chat_refresh_and_save_retain_conflicting_metadata_without_enabling_it(paths, pid):
+    sources = {
+        "left": {**SOURCE, "path": "/_cards/a~b"},
+        "prices": {**SOURCE, "path": "/_cards/prices"},
+        "right": {**SOURCE, "path": "/_cards/a~0b"},
+    }
+    surface = A2UISurface(
+        "legacy",
+        component={"id": "root", "component": "Text", "text": "Prices"},
+        data={"_sources": sources},
+    )
+    with watch_gateway(paths, [quote(149)]) as client:
+        send(client, pid)
+        replay(client, pid)
+        client.portal.call(gateway_of(client.app, pid).emit_event, "drafts", surface)
+        target = {"chat_id": "drafts", "surface_id": "legacy", "source_id": "prices"}
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["status"] == "updated"
+        updates = [e for e in replay(client, pid) if e["type"].endswith("CardSourceUpdated")]
+        message = snapshot_message(surface.to_dict())
+        message["data"] = updates[-1]["data"]["data"]
+        assert message["data"]["_sources"] == sources
+        saved = client.post(
+            api(pid, "/chats/drafts/card-instances/save"),
+            json={"surface_id": "legacy", "message": message, "path": PATH, "request_id": "copy"},
+        )
+        assert saved.is_success, saved.text
+        raw = client.get(api(pid, "/files/raw"), params={"path": PATH}).content
+        assert yaml.safe_load(raw)["message"]["data"]["_sources"] == sources
+        preview = client.get(api(pid, "/card-instances/preview"), params={"path": PATH}).json()
+        assert preview["watch"]["sources"] == {"prices": ["AAPL", "NVDA"]}
+
+
+def test_overlapping_sources_leave_an_independent_sibling_usable(paths, pid):
+    with watch_gateway(paths, [quote(123)], [quote(149)]) as client:
+        sibling = {**SOURCE, "path": "/_cards/prices"}
+        upload_board(
+            client,
+            pid,
+            _sources={
+                "left": {**SOURCE, "path": "/_cards/a~b"},
+                "prices": sibling,
+                "right": {**SOURCE, "path": "/_cards/a~0b"},
+            },
+            _cards={"a~b": {"quotes": [quote(999)]}},
+        )
+        params = {"path": PATH}
+        raw = api(pid, "/files/raw")
+        original = client.get(raw, params=params).content
+        preview = api(pid, "/card-instances/preview")
+        opened = client.get(preview, params=params).json()
+        assert opened["message"]["data"]["_sources"] == {"prices": sibling}
+        tasks = api(pid, "/tasks")
+        picker = client.get(tasks + "/price-watch/sources", params=params).json()
+        assert picker == opened["watch"]
+        assert picker["sources"] == {"prices": ["AAPL", "NVDA"]}
+        refresh = api(pid, "/card-sources/refresh")
+        for name in ("left", "right"):
+            draft = watch_draft({**RULE, "source_id": name}, picker)
+            assert client.post(tasks, json=draft).status_code == 422
+            assert client.post(refresh, json={**params, "source_id": name}).status_code == 400
+        target = {**params, "source_id": "prices", "preview_revision": opened["revision"]}
+        event = client.post(refresh, json=target).json()["events"][0]["data"]
+        assert event["data"]["_cards"]["prices"]["quotes"] == [quote(123)]
+        assert event["data"]["_sources"] == {"prices": sibling}
+        draft = watch_draft({**RULE, "source_id": "prices"}, picker)
+        tid = client.post(tasks, json=draft).json()["task"]["id"]
+        assert check_now(client, pid, tid)["summary"] == "Baseline: NVDA: 149 USD"
+        data = client.get(preview, params=params).json()["message"]["data"]
+        assert data["_cards"]["a~b"] == {"quotes": [quote(999)]}
+        assert data["_sources"] == {"prices": sibling}
+        assert client.get(raw, params=params).content == original
 
 
 @pytest.mark.parametrize("left", [{"quotes": [quote(999)]}, None])
@@ -1587,9 +1881,9 @@ def test_selects_only_the_named_nested_source(paths, pid, left):
             pid,
             _sources={
                 "left": {**SOURCE, "path": "/_cards/left"},
-                "right": {**SOURCE, "path": "/_cards/a~1b"},
+                "right": {**SOURCE, "path": "/_cards/a~1b~01"},
             },
-            _cards={"left": left, "a/b": {}},
+            _cards={"left": left, "a/b~1": {}},
         )
         options = client.get(api(pid, "/tasks/price-watch/sources"), params={"path": PATH})
         assert options.is_success, options.text
@@ -1604,20 +1898,83 @@ def test_selects_only_the_named_nested_source(paths, pid, left):
             "data"
         ]
         assert data["_cards"]["left"] == left
-        assert data["_cards"]["a/b"]["quotes"] == [quote(123.456)]
+        assert data["_cards"]["a/b~1"]["quotes"] == [quote(123.456)]
 
 
-def test_replacing_the_instance_during_a_check_discards_the_sample(paths, pid):
-    async def replaced(**args):
-        (paths.profile_dir(pid) / "workspace" / PATH).write_text(price_board())
-        return json.dumps({"title": "Markets", "source": "Yahoo Finance", "quotes": [quote(149)]})
+def test_check_from_saved_composite_changes_only_the_selected_file_source(paths, pid):
+    nodes = [
+        {"id": "root", "component": "Column", "children": ["left", "right"]},
+        {"id": "left", "component": "Text", "text": "First"},
+        {"id": "right", "component": "Text", "text": "Second"},
+    ]
+    data = {
+        "_cards": {"left": {"quotes": [quote(999)]}, "right": {"quotes": [quote(150)]}},
+        "_sources": {
+            "left": {**SOURCE, "path": "/_cards/left", "parameters": {"tickers": "NVDA"}},
+            "right": {**SOURCE, "path": "/_cards/right"},
+        },
+    }
+    surface = A2UISurface("pair", component={**nodes[0], "_components": nodes}, data=data)
+    with watch_gateway(paths, [quote(149)]) as client:
+        send(client, pid)
+        replay(client, pid)
+        client.portal.call(gateway_of(client.app, pid).emit_event, "drafts", surface)
+        message = snapshot_message(surface.to_dict())
+        saved = client.post(
+            api(pid, "/chats/drafts/card-instances/save"),
+            json={"surface_id": "pair", "message": message, "path": PATH, "request_id": "save"},
+        )
+        assert saved.is_success, saved.text
+        chat = replay(client, pid)
+        raw = api(pid, "/files/raw")
+        original = client.get(raw, params={"path": PATH}).content
+        preview = api(pid, "/card-instances/preview")
+        params = {"path": PATH}
+        before = client.get(preview, params=params).json()
+        assert before["watch"]["sources"] == {"left": ["NVDA"], "right": ["AAPL", "NVDA"]}
+        rule = {**RULE, "source_id": "right"}
+        draft = watch_draft(rule, before["watch"])
+        task = client.post(api(pid, "/tasks"), json=draft).json()["task"]
+        assert client.post(api(pid, "/cards/suppress?name=MarketBoard")).is_success
+        assert check_now(client, pid, task["id"])["summary"] == "Baseline: NVDA: 149 USD"
+        after = client.get(preview, params=params).json()
+        before["message"]["data"]["_cards"]["right"] = {
+            "title": "Markets",
+            "source": "Yahoo Finance",
+            "quotes": [quote(149)],
+        }
+        assert after.pop("snapshot_at") >= before.pop("snapshot_at")
+        assert after == before
+        assert client.get(raw, params={"path": PATH}).content == original
+        assert replay(client, pid) == chat
 
-    with watch_gateway(paths, provider=replaced) as client:
-        upload_board(client, pid)
-        task = client.post(api(pid, "/tasks"), json={"price_watch": RULE}).json()["task"]
-        run = check_now(client, pid, task["id"])
-        assert run["status"] == "failed" and "changed" in run["error"]
-        assert run["price_sample"] is None and run["seen"]
+
+@pytest.mark.parametrize("change", ["edit", "replace", "delete"])
+def test_changing_the_instance_during_a_check_discards_the_sample(paths, pid, change):
+    quotes = DeferredQuote(149)
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, quotes=[quote(151)])
+        tasks = api(pid, "/tasks")
+        tid = client.post(tasks, json={"price_watch": RULE}).json()["task"]["id"]
+        run = client.post(f"{tasks}/{tid}/run").json()["run"]
+        assert quotes.pending.wait(5)
+        raw = api(pid, "/files/raw")
+        params = {"path": PATH}
+        original = client.get(raw, params=params).content
+        if change == "edit":
+            assert client.put(raw, params=params, content=original + b"\n").is_success
+        else:
+            assert client.delete(raw, params=params).is_success
+            if change == "replace":
+                upload_instance(client, pid, PATH, original)
+        quotes.release.set()
+        failed = wait_for_run(client, pid, run)
+        assert failed["status"] == "failed" and "recreate" in failed["error"]
+        assert failed["price_sample"] is None and failed["seen"]
+        assert "recreate" in check_now(client, pid, tid)["error"]
+        if change != "delete":
+            opened = client.get(api(pid, "/card-instances"), params=params).json()
+            assert opened["message"]["data"]["quotes"] == [quote(151)]
 
 
 def test_legacy_prompt_task_still_runs_a_turn(paths):

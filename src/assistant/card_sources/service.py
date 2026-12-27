@@ -7,6 +7,7 @@ import inspect
 import json
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,6 @@ from ag2.stream import MemoryStream
 from assistant.card_instances import (
     InstanceError,
     check_json,
-    read_instance,
     read_versioned_instance,
 )
 from assistant.card_sources.runtime import execute_source
@@ -27,12 +27,15 @@ from assistant.card_sources.schema import (
     TIMEOUT,
     CardSource,
     bind_arguments,
+    source_view,
     sources_from,
 )
+from assistant.card_sources.watch import watchable_sources
 from assistant.cards import validate_card_data
 from assistant.cards.bundled.marketboard import fetch_quotes, quote_float
 from assistant.cards.bundled.weatherpanel import fetch_weather
 from assistant.events import A2UISurface, A2UISurfaceDataUpdated, CardSourceUpdated
+from assistant.gateway.schemas.card_instance import CardInstanceResponse
 from assistant.secrets import SecretStore
 from assistant.workspace import etag_for_path, write_text
 
@@ -43,6 +46,13 @@ async def weather(**args):
 
 async def quotes(**args):
     return await asyncio.to_thread(fetch_quotes, **args)
+
+
+@dataclass(frozen=True)
+class WatchSelection:
+    instance: CardInstanceResponse
+    revision: str
+    sources: dict[str, list[str]]
 
 
 class CardSources:
@@ -85,7 +95,10 @@ class CardSources:
     def with_approval(self, event: CardSourceUpdated) -> CardSourceUpdated:
         """Project current consent onto a live or retained source event."""
         projected = copy.copy(event)
-        source = sources_from(event.data).get(event.source_id)
+        sources = sources_from(event.data)
+        if event.path:
+            projected.data = source_view(event.data, sources)
+        source = sources.get(event.source_id)
         projected.approval_required = self.requires_approval(source) if source else True
         return projected
 
@@ -94,18 +107,40 @@ class CardSources:
         config = self.config()
         return read_versioned_instance(config.workspace_dir, path, unlinked_from=config.root_dir)
 
+    def watch_selection(self, path: str, *, preview: bool = False) -> WatchSelection:
+        """Derive watchable symbols from the authored revision before applying preview data."""
+        try:
+            envelope, revision = self.watch_target(path)
+        except OSError as exc:
+            raise ValueError("Cannot open the saved Card instance in this Profile's Files") from exc
+        data = envelope.message.data
+        sources = sources_from(data)
+        if not sources and data.get(SOURCE_KEY):
+            raise ValueError("Sources must own independent data targets")
+        options = watchable_sources(data, sources)
+        if preview:
+            envelope = self._with_overlay(path, envelope, revision)
+            envelope.message.data = source_view(envelope.message.data, sources)
+        return WatchSelection(instance=envelope, revision=revision, sources=options)
+
     def saved_target(self, path: str, *, for_watch: bool = False):
         if for_watch:
             envelope, revision = self.watch_target(path)
         else:
             envelope, revision = read_versioned_instance(self.config().workspace_dir, path)
+        return self._with_overlay(path, envelope, revision), revision
+
+    def _with_overlay(self, path: str, envelope, revision: str):
         cached = self.overlays.get(path)
         if cached and cached[0] == revision:
             envelope.message.data = copy.deepcopy(cached[1])
-        return envelope, revision
+        return envelope
 
-    def file_instance(self, path: str):
-        return self.saved_target(path)[0]
+    def file_preview(self, path: str):
+        envelope, revision = self.saved_target(path)
+        data = envelope.message.data
+        envelope.message.data = source_view(data, sources_from(data))
+        return envelope, revision
 
     async def _target(
         self, *, path="", chat_id="", surface_id="", for_watch=False
@@ -154,7 +189,17 @@ class CardSources:
 
     async def refresh_saved(self, source_id: str, path: str, revision: str) -> dict:
         """Return only the refreshed source's data from the pinned saved instance."""
-        event = await self.refresh(source_id, path=path, expected_revision=revision)
+        try:
+            event = await self.refresh(source_id, path=path, expected_revision=revision)
+            if event.status == "discarded":
+                raise InstanceError(event.error)
+        except (InstanceError, OSError) as exc:
+            reason = (
+                str(exc)[:400]
+                if isinstance(exc, InstanceError)
+                else "Saved Card instance unavailable"
+            )
+            raise ValueError(f"{reason}; recreate the price watch from Files") from exc
         if event.status != "updated":
             raise ValueError(event.error or "Source refresh failed")
         source = sources_from(event.data)[source_id]
@@ -165,17 +210,33 @@ class CardSources:
         source_id: str,
         *,
         trigger: str = "manual",
+        preview_revision: str | None = None,
         expected_revision: str | None = None,
         **target,
     ) -> CardSourceUpdated:
         if expected_revision is not None:
             target["for_watch"] = True
         data, revision, surface = await self._target(**target)
+        if expected_revision is not None and revision != expected_revision:
+            raise InstanceError("Saved Card instance changed", 409)
+        if preview_revision is not None and revision != preview_revision:
+            return CardSourceUpdated(
+                surface,
+                source_id=source_id,
+                path=target.get("path", ""),
+                revision=preview_revision,
+                status="discarded",
+                error="Saved Card instance changed",
+            )
         source = sources_from(data).get(source_id)
         if source is None:
+            if source_id in data.get(SOURCE_KEY, {}):
+                raise InstanceError("Sources must own independent data targets")
             raise InstanceError("Source not found on this instance", 404)
-        if expected_revision is not None and revision != expected_revision:
-            raise InstanceError("Saved card changed; recreate the price watch", 409)
+        if target.get("path") and source.code and trigger != "manual" and not preview_revision:
+            raise InstanceError("Reload the saved Card instance before automatic refresh", 409)
+        if expected_revision is not None and source.tool != "get_quotes":
+            raise InstanceError("Source is not a quotes provider", 409)
         key = (target.get("path", ""), target.get("chat_id", ""), surface, source_id, revision)
         cached = self.automatic_results.get(key)
         if (
@@ -186,8 +247,7 @@ class CardSources:
         ):
             event = copy.copy(cached[1])
             event.data = data
-            event.approval_required = self.requires_approval(source)
-            return event
+            return self.with_approval(event)
         joined = key in self.pending
         if not joined:
             self.pending[key] = asyncio.create_task(
@@ -291,6 +351,7 @@ class CardSources:
                 surface,
                 source_id=source_id,
                 path=target.get("path", ""),
+                revision=revision if target.get("path") else "",
                 status=status,
                 error=error,
                 data=result_data,
@@ -298,9 +359,14 @@ class CardSources:
             )
             return await self._publish(event, target.get("chat_id", ""), emit)
 
-    async def approve(self, source_id, code_version, approved, secrets, **target):
+    async def approve(
+        self, source_id, code_version, approved, secrets, *, preview_revision=None, **target
+    ):
         async with self.gateway.event_transaction() as emit:
             data, revision, surface = await self._target(**target)
+            if preview_revision is not None and revision != preview_revision:
+                raise InstanceError("Saved Card instance changed. Reopen it to review.", 409)
+            previous_revision = ""
             source = sources_from(data).get(source_id)
             if source is None or not source.code:
                 raise InstanceError("Custom source not found", 404)
@@ -322,18 +388,24 @@ class CardSources:
                 data[SOURCE_KEY][source_id]["secrets"] = secrets
                 if target.get("path"):
                     path = target["path"]
-                    envelope = read_instance(self.config().workspace_dir, path)
-                    envelope.message.data = data
                     root = self.config().workspace_dir
+                    token = etag_for_path(Path(root) / path)
+                    envelope, previous_revision = read_versioned_instance(root, path)
+                    if previous_revision != revision:
+                        raise InstanceError("Instance changed before approval was saved", 409)
+                    envelope.message.data = data
                     status, _ = write_text(
                         root,
                         path,
                         yaml.safe_dump(envelope.model_dump(), sort_keys=False),
-                        base_token=etag_for_path(Path(root) / path),
+                        base_token=token,
                     )
                     if status != "ok":
                         raise InstanceError("Instance changed before approval was saved", 409)
                     self.overlays.pop(path, None)
+                    saved, revision = read_versioned_instance(root, path)
+                    if saved != envelope:
+                        raise InstanceError("Instance changed while saving approval", 409)
             else:
                 consent.pop(code_version, None)
             location = self._consent_path()
@@ -346,6 +418,8 @@ class CardSources:
                     surface,
                     source_id=source_id,
                     path=target.get("path", ""),
+                    revision=revision if target.get("path") else "",
+                    previous_revision=previous_revision,
                     status="configured",
                     data=data,
                     code_version=code_version,

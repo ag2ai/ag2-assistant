@@ -1,6 +1,7 @@
 """Profile-scoped instance Save and validated Files previews."""
 
 import json
+import time
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -8,8 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from assistant.card_instances import InstanceError
 from assistant.gateway.profile_manager import ProfileRuntime
+from assistant.gateway.routes.common import price_watch_sources
 from assistant.gateway.routes.deps import GatewayDeps
-from assistant.gateway.schemas.card_instance import CardInstanceResponse, CardInstanceSaveResponse
+from assistant.gateway.schemas.card_instance import (
+    CardInstancePreview,
+    CardInstanceResponse,
+    CardInstanceSaveResponse,
+)
 from assistant.workspace import _MAX_WRITE_BYTES
 
 
@@ -47,13 +53,38 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
         except OSError as exc:
             return JSONResponse({"error": f"File could not be saved: {exc}"}, status_code=500)
 
-    @r.get("/card-instances", response_model=CardInstanceResponse)
-    async def get_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
+    def saved_target(path: str, runtime: ProfileRuntime):
         try:
-            return runtime.require_gateway().card_sources.file_instance(path)
+            return runtime.require_gateway().card_sources.file_preview(path)
         except InstanceError as exc:
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
         except OSError as exc:
             return JSONResponse({"error": f"File could not be read: {exc}"}, status_code=400)
+
+    @r.get("/card-instances", response_model=CardInstanceResponse)
+    async def get_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
+        result = saved_target(path, runtime)
+        return result if isinstance(result, JSONResponse) else result[0]
+
+    @r.get("/card-instances/preview", response_model=CardInstancePreview)
+    async def preview_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
+        sources = runtime.require_gateway().card_sources
+        try:
+            selection = sources.watch_selection(path, preview=True)
+        except ValueError:
+            # Fall back to an ordinary Files preview for unbindable paths.
+            result = saved_target(path, runtime)
+            if isinstance(result, JSONResponse):
+                return result
+            instance, revision = result
+            return CardInstancePreview(
+                message=instance.message, revision=revision, snapshot_at=time.time(), watch=None
+            )
+        return CardInstancePreview(
+            message=selection.instance.message,
+            revision=selection.revision,
+            snapshot_at=time.time(),
+            watch=price_watch_sources(selection),
+        )
 
     return r

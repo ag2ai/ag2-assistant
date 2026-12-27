@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack, tick } from 'svelte'
+  import { onMount, untrack, tick, type Snippet } from 'svelte'
   import { api } from '../../transport/api/index.ts'
   import { profileEpoch } from '../../store.ts'
   import { errText } from '../../lib/errors.ts'
@@ -7,31 +7,57 @@
   import type { WireEvent } from '../../schemas/events.ts'
   import type { Secret } from '../../schemas/secret.ts'
 
-  let { source, refreshState, target, onEvent, showControls = true, refreshOnLoad = false }: { source: CardSource; refreshState?: CardSourceEvent; target: SourceTarget; onEvent: (event: WireEvent) => void; showControls?: boolean; refreshOnLoad?: boolean } = $props()
+  type Props = {
+    children?: Snippet
+    source: CardSource
+    refreshState?: CardSourceEvent
+    target: SourceTarget
+    onEvent: (event: WireEvent) => void
+    showControls?: boolean
+    refreshOnLoad?: boolean
+    previewRevision?: string
+    autoRefresh?: boolean
+  }
+  let { source, refreshState, target, onEvent, children, showControls = true, refreshOnLoad = false,
+    previewRevision, autoRefresh = true }: Props = $props()
   let element: HTMLDivElement
   let dialog: HTMLDialogElement
   let visible = $state(false)
   let tabVisible = $state(true)
   let busy = $state(false)
+  let approving = $state(false)
   let error = $state('')
   let version = $state('')
+  let reviewedRevision: string | undefined
   let keys: Secret[] = $state([])
   let selected: Record<string, string> = $state({})
   const needsApproval = $derived(!!source.code && !!refreshState?.approval_required)
   const controlsVisible = $derived(showControls || needsApproval || !!error || !!refreshState?.error)
   const scheduleKey = $derived(JSON.stringify([target, source]))
-  const canPoll = $derived(!refreshState?.approval_required)
+  const canPoll = $derived(autoRefresh && !approving && !refreshState?.approval_required)
   let disposed = false
+
+  $effect(() => {
+    void previewRevision
+    error = ''
+  })
 
   async function refresh(trigger: 'manual' | 'shown' | 'interval' = 'manual') {
     if (busy || disposed) return
     const epoch = $profileEpoch
+    const revision = previewRevision
     busy = true; error = ''
     try {
-      const response = await api.refreshCardSource(target, trigger)
+      if (target.path && !revision) throw new Error('Reopen the saved Card instance to refresh it.')
+      const response = await api.refreshCardSource(target, trigger, revision)
       if (disposed || epoch !== $profileEpoch) return
       for (const event of response.events) onEvent(event)
-    } catch (cause) { if (!disposed && epoch === $profileEpoch) error = errText(cause) }
+      if (target.path && response.status === 'discarded' && revision === previewRevision) {
+        error = 'Saved Card instance changed. Reopen it to refresh.'
+      }
+    } catch (cause) {
+      if (!disposed && epoch === $profileEpoch && revision === previewRevision) error = errText(cause)
+    }
     finally { busy = false }
   }
 
@@ -62,6 +88,7 @@
     if (!refreshState?.code_version) { await refresh(); await tick() }
     if (!refreshState?.code_version) return
     version = refreshState.code_version
+    reviewedRevision = previewRevision
     selected = { ...source.secrets }
     dialog.showModal()
     try { keys = (await api.secrets()).secrets }
@@ -70,16 +97,19 @@
 
   async function approve(approved: boolean) {
     const epoch = $profileEpoch
-    busy = true; error = ''
+    approving = true; busy = true; error = ''
     try {
       const bindings = Object.fromEntries(Object.entries(selected).filter(([, value]) => value))
-      const response = await api.approveCardSource(target, version, approved, bindings)
+      const response = await api.approveCardSource(target, version, approved, bindings, reviewedRevision)
       if (disposed || epoch !== $profileEpoch) return
       for (const event of response.events) onEvent(event)
       dialog.close()
-      if (approved) { busy = false; await refresh() }
+      if (approved && refreshOnLoad) {
+        await tick()
+        busy = false; await refresh()
+      }
     } catch (cause) { error = errText(cause) }
-    finally { busy = false }
+    finally { approving = false; busy = false }
   }
 </script>
 
@@ -87,6 +117,7 @@
   {#if controlsVisible}
     <span>{source.tool === 'get_weather' ? 'Weather' : source.tool === 'get_quotes' ? 'Quotes' : 'Custom source'}</span>
     <button class="open" disabled={busy} onclick={() => refresh()}>{busy ? 'Refreshing…' : 'Refresh'}</button>
+    {@render children?.()}
     {#if needsApproval}<button class="open" disabled={busy} onclick={review}>Review source</button>{/if}
     {#if error || refreshState?.error}<span role="alert">{error || refreshState?.error}</span>{/if}
   {/if}

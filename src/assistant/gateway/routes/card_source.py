@@ -20,6 +20,7 @@ class SourceTarget(BaseModel):
     chat_id: str = Field(default="", max_length=200)
     surface_id: str = Field(default="", max_length=200)
     source_id: str = Field(min_length=1, max_length=200)
+    preview_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class SourceApproval(SourceTarget):

@@ -433,10 +433,16 @@ def test_explicit_file_reference_in_chat_reads_current_instance(paths):
         )
         assert reference["file_path"] == "reading.card-instance.yaml"
         assert reference["data"]["summary"] == "Last good"
+        revision = reference["file_revision"]
+        assert revision and view(client, pid)["sources"]["first"]["revision"] == revision
         assert (
             client.post(
                 api(pid, "/card-sources/refresh"),
-                json={"path": reference["file_path"], "source_id": "root"},
+                json={
+                    "path": reference["file_path"],
+                    "source_id": "root",
+                    "preview_revision": revision,
+                },
             ).status_code
             == 200
         )
@@ -450,6 +456,17 @@ def test_explicit_file_reference_in_chat_reads_current_instance(paths):
             view(client, pid)["message"]["data"]["_cards"]["first"]["summary"]
             == reference["data"]["summary"]
         )
+        assert reference["file_revision"] == revision
+        path = reference["file_path"]
+        raw = api(pid, "/files/raw")
+        document = client.get(raw, params={"path": path}).content
+        assert client.put(raw, params={"path": path}, content=document).is_success
+        stale = client.post(
+            api(pid, "/card-sources/refresh"),
+            json={"path": path, "source_id": "root", "preview_revision": revision},
+        )
+        assert stale.json()["status"] == "discarded"
+        assert view(client, pid)["message"]["data"]["_cards"]["first"]["summary"] == "Last good"
         assert (
             client.delete(
                 api(pid, "/files/raw"), params={"path": reference["file_path"]}

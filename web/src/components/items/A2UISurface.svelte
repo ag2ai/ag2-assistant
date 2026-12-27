@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { untrack, type Snippet } from 'svelte'
   import { CardSourceSocket } from '../../transport/cardSourceSocket.ts'
   import { api } from '../../transport/api/index.ts'
   import { asComponent, asComponents } from '../../lib/a2ui.ts'
   import { profileEpoch } from '../../store.ts'
-  import { cardSources, projectSourceEvent } from '../../lib/cardSources.ts'
+  import { cardSources, projectSourceEvent, sameSourceCode } from '../../lib/cardSources.ts'
   import CardSourceControls from './CardSourceControls.svelte'
   import type { WireEvent } from '../../schemas/events.ts'
   import Icon from '../Icon.svelte'
@@ -20,8 +20,16 @@
   import { thread } from '../../store.ts'
   import type { ThreadItem } from '../../schemas/events.ts'
 
-  type Props = { item: Extract<ThreadItem, { kind: 'a2ui' }>; passive?: boolean; filePath?: string }
-  let { item, passive = false, filePath = '' }: Props = $props()
+  type Props = {
+    item: Extract<ThreadItem, { kind: 'a2ui' }>
+    passive?: boolean
+    filePath?: string
+    previewRevision?: string
+    openedSources?: ReturnType<typeof cardSources>
+    onFileSource?: (event: WireEvent) => void
+    sourceAction?: Snippet<[string]>
+  }
+  let { item, passive = false, filePath = '', previewRevision, openedSources, onFileSource, sourceAction }: Props = $props()
   const linkedPath = $derived(item.filePath || '')
   const fileTarget = $derived(filePath || linkedPath)
   const readOnly = $derived(passive || !!linkedPath)
@@ -84,8 +92,8 @@
     const stream = new CardSourceSocket({
       onEvent: event => { if (!stale && epoch === $profileEpoch) sourceEvent(event) },
       onReady: () => {
-        void api.cardInstance(path).then(instance => {
-          if (stale || epoch !== $profileEpoch) return
+        void api.previewCardInstance(path).then(instance => {
+          if (stale || epoch !== $profileEpoch || instance.revision !== item.fileRevision) return
           const message = instance.message
           item = { ...item, fileSurfaceId: message.surface_id, component: asComponent(message.component),
             components: asComponents(message.component._components), data: message.data }
@@ -112,7 +120,12 @@
 </script>
 
 {#snippet sourceControls(id: string)}
-  <CardSourceControls source={sources[id]} refreshState={item.sourceStates?.[id]} target={fileTarget ? { path: fileTarget, source_id: id } : { chat_id: $thread.chat, surface_id: item.surfaceId, source_id: id }} onEvent={sourceEvent} />
+  <CardSourceControls source={sources[id]} refreshState={item.sourceStates?.[id]} previewRevision={previewRevision ?? item.fileRevision}
+    autoRefresh={!openedSources || !sources[id].code || sameSourceCode(openedSources[id], sources[id])}
+    target={fileTarget ? { path: fileTarget, source_id: id } : { chat_id: $thread.chat, surface_id: item.surfaceId, source_id: id }}
+    onEvent={onFileSource ?? sourceEvent}>
+    {@render sourceAction?.(id)}
+  </CardSourceControls>
 {/snippet}
 
 {#if isComposingUpdate}

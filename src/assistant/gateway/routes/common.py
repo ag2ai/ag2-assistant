@@ -10,12 +10,18 @@ from pathlib import Path
 
 from fastapi import Depends
 
+from assistant.card_sources.service import WatchSelection
 from assistant.cards import CARD_SUFFIX, CardStateStore, bundled_cards_dir
 from assistant.config import Config
 from assistant.folders import READ, READ_WRITE
 from assistant.gateway.profile_manager import ProfileManager, ProfileRuntime
+from assistant.gateway.schemas.task import PriceWatchSources
 from assistant.hitl import DurableAsker, GatewayAsker, NullAsker
 from assistant.state_store import DISABLE_OWN, ORIGIN_PROFILE
+
+
+def price_watch_sources(selection: WatchSelection) -> PriceWatchSources:
+    return PriceWatchSources(revision=selection.revision, sources=selection.sources)
 
 
 def with_card_sources(get_runtime, *, tools=None, executor=None):

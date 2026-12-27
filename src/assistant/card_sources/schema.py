@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
@@ -94,15 +95,20 @@ class CardSource(SourceDefinition):
         bind_arguments(self.args, self.parameters)
         return self
 
+    @property
+    def target_path(self) -> tuple[str, ...]:
+        """Decode JSON Pointer tokens, with an empty tuple for the message root."""
+        return tuple(
+            part.replace("~1", "/").replace("~0", "~") for part in self.path.split("/")[1:]
+        )
+
     def target_data(self, data: dict, *, create: bool = False) -> dict:
         """Locate the root or nested Card that owns the source fields."""
         target = data
-        if self.path:
-            for part in self.path.lstrip("/").split("/"):
-                name = part.replace("~1", "/").replace("~0", "~")
-                target = target.setdefault(name, {}) if create else target.get(name, {})
-                if not isinstance(target, dict):
-                    raise ValueError("Source data target is not an object")
+        for name in self.target_path:
+            target = target.setdefault(name, {}) if create else target.get(name, {})
+            if not isinstance(target, dict):
+                raise ValueError("Source data target is not an object")
         return target
 
     @property
@@ -127,14 +133,29 @@ def bind_arguments(value: Any, parameters: dict) -> Any:
 
 
 def sources_from(data: dict) -> dict[str, CardSource]:
-    """Strictly decode retained metadata without inferring an executable source."""
+    """Return only sources that exclusively own their decoded data target."""
     raw = data.get(SOURCE_KEY, {})
     if not isinstance(raw, dict) or len(raw) > 32:
         raise ValueError("Source metadata must contain at most 32 named sources")
     if any(not isinstance(name, str) or not name or len(name) > 200 for name in raw):
         raise ValueError("Invalid source identity")
     sources = {name: CardSource.model_validate(item) for name, item in raw.items()}
-    paths = [source.path for source in sources.values()]
-    if len(paths) != len(set(paths)) or ("" in paths and len(paths) > 1):
-        raise ValueError("Sources must own independent data targets")
-    return sources
+    if len(sources) < 2:
+        return sources
+    owners = Counter(source.target_path for source in sources.values())
+    if () in owners:
+        return {}
+    return {name: source for name, source in sources.items() if owners[source.target_path] == 1}
+
+
+def source_view(data: dict, sources: dict[str, CardSource]) -> dict:
+    """Hide conflicting controls in a projection, preserving the authored metadata."""
+    raw = data.get(SOURCE_KEY, {})
+    if len(sources) == len(raw):
+        return data
+    result = data.copy()
+    if sources:
+        result[SOURCE_KEY] = {name: raw[name] for name in sources}
+    else:
+        result.pop(SOURCE_KEY)
+    return result

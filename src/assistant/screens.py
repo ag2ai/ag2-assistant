@@ -80,7 +80,7 @@ def list_screens(root: str | os.PathLike[str]) -> ScreenListResponse:
 def load_screen(root: str | os.PathLike[str], path: str, instances) -> ScreenResponse:
     """Expand references from the current Profile without catalog or Chat dependencies."""
     document = decode_screen(read_document(root, path, SCREEN_SUFFIX))
-    return expand_screen(document, path, instances.file_instance)
+    return expand_screen(document, path, instances.file_preview)
 
 
 def rename_screen(root: str | os.PathLike[str], path: str, title: str) -> ScreenRow:
@@ -108,7 +108,7 @@ def rename_screen(root: str | os.PathLike[str], path: str, title: str) -> Screen
 
 
 def expand_screen(
-    document: ScreenDocument, path: str, read: Callable[[str], CardInstanceResponse]
+    document: ScreenDocument, path: str, read: Callable[[str], tuple[CardInstanceResponse, str]]
 ) -> ScreenResponse:
     """Compose one validated document with the retained instance messages it names."""
     nodes = []
@@ -122,7 +122,7 @@ def expand_screen(
         slot, target = node["id"], node["path"]
         if target not in envelopes:
             envelopes[target] = read(target)
-        envelope = envelopes[target]
+        envelope, revision = envelopes[target]
         message = envelope.message
         original = message.component.get("_components", [message.component])
         original = [
@@ -140,6 +140,7 @@ def expand_screen(
                 slot=slot,
                 path=target,
                 surface_id=message.surface_id,
+                revision=revision,
                 source_id=source_id,
                 source=source.model_dump(),
             )

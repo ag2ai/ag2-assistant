@@ -3,7 +3,7 @@
 
 import { get, writable, type Writable } from 'svelte/store'
 import type { AguiEvent } from './schemas/agui.ts'
-import { thread, runInfo, chats, screenRows, tasks, inquiries, inspectorEvents, viewer, profiles, profileEpoch, chatModel, refreshFiles } from './store.ts'
+import { thread, runInfo, chats, screenRows, tasks, inquiries, inspectorEvents, viewer, profiles, profileEpoch, pendingPriceWatch, chatModel, refreshFiles } from './store.ts'
 import type { ThreadKind } from './store.ts'
 import { NO_CHAT_MODEL, openedChat, sentFirstMessage } from './lib/chatModel.ts'
 import { ChatWatch, runChat } from './transport/agui.ts'
@@ -364,6 +364,7 @@ function resetProfileState(): void {
   chats.set([])
   screenRows.set([])
   tasks.set([])
+  pendingPriceWatch.set(null)
   runInfo.set(null)
   inquiries.set([])
   inspectorEvents.set([])
