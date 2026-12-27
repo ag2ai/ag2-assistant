@@ -207,6 +207,11 @@ class CardSources:
                     self.automatic_results.pop(next(iter(self.automatic_results)))
                 self.automatic_results[key] = (time.monotonic(), copy.deepcopy(result))
             return result
+        except asyncio.CancelledError:
+            # Keep the watch serialized until its shared request can no longer serve a retry.
+            if expected_revision is not None and not task.done():
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            raise
         finally:
             if task.done() and self.pending.get(key) is task:
                 self.pending.pop(key)

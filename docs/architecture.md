@@ -202,19 +202,38 @@ replacing the retired auto-seeded `repo-files` MCP.
 
 ### 5.5 Task subsystem — `src/assistant/tasks/*`, `gateway/tasks_service.py`
 
-A **Task** is standing configuration — name, prompt, optional per-task model,
-schedule, paused — nothing more. A **Run** is one execution of it, and its
-transcript is an ordinary chat on the run's own stream (`task-run:{run_id}`):
+A **Task** is a standing prompt or a Price Watch. A **Run** is one execution
+of it. A prompt Run has an ordinary chat on its own stream (`task-run:{run_id}`):
 a run *is* a chat the user can open live, steer mid-run with a normal message,
 stop, or keep talking to after it finishes. There is no separate planner,
-subtask tree, deliverable, or intake step — a run is one agent turn.
+subtask tree, deliverable, or intake step — a prompt Run is one agent turn.
+
+A [Price Watch](usage.md#price-watches) checks its saved Card source manually,
+without a Chat or Turn. Checks serialize per Watch across Gateways. The last
+valid observation in settlement order supplies the comparison, independently of
+read status and delivery. `/watch-runs/{task_id}/` indexes Run IDs, not prices.
+New Watch Run keys also identify their Task. Startup restores missing index
+links and adopts existing flat Run IDs. If a legacy Run has no readable owner,
+unindexed Watches fail closed until it is repaired and adoption resumes on
+restart. Checks enumerate keys but only decode that Watch’s Run documents.
+
+A false-to-true crossing saves the sample and non-conversational `WatchTriggered`
+together in the Run. This is the outbox: the Run stays `running` until its event
+is durable in `chats.db`, then becomes `completed` and unread in `tasks.db`.
+These are separate writes. A per-Watch delivery lock serializes retries and
+startup recovery. Recovery verifies the Run's event, repairs missing or damaged
+logs without overwriting conflicting events, and finishes pending Runs. Only
+the Gateway completing the Run sends the live event through AG2. Live delivery
+is best-effort: a crash after completion can lose that notification, not replay.
+Marking a Run read changes `seen_at`, not the comparison or the event.
 
 - **`Task` / `Run`** (`tasks/model.py`) — plain dataclasses, JSON-serializable.
   `Task.schedule` is a `{kind, at, cron}` union (`manual` / `once` / `cron`; the
   UI's hourly/daily/weekly/weekdays presets all serialize to `cron`, custom cron
   passes through as-is). `Run.status` is `running` / `needs_input` / `completed`
   / `failed` / `cancelled`; `Run.trigger` records what started it (`schedule` /
-  `once` / `manual`); `Run.summary` is a cheap-model one-liner of the outcome.
+  `once` / `manual`); `Run.summary` is a cheap-model one-liner for a prompt
+  or the observed quote for a Price Watch.
 - **`TaskStore`** (`tasks/store.py`) — CRUD over two doc kinds in one
   `tasks.db` (`/tasks/{id}.json`, `/runs/{id}.json`), serialized by
   `SerialStore`. `get_task()`/`get_run()` raise `TaskStoreCorruptionError` on a

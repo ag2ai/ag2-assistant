@@ -920,9 +920,15 @@ the single-shot `ag2-assistant agent` CLI command doesn't carry task tools.)
    time of each check. The first valid price sets the baseline, even if the
    condition already holds. A failed check leaves the last valid price intact.
 
-Checks are manual. They don't call a model, open a Chat or send alerts. Recreate
-the watch to change the rule or after moving, editing or replacing the saved file.
-Deleting the watch leaves the file intact.
+An unread **Price alert** appears in **Tasks** and **History** only when a
+successful check changes the condition from false to true. For `NVDA < 150 USD`,
+`155 → 149 → unavailable → 148 → 150 → 149` gives two alerts, one at each `149`.
+The `150` check silently rearms the rule. **Mark all read** clears the unread
+count, not the alerts in History or the last comparison. Both survive a restart.
+
+Checks are manual. They don't call a model, open a Chat or send external
+notifications. Recreate the watch to change the rule or after moving, editing
+or replacing the saved file. Deleting the watch leaves the file intact.
 
 ## How It Works
 

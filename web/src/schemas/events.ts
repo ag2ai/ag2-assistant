@@ -3,6 +3,7 @@
 // unknown type falls through to the catch-all so a new backend event never
 // breaks the UI.
 import { CardSourceEvent } from './card_source.ts'
+import { PriceWatch } from './task.ts'
 import { z } from 'zod'
 import type { ToolCard } from '../lib/toolcards.ts'
 import type { A2UIComponent, A2UIData } from '../lib/a2ui.ts'
@@ -32,6 +33,9 @@ export const EventData = {
     task_id: z.string(),
     title: z.string().optional(),
     kind: z.string().optional(),
+  }),
+  WatchTriggered: PriceWatch.pick({ symbol: true, currency: true, comparison: true, threshold: true }).extend({
+    task_id: z.string(), run_id: z.string(), price: z.number(),
   }),
   TaskScheduled: z.object({
     scheduled_for: z.string().optional(),
@@ -133,7 +137,7 @@ export type EventMeta = z.infer<typeof EventMeta>
 export const HANDLED_EVENTS = [
   'ModelRequest', 'DrainedModelRequest', 'ModelMessageChunk', 'ModelResponse',
   'CompactionStarted', 'CompactionCompleted', 'CompactionFailed',
-  'ToolCallsEvent', 'TaskCreated', 'TaskScheduled', 'TaskStarted', 'TaskCompleted',
+  'ToolCallsEvent', 'TaskCreated', 'TaskScheduled', 'WatchTriggered', 'TaskStarted', 'TaskCompleted',
   'TaskFailed', 'TaskCancelled', 'SubagentTrace', 'ObserverAlert', 'DeliverableProduced',
   'ImageGenerated', 'A2UISurface', 'CardInstanceReference', 'EphemeralCard', 'CardDefinitionSaved', 'CardInstanceSaved', 'CardSourceUpdated', 'A2UISurfaceDataUpdated', 'A2UIActionSubmitted',
   'A2UIMessageEvent', 'Attachment', 'InquiryRaised', 'InquiryAnswered', 'TurnCancelled',
@@ -209,7 +213,7 @@ export type ThreadItem =
   | (ItemBase & { kind: 'user'; text: string; queued?: boolean; voice?: boolean })
   | (ItemBase & { kind: 'agent'; text: string; streaming?: boolean; continues?: boolean; empty?: boolean; voice?: boolean; feedback?: Feedback })
   | (ItemBase & { kind: 'tools'; names: { name: string; n: number }[]; runs: ToolRun[] })
-  | (ItemBase & { kind: 'note'; icon: string; text: string; alert?: boolean; observerAlert?: boolean; ends?: boolean; pending?: boolean; compactionAgent?: string; a2uiActionPending?: boolean; surfaceId?: string; savedPath?: string; saveRequestId?: string })
+  | (ItemBase & { kind: 'note'; icon: string; text: string; alert?: boolean; observerAlert?: boolean; watchRunId?: string; ends?: boolean; pending?: boolean; compactionAgent?: string; a2uiActionPending?: boolean; surfaceId?: string; savedPath?: string; saveRequestId?: string })
   | (ItemBase & { kind: 'taskcard'; taskId: string; title?: string; scheduled: boolean })
   | (ItemBase & { kind: 'subagent'; taskId: string; agent: string; objective: string; status?: string; result?: string; error?: string; items: ThreadItem[] })
   | (ItemBase & { kind: 'deliverable'; taskId?: string; deliverableId: string; description?: string; preview?: string; path?: string; feedback?: Feedback })

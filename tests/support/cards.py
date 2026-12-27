@@ -4,7 +4,9 @@
 plugin is built from, so what a test reads is what a turn would be handed.
 """
 
+import asyncio
 import json
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -109,14 +111,44 @@ def link_workspace(paths, pid):
     root.symlink_to(original, target_is_directory=True)
 
 
-def watch_gateway(paths, *samples, models=None, provider=None):
+class DeferredQuote:
+    """Hold a provider response until the test releases it from another thread."""
+
+    def __init__(self, price):
+        self.price = price
+        self.pending = threading.Event()
+        self.release = threading.Event()
+
+    async def __call__(self, **args):
+        self.pending.set()
+        assert await asyncio.to_thread(self.release.wait, 5)
+        return json.dumps({"title": "Markets", "quotes": [quote(self.price)]})
+
+
+class WatchEvents(list):
+    async def observe(self, profile, stream, event):
+        self.append(event)
+
+
+def prime_watch(client, pid, rule, *, baseline_client=None):
+    """Create a watch and complete its first check, optionally on a second Gateway."""
+    upload_board(client, pid)
+    task = client.post(api(pid, "/tasks"), json={"price_watch": rule}).json()["task"]
+    baseline = check_now(baseline_client or client, pid, task["id"])
+    assert baseline["status"] == "completed" and not baseline["watch_triggered"]
+    return task["id"]
+
+
+def watch_gateway(paths, *samples, models=None, provider=None, stream_observers=(), persist=True):
     queue = iter(samples)
 
     async def quotes(symbols):
         assert symbols == "AAPL, NVDA"
         return json.dumps({"title": "Markets", "source": "Yahoo Finance", "quotes": next(queue)})
 
-    manager = make_manager(paths, model_factory=models, persist=True)
+    manager = make_manager(
+        paths, model_factory=models, persist=persist, stream_observers=stream_observers
+    )
     return TestClient(create_app(manager, card_source_tools={"get_quotes": provider or quotes}))
 
 
@@ -135,6 +167,10 @@ def run_with_saved_board(paths, pid, quotes, scenario):
 
 def check_now(client, pid, tid):
     run = client.post(api(pid, f"/tasks/{tid}/run")).json()["run"]
+    return wait_for_run(client, pid, run)
+
+
+def wait_for_run(client, pid, run):
     deadline = time.monotonic() + 5
     while run["status"] == "running" and time.monotonic() < deadline:
         run = client.get(api(pid, f"/runs/{run['id']}")).json()["run"]

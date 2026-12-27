@@ -37,6 +37,7 @@ class RunOut(BaseModel):
     error: str
     seen: bool
     price_sample: PriceSampleOut | None = None
+    watch_triggered: bool = False
 
 
 class ScheduleOut(BaseModel):

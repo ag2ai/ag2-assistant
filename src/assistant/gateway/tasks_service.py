@@ -2,11 +2,12 @@
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+import sqlite3
+from collections.abc import Awaitable, Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from weakref import WeakValueDictionary
 
 from ag2 import Agent
 
@@ -14,8 +15,9 @@ from assistant.activity import Activity, iso_utc
 from assistant.card_sources.watch import BoundPriceWatch, PriceWatch
 from assistant.config import Config, load_config
 from assistant.connections import ConnectionStore
+from assistant.gateway.history import WatchLogConflict
 from assistant.hitl import NullAsker
-from assistant.storage import now_iso
+from assistant.observability import log_suppressed
 from assistant.system_tools import CHAT_ORIGIN
 from assistant.tasks.model import (
     RECALL_ALL,
@@ -25,10 +27,13 @@ from assistant.tasks.model import (
     RunTrigger,
     ScheduleKind,
     Task,
+    WatchFailure,
+    WatchObservation,
     manual_schedule,
     normalize_schedule,
 )
 from assistant.tasks.scheduling import compute_next_run, parse_dt, schedule_text
+from assistant.tasks.store import TaskStoreCorruptionError
 from assistant.tasks.summary import default_summarizer, suggest_task_meta, summarize_run
 
 if TYPE_CHECKING:
@@ -165,10 +170,11 @@ def _run_view(r: Run) -> dict:
         "trigger": r.trigger,
         "started_at": r.started_at,
         "ended_at": r.ended_at,
-        "summary": r.summary,
-        "error": r.error or "",
+        "summary": "" if r.pending_crossing else r.summary,
+        "error": (r.delivery_error if r.pending_crossing else r.error) or "",
         "seen": r.seen_at is not None,
-        "price_sample": r.sample_data(),
+        "price_sample": None if r.pending_crossing else r.sample_data(),
+        "watch_triggered": r.watch_event is not None and not r.pending_crossing,
     }
 
 
@@ -214,7 +220,11 @@ class TaskService:
         activity: Activity | None = None,
         refresh_retry_s: float = 1.0,
         local_timed_tasks: bool = True,
+        watch_retry_limit_s: float = 30.0,
+        watch_retry_s: float = 0.1,
     ) -> None:
+        self._watch_retry_s = watch_retry_s
+        self._watch_retry_limit_s = watch_retry_limit_s
         self.local_timed_tasks = local_timed_tasks
         self._config = config or load_config()
         self._activity = activity or Activity()
@@ -233,8 +243,8 @@ class TaskService:
         self._scheduler_lock: "SchedulerLock | None" = None
         self._scheduler_interval = scheduler_interval
         self._sem = asyncio.Semaphore(max_concurrent)
-        self._watch_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._jobs: dict[str, asyncio.Task] = {}  # run_id → executing job
+        self._watch_retries: dict[str, asyncio.Task] = {}
         self._stopping: set[str] = set()  # run ids being user-stopped
         self._gateway: "Gateway | None" = None
         self._notify = None  # async (platform, chat_id, text) -> None
@@ -311,6 +321,7 @@ class TaskService:
         await self._migrate_workdirs()
         await self._migrate_origin_connections()
         await self._migrate_recall()
+        await self._deliver_or_retry("discovery", self._recover_watch_events)
         if self.local_timed_tasks and scheduler and self._scheduler is None:
             from assistant.scheduler_lock import SchedulerLock
             from assistant.tasks import Scheduler
@@ -340,8 +351,6 @@ class TaskService:
                 # strict: a record that cannot be read must not turn into "not scheduled"
                 tasks = await self._require_store().list_tasks(strict=True)
             except Exception as exc:
-                from assistant.observability import log_suppressed
-
                 log_suppressed("scheduled activity refresh", exc)
                 if self._closed and not final:
                     return
@@ -390,8 +399,6 @@ class TaskService:
         try:
             await self._require_store().backfill_recall(_MIGRATED_RECALL)
         except Exception as exc:
-            from assistant.observability import log_suppressed
-
             log_suppressed("task recall backfill", exc)
 
     async def _migrate_origin_connections(self) -> None:
@@ -404,8 +411,6 @@ class TaskService:
             store = ConnectionStore(self._config.paths, self._config.secret_env)
             await self._require_store().rekey_origin_channels(store.first_by_platform())
         except Exception as exc:
-            from assistant.observability import log_suppressed
-
             log_suppressed("task origin connection migration", exc)
 
     async def _migrate_workdirs(self) -> None:
@@ -426,8 +431,6 @@ class TaskService:
                 with contextlib.suppress(Exception):
                     folders.grant_path(wd, mode, profile, task_id=task_id)
         except Exception as exc:
-            from assistant.observability import log_suppressed
-
             log_suppressed("task workdir migration", exc)
 
     async def refresh(self) -> None:
@@ -442,7 +445,7 @@ class TaskService:
             self._scheduler_lock.release()
             self._scheduler_lock = None
         self._closed = True
-        jobs = list(self._jobs.values())
+        jobs = [*self._jobs.values(), *self._watch_retries.values()]
         for job in jobs:
             job.cancel()
         # Await them: a job's hold is released from its done callback, and the final
@@ -557,13 +560,20 @@ class TaskService:
         task = await self._require_store().get_task(task_id)
         if task is None:
             return False
-        for r in await self._require_store().list_runs(task_id):
-            await self.stop_run(r.id)  # no-op on settled runs
-            await self._require_store().delete_run(r.id)
+        store = self._require_store()
+        for run_id in await store.owned_run_ids(task):
+            if task.price_watch:
+                with contextlib.suppress(TaskStoreCorruptionError):
+                    await self.stop_run(run_id)
+                async with store.watch_delivery_lock(task_id):
+                    await store.delete_run(run_id)
+            else:
+                await self.stop_run(run_id)
+                await store.delete_run(run_id)
             if self._gateway is not None:
                 with contextlib.suppress(Exception):
-                    await self._gateway.delete_chat(r.stream_id)
-        await self._require_store().delete_task(task_id)
+                    await self._gateway.delete_chat(f"task-run:{run_id}")
+        await store.delete_task(task_id)
         if self._gateway is not None:
             # Best-effort: a stub gateway in unit tests may have no `.permissions`
             # at all, and a real deleted task's grants are gone either way once the
@@ -580,27 +590,45 @@ class TaskService:
     async def _run_history(self, task_id: str | None = None) -> list[Run]:
         """Label each watch's first completed observation from the durable history."""
         runs = await self._require_store().list_runs(task_id)
-        first: dict[str, tuple[datetime, Run]] = {}
+        first: dict[str, Run] = {}
         for run in runs:
-            if run.price_sample is None or (ended := parse_dt(run.ended_at)) is None:
+            if run.price_sample is None:
                 continue
             run.summary = run.summary.removeprefix("Baseline: ")
-            earliest, baseline = first.setdefault(run.task_id, (ended, run))
-            if (ended, run.id) < (earliest, baseline.id):
-                first[run.task_id] = (ended, run)
-        for _, run in first.values():
+            if run.observation_order < first.setdefault(run.task_id, run).observation_order:
+                first[run.task_id] = run
+        for run in first.values():
             run.summary = "Baseline: " + run.summary
+        # Order settlements by commit. Unsequenced checks use their original start order.
+        newest: dict[str, str] = {}
+        for run in runs:
+            if run.settlement_number:
+                newest.setdefault(run.task_id, run.started_at)
+        runs.sort(
+            key=lambda r: (
+                r.task_id in newest
+                and r.status == RunStatus.RUNNING
+                and (r.id in self._jobs or r.started_at >= newest[r.task_id]),
+                r.task_id in newest
+                and not r.settlement_number
+                and r.status == RunStatus.FAILED
+                and r.started_at >= newest[r.task_id],
+                r.settlement_number,
+            ),
+            reverse=True,
+        )
         return runs
 
     async def list_tasks(self) -> list[dict]:
         """Task rows for the drawer: needs-input first, then newest."""
         tasks = await self._require_store().list_tasks()
+        by_id = {t.id: t for t in tasks}
         latest: dict[str, Run] = {}
         unread: dict[str, int] = {}
         needs: set[str] = set()
         for r in await self._run_history():  # newest first
             latest.setdefault(r.task_id, r)
-            if r.status in RunStatus.TERMINAL and r.seen_at is None:
+            if r.task_id in by_id and r.unread_for(by_id[r.task_id]):
                 unread[r.task_id] = unread.get(r.task_id, 0) + 1
             if r.status == RunStatus.NEEDS_INPUT:
                 needs.add(r.task_id)
@@ -622,7 +650,7 @@ class TaskService:
         if t is None:
             return None
         runs = await self._run_history(task_id)
-        unread = sum(1 for r in runs if r.status in RunStatus.TERMINAL and r.seen_at is None)
+        unread = sum(r.unread_for(t) for r in runs)
         needs = any(r.status == RunStatus.NEEDS_INPUT for r in runs)
         row = _task_row(
             t, runs[0] if runs else None, unread, needs, local_timed_tasks=self.local_timed_tasks
@@ -641,6 +669,71 @@ class TaskService:
         view = _run_view(r)
         view["task_name"] = t.name if t else ""
         return view
+
+    async def _recover_watch_events(self) -> None:
+        """Publish committed crossings missing from the event log after an interrupted check."""
+        store = self._require_store()
+        await store.index_watch_runs()
+        for task in await store.list_tasks():
+            if task.price_watch:
+                await self._drain_watch(await store.list_runs(task.id), task.price_watch)
+
+    async def _drain_watch(self, runs: list[Run], watch: BoundPriceWatch) -> None:
+        """Resume pending deliveries on any Gateway; verify completed logs only at startup."""
+        for run in runs:
+            if run.watch_event and run.valid_watch_outcome(watch.rule):
+                await self._deliver_or_retry(run.id, partial(self._publish_crossing, run))
+
+    async def _deliver_or_retry(self, key: str, operation: Callable[[], Awaitable[None]]) -> None:
+        """Keep at most one background retry for discovery or a particular crossing."""
+        if key in self._watch_retries:
+            return
+        try:
+            await operation()
+        except (sqlite3.Error, OSError) as exc:
+            log_suppressed("watch delivery pending", exc, key=key)
+            if not self._closed and key not in self._watch_retries:
+                retry = asyncio.create_task(self._watch_io(operation))
+                self._watch_retries[key] = retry
+                retry.add_done_callback(lambda _: self._watch_retries.pop(key, None))
+
+    async def _watch_io[T](self, operation: Callable[[], Awaitable[T]]) -> T:
+        """Retry storage only, never the quote request or a live observer."""
+        delay = self._watch_retry_s
+        while True:
+            try:
+                return await operation()
+            except (sqlite3.Error, OSError) as exc:
+                log_suppressed("watch storage retry", exc)
+                await asyncio.sleep(delay)
+                delay = min(self._watch_retry_limit_s, delay * 2)
+
+    async def _publish_crossing(self, crossing: Run) -> None:
+        """Only the Gateway completing the Run sends a live event."""
+        if self._gateway is None or not self._gateway.has_event_log:
+            return
+        store = self._require_store()
+        async with store.watch_delivery_lock(crossing.task_id):
+            run = await store.get_run(crossing.id)
+            if run is None or run.watch_event is None:
+                return
+            try:
+                await self._gateway.persist_watch_event(
+                    run.watch_event, pending=run.pending_crossing
+                )
+            except WatchLogConflict as exc:
+                log_suppressed("watch event conflict", exc, run_id=crossing.id)
+                if run.pending_crossing:
+                    run.delivery_error = str(exc)
+                    await store.save_run(run)
+                return
+            if not run.pending_crossing:
+                return
+            await store.set_run_status(run.id, RunStatus.COMPLETED, delivery_error=None)
+        try:
+            await self._gateway.announce_watch_event(run.watch_event)
+        except Exception as exc:
+            log_suppressed("live watch event", exc, run_id=run.id)
 
     async def mark_run_seen(self, run_id: str) -> bool:
         """Stamp seen_at once the run is terminal (a live peek is not 'seen' —
@@ -724,50 +817,52 @@ class TaskService:
             if t is None:
                 release()
                 return None
-            run = await self._require_store().create_run(task_id, trigger=trigger)
+            run = await self._require_store().create_run(
+                task_id, trigger=trigger, watch=t.price_watch is not None
+            )
         except BaseException:
             release()
             raise
-        job = asyncio.create_task(self._execute(run.id, t))
+        job = asyncio.create_task(self._execute(run, t))
         self._jobs[run.id] = job
         run_id = run.id  # bound here, not as a lambda default, so the closure is typed
         job.add_done_callback(lambda _j: self._jobs.pop(run_id, None))
         job.add_done_callback(lambda _j: release())
         return run
 
-    async def _execute(self, run_id: str, task: Task) -> None:
+    async def _execute(self, run: Run, task: Task) -> None:
         try:
             if task.price_watch is not None:
-                lock = self._watch_locks.setdefault(task.id, asyncio.Lock())
-                async with lock, self._sem:
-                    await self._check_watch(run_id, task.price_watch)
+                async with self._require_store().watch_lock(task.id):
+                    pending = await self._check_watch(run, task.price_watch)
+                if pending:
+                    await self._drain_watch(pending, task.price_watch)
             else:
                 async with self._sem:
-                    await self._turn(run_id)
+                    await self._turn(run.id)
         except asyncio.CancelledError:
             # Killed while queued or checking a source (stop/delete/shutdown).
-            await self._finish(
-                run_id, RunStatus.CANCELLED, seen_at=now_iso() if task.price_watch else None
-            )
+            if task.price_watch is not None:
+                await self._require_store().settle_watch(run, "cancelled")
+            else:
+                await self._finish(run.id, RunStatus.CANCELLED)
             raise
 
-    async def _check_watch(self, run_id: str, watch: BoundPriceWatch) -> None:
+    async def _check_watch(self, run: Run, watch: BoundPriceWatch) -> list[Run] | None:
         """Record a fresh price or a visible failure without starting a Turn."""
-        try:
-            sample = await watch.check(self._require_card_sources())
-        except Exception as exc:
-            await self._finish(
-                run_id, RunStatus.FAILED, error=_failure_text(exc), seen_at=now_iso()
-            )
-            return
-        summary = f"{watch.rule.symbol}: {sample.price} {watch.rule.currency}"
-        await self._finish(
-            run_id,
-            RunStatus.COMPLETED,
-            summary=summary,
-            price_sample=sample,
-            seen_at=now_iso(),
-        )
+        store = self._require_store()
+        async with self._sem:
+            current = await self._watch_io(partial(store.get_run, run.id))
+            if current is None or not current.accepts_watch_result:
+                return None
+            try:
+                if self._gateway is None or not self._gateway.has_event_log:
+                    raise ValueError("Price Watches require a durable event log")
+                sample = await watch.check(self._require_card_sources())
+                result: WatchObservation | WatchFailure = WatchObservation(watch.rule, sample)
+            except Exception as exc:
+                result = WatchFailure(_failure_text(exc))
+        return await self._watch_io(partial(store.settle_watch, run, result))
 
     async def _turn(self, run_id: str) -> None:
         self._config = self._config_factory()
@@ -842,8 +937,6 @@ class TaskService:
             try:
                 await self._require_inquiries().cancel_for_task(run_id)
             except Exception as exc:
-                from assistant.observability import log_suppressed
-
                 log_suppressed("pending inquiry release on run finish", exc, run_id=run_id)
 
     async def stop_run(self, run_id: str) -> bool:
@@ -852,6 +945,14 @@ class TaskService:
         run = await self._require_store().get_run(run_id)
         if run is None or run.status in RunStatus.TERMINAL:
             return False
+        task = await self._require_store().get_task(run.task_id)
+        if task and task.price_watch:
+            settled = await self._require_store().settle_watch(run, "cancelled")
+            if settled is None:
+                return False
+            if job := self._jobs.get(run_id):
+                job.cancel()
+            return True
         self._stopping.add(run_id)
         stopped_turn = False
         if self._gateway is not None:
@@ -899,8 +1000,6 @@ class TaskService:
 
     async def _delivery_failed(self, what: str, task: Task, run_id: str, exc: Exception) -> None:
         """Log an undelivered outcome and record why on its run."""
-        from assistant.observability import log_suppressed
-
         log_suppressed(what, exc, task_id=task.id)
         run = await self._require_store().get_run(run_id)
         if run is not None:
@@ -932,8 +1031,6 @@ class TaskService:
         with its options, and any resolution takes it back."""
         if self._questions is None or not inquiry.chat:
             return
-        from assistant.observability import log_suppressed
-
         try:
             if kind == "raised":
                 await self._questions.ask(
@@ -976,8 +1073,6 @@ class TaskService:
                     ),
                 )
         except Exception as exc:
-            from assistant.observability import log_suppressed
-
             log_suppressed("inquiry event emit", exc, inquiry_id=inquiry.id, kind=kind)
 
     async def pending_inquiries(self, task_id: str | None = None) -> list[dict]:

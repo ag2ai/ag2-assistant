@@ -5,17 +5,21 @@ and ``/runs/{run_id}.json`` (one execution's metadata). A run's transcript is
 NOT here — it lives on the run's chat stream (``task-run:{run_id}``, chats.db).
 """
 
+import asyncio
+import errno
 import json
 import logging
+import sqlite3
+import sys
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-
-from ag2.knowledge import SqliteKnowledgeStore
+from weakref import WeakValueDictionary
 
 from assistant.card_sources.watch import BoundPriceWatch
+from assistant.storage import CommittedSqliteStore, new_id, now_iso
 from assistant.storage import SerialStore as _SerialStore
-from assistant.storage import new_id, now_iso
 from assistant.tasks.model import (
     RECALL_ALL,
     RECALL_NONE,
@@ -24,12 +28,39 @@ from assistant.tasks.model import (
     RunTrigger,
     ScheduleKind,
     Task,
+    WatchResult,
     manual_schedule,
 )
 from assistant.tasks.scheduling import compute_next_run
 
+if sys.platform == "win32":  # pragma: no cover
+    import msvcrt
+else:
+    import fcntl
+
+
+@asynccontextmanager
+async def _file_lock(path: Path, poll_s: float):
+    """Wait for a cross-Gateway lock without blocking the loop. Close releases the lock."""
+    with path.open("a+b") as handle:
+        while True:
+            try:
+                if sys.platform == "win32":  # pragma: no cover
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                await asyncio.sleep(poll_s)
+        yield
+
+
 _TASKS = "/tasks/"
 _RUNS = "/runs/"
+_WATCH_RUNS = "/watch-runs/"
 logger = logging.getLogger("ag2assistant.tasks")
 
 
@@ -43,6 +74,12 @@ class TaskStoreCorruptionError(RuntimeError):
         super().__init__(f"Record {doc_id!r} at {path} is corrupt: {reason}")
 
 
+def _key_owner(entry: str) -> str | None:
+    if entry.startswith("run-task-"):
+        return entry.removeprefix("run-").rsplit("-", 1)[0]
+    return None
+
+
 def _now_dt() -> datetime:
     return datetime.now().astimezone()
 
@@ -50,7 +87,12 @@ def _now_dt() -> datetime:
 class TaskStore:
     """CRUD over persisted Task + Run records."""
 
-    def __init__(self, path: Path | None = None, store=None) -> None:
+    def __init__(self, path: Path | None = None, store=None, *, lock_poll_s: float = 0.05) -> None:
+        self._lock_poll_s = lock_poll_s
+        self._legacy_owners: dict[str, str] = {}
+        self._unadopted: set[str] = set()
+        self._directory = Path(path).parent if path is not None else None
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         if store is not None:
             self._store = store
         else:
@@ -58,7 +100,7 @@ class TaskStore:
                 raise ValueError("TaskStore needs an explicit `path` (or a `store`)")
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            self._store = _SerialStore(SqliteKnowledgeStore(str(path)))
+            self._store = _SerialStore(CommittedSqliteStore(path))
 
     # ---- tasks ----
 
@@ -90,6 +132,8 @@ class TaskStore:
             created_at=now_iso(),
             updated_at=now_iso(),
         )
+        if price_watch is not None:
+            await self._store.write(f"{_WATCH_RUNS}{task.id}/ready", "")
         await self.save_task(task)
         return task
 
@@ -101,6 +145,7 @@ class TaskStore:
 
     async def delete_task(self, task_id: str) -> None:
         await self._store.delete(f"{_TASKS}{task_id}.json")
+        await self._store.delete(f"{_WATCH_RUNS}{task_id}/")
 
     async def list_tasks(self, *, strict: bool = False) -> list[Task]:
         """Every task, newest first. A record that cannot be read or decoded is skipped,
@@ -209,26 +254,150 @@ class TaskStore:
 
     # ---- runs ----
 
-    async def create_run(self, task_id: str, trigger: RunTrigger = "manual") -> Run:
-        run = Run(id=new_id("run"), task_id=task_id, trigger=trigger, started_at=now_iso())
+    async def index_watch_runs(self) -> None:
+        """Restore missing ownership links. Only unadopted Watches depend on unknown owners."""
+        watches = {t.id for t in await self.list_tasks() if t.price_watch}
+        if not watches:
+            return
+        indexed: dict[str, set[str]] = {}
+        pending = set()
+        for task_id in watches:
+            entries = await self._store.list(f"{_WATCH_RUNS}{task_id}/")
+            for entry in entries:
+                if entry.endswith(".json"):
+                    indexed.setdefault(entry, set()).add(task_id)
+            if "ready" not in entries:
+                pending.add(task_id)
+        complete = True
+        for entry in await self._store.list(_RUNS):
+            if not entry.endswith(".json"):
+                continue
+            links = indexed.get(entry, set())
+            owner = _key_owner(entry)
+            if owner is None:
+                try:
+                    record = await self._read_json(_RUNS + entry)
+                    owner = record["task_id"]
+                    if not isinstance(owner, str) or not owner:
+                        raise ValueError("Missing Run owner")
+                except KeyError, TypeError, ValueError:
+                    if len(links) != 1:
+                        logger.exception("Cannot assign legacy Run %s to a Task", entry)
+                        complete = False
+                        continue
+                    owner = next(iter(links))
+                if links or owner in watches:
+                    self._legacy_owners[entry] = owner
+            if owner in watches and owner not in links:
+                await self._index_run(owner, entry)
+            for stale in links - {owner}:
+                await self._store.delete(f"{_WATCH_RUNS}{stale}/{entry}")
+        if complete:
+            for task_id in pending:
+                await self._store.write(f"{_WATCH_RUNS}{task_id}/ready", "")
+        else:
+            self._unadopted = pending
+
+    async def _index_run(self, owner: str, entry: str) -> None:
+        try:
+            await self._store.write(f"{_WATCH_RUNS}{owner}/{entry}", "")
+        except sqlite3.Error, OSError:
+            if _key_owner(entry) != owner:
+                raise
+            logger.exception("Indexing deferred for self-identifying Run %s", entry)
+
+    async def create_run(
+        self, task_id: str, trigger: RunTrigger = "manual", *, watch: bool = False
+    ) -> Run:
+        run_id = new_id(f"run-{task_id}" if watch else "run")
+        run = Run(id=run_id, task_id=task_id, trigger=trigger, started_at=now_iso())
         await self.save_run(run)
+        if watch:
+            await self._index_run(task_id, f"{run.id}.json")
         return run
 
     async def save_run(self, run: Run) -> None:
         await self._store.write(f"{_RUNS}{run.id}.json", json.dumps(run.to_dict()))
 
+    def _check_run_identity(self, entry: str, data: dict) -> None:
+        owner = _key_owner(entry) or self._legacy_owners.get(entry)
+        if entry != f"{data['id']}.json" or (owner and data["task_id"] != owner):
+            raise ValueError("Run identity does not match its stored owner")
+
     async def get_run(self, run_id: str) -> Run | None:
         return await self._read(f"{_RUNS}{run_id}.json", Run, run_id)
+
+    async def _watch_entries(self, task_id: str) -> set[str]:
+        """Union the durable index with ownership encoded in Run keys, not quote data."""
+        entries = {
+            e
+            for e in await self._store.list(f"{_WATCH_RUNS}{task_id}/")
+            if (_key_owner(e) or self._legacy_owners.get(e)) in {None, task_id}
+        }
+        entries.update(e for e in await self._store.list(_RUNS) if e.startswith(f"run-{task_id}-"))
+        entries.update(e for e, owner in self._legacy_owners.items() if owner == task_id)
+        return entries
+
+    async def owned_run_ids(self, task: Task) -> set[str]:
+        """Include indexed Watch Runs whose record is no longer readable."""
+        if not task.price_watch:
+            return {r.id for r in await self.list_runs(task.id)}
+        entries = await self._watch_entries(task.id)
+        owned = set()
+        for entry in entries:
+            if not entry.endswith(".json"):
+                continue
+            owner = _key_owner(entry)
+            if owner is None:
+                try:
+                    owner = (await self._read_json(_RUNS + entry))["task_id"]
+                except KeyError, TypeError, ValueError:
+                    owner = self._legacy_owners.get(entry)
+            if owner == task.id:
+                owned.add(entry.removesuffix(".json"))
+        return owned
 
     async def delete_run(self, run_id: str) -> None:
         await self._store.delete(f"{_RUNS}{run_id}.json")
 
     async def list_runs(self, task_id: str | None = None) -> list[Run]:
-        runs = await self._read_all(_RUNS, Run)
-        if task_id is not None:
-            runs = [r for r in runs if r.task_id == task_id]
+        runs = await self._read_all(_RUNS, Run, task_id=task_id)
         runs.sort(key=lambda r: r.started_at, reverse=True)
         return runs
+
+    @asynccontextmanager
+    async def _lock(self, name: str):
+        async with self._locks.setdefault(name, asyncio.Lock()):
+            if self._directory is None:
+                yield
+            else:
+                async with _file_lock(self._directory / name, self._lock_poll_s):
+                    yield
+
+    def watch_lock(self, task_id: str):
+        """Serialize quote acquisition through settlement for a single Watch."""
+        return self._lock(f"watch-{task_id}.lock")
+
+    def watch_delivery_lock(self, task_id: str):
+        """Serialize publication, repair and removal of a Watch's event logs."""
+        return self._lock(f"watch-{task_id}-delivery.lock")
+
+    async def settle_watch(self, started: Run, result: WatchResult) -> list[Run] | None:
+        """Return pending crossings from this settlement, or None if stop/finish lost the race."""
+        async with self._lock(f"watch-{started.task_id}-commit.lock"):
+            run = await self.get_run(started.id)
+            if run is None or not run.accepts_watch_result:
+                return None
+            try:
+                history = await self._read_all(_RUNS, Run, task_id=run.task_id, strict=True)
+            except TaskStoreCorruptionError:
+                history = None
+            run.settle_watch(result, history)
+            await self.save_run(run)
+            pending = [r for r in history or [] if r.pending_crossing]
+            if run.pending_crossing:
+                pending.append(run)
+            return pending
 
     async def set_run_status(self, run_id: str, status: str, **fields) -> Run | None:
         """Transition a run (+ optional fields). Terminal states are sticky —
@@ -280,25 +449,57 @@ class TaskStore:
             return None
         try:
             data = await self._read_json(path)
+            if cls is Run and data is not None:
+                self._check_run_identity(f"{doc_id}.json", data)
             return None if data is None else cls.from_dict(data)
+        except sqlite3.Error, OSError:
+            raise
         except Exception as exc:
             raise TaskStoreCorruptionError(doc_id, path, exc) from exc
 
-    async def _read_all(self, prefix: str, cls, *, strict: bool = False) -> list:
+    async def _read_all(
+        self, prefix: str, cls, *, strict: bool = False, task_id: str | None = None
+    ) -> list:
         out = []
-        for entry in await self._store.list(prefix):
+        indexed = task_id is not None and (
+            strict
+            or task_id in self._unadopted
+            or await self._store.exists(f"{_WATCH_RUNS}{task_id}/")
+        )
+        entries = (
+            await self._watch_entries(task_id)
+            if task_id is not None and indexed
+            else await self._store.list(prefix)
+        )
+        if task_id is not None and strict and "ready" not in entries:
+            raise TaskStoreCorruptionError(task_id, _WATCH_RUNS, ValueError("Incomplete Run index"))
+        for entry in entries:
             if not entry.endswith(".json"):
                 continue
             try:
                 raw = await self._store.read(prefix + entry)
                 if raw is None:
+                    if strict and indexed:
+                        raise ValueError("Missing indexed Watch Run")
                     continue  # listed, then deleted: not a record
                 data = json.loads(raw)
                 if not isinstance(data, dict):
                     raise ValueError(f"record {entry} is not an object")
+                if cls is Run:
+                    self._check_run_identity(entry, data)
+                if task_id is not None and data["task_id"] != task_id:
+                    if indexed:
+                        raise ValueError("Run identity does not match the Watch index")
+                    continue
                 out.append(cls.from_dict(data))
-            except Exception:
+            except sqlite3.Error, OSError:
+                raise
+            except Exception as exc:
                 if strict:
-                    raise
+                    if cls is not Run:
+                        raise
+                    raise TaskStoreCorruptionError(
+                        entry.removesuffix(".json"), prefix + entry, exc
+                    ) from exc
                 logger.exception("skipping corrupt record %s", entry)
         return out

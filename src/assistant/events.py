@@ -46,6 +46,23 @@ class TaskCreated(AssistantEvent):
     kind: str = "task"  # "task" | "scheduled"
 
 
+PriceComparison = Literal["<", "<=", "==", ">=", ">"]
+
+
+class WatchTriggered(AssistantEvent):
+    """One observed false-to-true transition on a Price Watch Run."""
+
+    __conversational__ = False
+
+    task_id: str
+    run_id: str
+    symbol: str
+    price: int | float
+    currency: str
+    comparison: PriceComparison
+    threshold: int | float
+
+
 class TaskScheduled(AssistantEvent):
     """A task was scheduled (or rescheduled) to run later — renders as a schedule note."""
 

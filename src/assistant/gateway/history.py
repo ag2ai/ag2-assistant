@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -14,6 +15,14 @@ from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 
 from assistant.compaction import checkpoint_root, recover_checkpoint_history
+from assistant.events import WatchTriggered
+
+logger = logging.getLogger(__name__)
+
+
+class WatchLogConflict(ValueError):
+    """The Run stream contains a different event."""
+
 
 # An event-log segment file is ``{stream_id}.jsonl`` or ``{stream_id}.dropped-N.jsonl``.
 DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
@@ -21,6 +30,54 @@ DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 class ChatEventLog(EventLogWriter):
     """Read current context separately from archived events used for display."""
+
+    async def ensure_watch_event(
+        self,
+        stream_id: StreamId,
+        event: WatchTriggered,
+        *,
+        pending: bool,
+        archive: KnowledgeStore | None,
+    ) -> None:
+        """Verify the complete replay before acknowledging a pending crossing."""
+        await self._restore_watch_event(stream_id, event)
+        if pending:
+            try:
+                events = await self.replay(stream_id, (), archive)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise WatchLogConflict(f"Unreadable archive for {stream_id}") from exc
+            if events != [event]:
+                raise WatchLogConflict(f"Unexpected events in {stream_id}")
+
+    async def _restore_watch_event(self, stream_id: StreamId, event: WatchTriggered) -> None:
+        """Persist the single expected crossing, preserving any conflicting stream."""
+        path = f"{LOG_PREFIX}{stream_id}.jsonl"
+        try:
+            raw = await self._store.read(path)
+        except UnicodeDecodeError as exc:
+            if len(exc.object.strip().splitlines()) > 1:
+                raise WatchLogConflict(f"Unexpected events in {path}") from exc
+            logger.warning("Repairing undecodable Price Watch event in %s", path)
+            raw = None
+        if raw and raw.strip():
+            if len(raw.strip().splitlines()) > 1:
+                raise WatchLogConflict(f"Unexpected events in {path}")
+            try:
+                record = json.loads(raw)
+            except json.JSONDecodeError:
+                record = None
+            if isinstance(record, dict):
+                if record.get("type", qualified_name(event)) != qualified_name(event):
+                    raise WatchLogConflict(f"Foreign event in {path}")
+                data = record.get("data")
+                expected = event.to_dict()
+                if isinstance(data, dict):
+                    if not data.items() <= expected.items():
+                        raise WatchLogConflict(f"Conflicting crossing in {path}")
+                    if "type" in record and data == expected:
+                        return
+            logger.warning("Repairing damaged Price Watch event in %s", path)
+        await self.persist(stream_id, [event])
 
     async def read_current(self, stream_id: StreamId) -> list[BaseEvent]:
         """The chat's current log file alone, without checkpoint recovery."""

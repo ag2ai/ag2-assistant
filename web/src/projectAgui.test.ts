@@ -90,6 +90,18 @@ test('an assistant event rides CUSTOM and folds as it always did', () => {
   assert.equal(items[0].kind === 'note' && items[0].text, 'stuck?')
 })
 
+test('a live and replayed Price Watch alert draws once per Run, not once per price', () => {
+  const crossing = (run_id: string) => custom('assistant.events.WatchTriggered', {
+    task_id: 'task-1', run_id, symbol: 'NVDA', price: 149.999, currency: 'USD', comparison: '<', threshold: 150,
+  })
+  const items = fold([crossing('run-1')])
+  fold([crossing('run-1'), crossing('run-2')], items)
+  assert.deepEqual(items.map(i => i.kind === 'note' && i.text), [
+    'Price alert: NVDA 149.999 USD (< 150 USD)',
+    'Price alert: NVDA 149.999 USD (< 150 USD)',
+  ])
+})
+
 test('a root task is a note, a subagent task a card that finishes', () => {
   const items = fold([
     raw('SUBAGENT_STARTED', { subagentRunId: 'r', name: 'ag2-assistant' }),

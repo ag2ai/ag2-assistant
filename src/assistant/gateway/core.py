@@ -44,7 +44,6 @@ from ag2.events import (
     UsageEvent,
 )
 from ag2.events.conditions import TypeCondition
-from ag2.knowledge import SqliteKnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.plugin import Plugin
 from ag2.stream import MemoryStream
@@ -92,6 +91,7 @@ from assistant.events import (
     TurnFailed,
     TurnStarted,
     TurnSummarized,
+    WatchTriggered,
 )
 from assistant.folders import FolderStore
 from assistant.gateway.chat_activity import ChatActivity
@@ -127,7 +127,7 @@ from assistant.resources import (
 from assistant.secrets import KEY_ENV, OLLAMA_BASE_ENV, SecretStore
 from assistant.self_tools import build_self_tools
 from assistant.settings import profile_settings
-from assistant.storage import SerialStore, new_id
+from assistant.storage import CommittedSqliteStore, SerialStore, new_id
 from assistant.system_tools import build_system_tools
 from assistant.tools import build_agent_tools, isolated_environment
 from assistant.tools.files import FileDelivery, FileDeliveryTarget, build_send_file_tool
@@ -317,7 +317,7 @@ class Gateway:
         self._model_factory = model_factory
         self._environment_factory = environment_factory
         self._plugins = tuple(plugins)
-        self._history_factory = history_factory or (lambda path: SqliteKnowledgeStore(str(path)))
+        self._history_factory = history_factory or CommittedSqliteStore
         self._chat_log_factory = chat_log_factory or ChatEventLog
         self._subscription_auth = subscription_auth or CodexAuth(self._config.paths)
         self._google = google or GoogleAuth(self._config.paths)
@@ -833,6 +833,31 @@ class Gateway:
         """Serialize external event preparation and publication with Chat deletion."""
         async with self._event_commit_lock:
             yield self._emit_event
+
+    @property
+    def has_event_log(self) -> bool:
+        return self._writer is not None
+
+    async def persist_watch_event(self, event: WatchTriggered, *, pending: bool) -> None:
+        """Verify or restore the durable event without notifying observers."""
+        if self._writer is None:
+            raise RuntimeError("Price Watches require a durable event log")
+        await self._writer.ensure_watch_event(
+            f"task-run:{event.run_id}",  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            event,
+            pending=pending,
+            archive=self._chat_archive(),
+        )
+
+    async def announce_watch_event(self, event: WatchTriggered) -> None:
+        """Send the committed event through AG2 once, replacing its hydrated copy."""
+        stream = await self.stream_for(f"task-run:{event.run_id}")
+        await stream.history.replace(
+            e
+            for e in await stream.history.get_events()
+            if not (isinstance(e, WatchTriggered) and e.run_id == event.run_id)
+        )
+        await ConversationContext(stream=stream).send(event)
 
     async def emit_event(self, chat_id: str, event) -> None:
         """Publish and persist an external event on the Chat's typed stream."""

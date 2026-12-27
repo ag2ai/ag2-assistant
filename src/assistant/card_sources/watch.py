@@ -5,7 +5,7 @@ import re
 import sys
 from decimal import Decimal
 from itertools import combinations
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from jsonschema import Draft202012Validator, validators
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, StrictInt
@@ -18,6 +18,7 @@ from assistant.cards.bundled.marketboard import (
     quote_result_shape,
     requested_symbols,
 )
+from assistant.events import PriceComparison, WatchTriggered
 
 if TYPE_CHECKING:
     from assistant.card_sources.service import CardSources
@@ -190,7 +191,7 @@ class PriceWatch(BaseModel):
     source_id: str = Field(default="root", min_length=1, max_length=200)
     symbol: str = Field(pattern=_TICKER)
     currency: str = Field(pattern=r"^[A-Za-z]{3}$")
-    comparison: Literal["<", "<=", "==", ">=", ">"]
+    comparison: PriceComparison
     threshold: StrictInt | StrictFloat
 
     @property
@@ -211,6 +212,31 @@ class PriceWatch(BaseModel):
             raise ValueError(f"{self.symbol} is not in this source's configured symbols")
         return BoundPriceWatch(rule=self, revision=revision)
 
+    def matches_event(self, event: WatchTriggered, sample: PriceSample) -> bool:
+        return (
+            event.price == sample.price
+            and event.symbol == self.symbol
+            and event.currency == self.currency
+            and event.comparison == self.comparison
+            and event.threshold == self.threshold
+        )
+
+    def crossing(
+        self, task_id: str, run_id: str, previous: PriceSample | None, sample: PriceSample
+    ) -> WatchTriggered | None:
+        """Only a successful false-to-true transition triggers an alert."""
+        if previous is None or previous.matched or not sample.matched:
+            return None
+        return WatchTriggered(
+            task_id=task_id,
+            run_id=run_id,
+            symbol=self.symbol,
+            price=sample.price,
+            currency=self.currency,
+            comparison=self.comparison,
+            threshold=self.threshold,
+        )
+
     def observe(self, quotes: list) -> PriceSample:
         matches = [
             q
@@ -226,9 +252,10 @@ class PriceWatch(BaseModel):
             raise ValueError(f"No valid price for {self.symbol} in {self.currency}")
         if isinstance(price, RoundedQuoteValue):
             raise ValueError(f"Cannot record the price for {self.symbol} without rounding")
-        compare = _COMPARISONS[self.comparison]
-        matched = compare(Decimal(str(price)), Decimal(str(self.threshold)))
-        return PriceSample(price=price, matched=matched)
+        return PriceSample(price=price, matched=self.matches(price))
+
+    def matches(self, price: int | float) -> bool:
+        return _COMPARISONS[self.comparison](Decimal(str(price)), Decimal(str(self.threshold)))
 
 
 class BoundPriceWatch(BaseModel):
