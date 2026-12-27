@@ -208,14 +208,22 @@ a run *is* a chat the user can open live, steer mid-run with a normal message,
 stop, or keep talking to after it finishes. There is no separate planner,
 subtask tree, deliverable, or intake step — a prompt Run is one agent turn.
 
-A [Price Watch](usage.md#price-watches) checks its saved Card source manually,
-without a Chat or Turn. Checks serialize per Watch across Gateways. The last
+A [Price Watch](usage.md#price-watches) checks its saved Card source manually
+or on the Task scheduler, without a Chat or Turn. Pause cancels queued and
+in-flight automatic checks under the same lock as settlement, not the longer
+quote request lock. Checks serialize per Watch across Gateways. The last
 valid observation in settlement order supplies the comparison, independently of
 read status and delivery. `/watch-runs/{task_id}/` indexes Run IDs, not prices.
 New Watch Run keys also identify their Task. Startup restores missing index
 links and adopts existing flat Run IDs. If a legacy Run has no readable owner,
 unindexed Watches fail closed until it is repaired and adoption resumes on
 restart. Checks enumerate keys but only decode that Watch’s Run documents.
+
+After saving an outcome the store trims superseded automatic checks, retaining
+manual Runs, alerts and the last valid sample. `routine_before` counts consecutive
+non-alert automatic checks before each settlement. Only those checks may leave
+gaps in the sequence. New Runs record their baseline label at settlement; older
+manual histories still derive it from their first sample.
 
 A false-to-true crossing saves the sample and non-conversational `WatchTriggered`
 together in the Run. This is the outbox: the Run stays `running` until its event

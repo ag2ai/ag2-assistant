@@ -157,6 +157,7 @@ class Run:
     price_sample: PriceSample | None = None
     watch_event: WatchTriggered | None = None
     settlement_number: int = 0
+    routine_before: int | None = None  # consecutive disposable checks before this settlement
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
 
@@ -206,11 +207,29 @@ class Run:
             and rule.matches_event(event, sample)
         )
 
+    @property
+    def routine_check(self) -> bool:
+        return self.trigger in {"once", "schedule"} and self.watch_event is None
+
+    def _sequence_watch(self, history: list["Run"]) -> None:
+        """Accept gaps only within recorded stretches of routine scheduled checks."""
+        last = retained = 0
+        for prior in sorted(history, key=lambda r: r.settlement_number):
+            number = prior.settlement_number
+            if not number:
+                continue
+            if number <= last or number - 1 - (prior.routine_before or 0) != retained:
+                return
+            last = number
+            if not prior.routine_check:
+                retained = number
+        self.settlement_number = last + 1
+        self.routine_before = last - retained
+
     def settle_watch(self, result: WatchResult, history: list["Run"] | None) -> None:
         """Record the outcome. A crossing stays in flight until its stream is durable."""
-        numbers = sorted(r.settlement_number for r in history or [] if r.settlement_number)
-        if history is not None and numbers == list(range(1, len(numbers) + 1)):
-            self.settlement_number = len(numbers) + 1
+        if history is not None:
+            self._sequence_watch(history)
         if isinstance(result, WatchObservation) and (
             not self.settlement_number
             or not all(r.valid_watch_outcome(result.rule) for r in history or [])
@@ -224,7 +243,8 @@ class Run:
             )
             rule, sample = result.rule, result.sample
             self.price_sample = sample
-            self.summary = f"{rule.symbol}: {sample.price} {rule.currency}"
+            prefix = "Baseline: " if previous is None else ""
+            self.summary = f"{prefix}{rule.symbol}: {sample.price} {rule.currency}"
             self.watch_event = rule.crossing(
                 self.task_id, self.id, previous.price_sample if previous else None, sample
             )
@@ -244,6 +264,8 @@ class Run:
     def to_dict(self) -> dict:
         data = asdict(self)
         number = data.pop("settlement_number")
+        if self.routine_before is None:
+            data.pop("routine_before")
         data.pop("watch_event")
         if number:
             data["observation_number"] = number
@@ -273,6 +295,10 @@ class Run:
             or ("watch_event" in data and data.get("price_sample") is not None and not number)
         ):
             raise ValueError("Invalid watch observation number")
+        if "routine_before" in data:
+            count = data["routine_before"]
+            if type(count) is not int or not 0 <= count < number:
+                raise ValueError("Invalid routine check count")
         known["settlement_number"] = number
         if data.get("price_sample") is not None:
             if data.get("status") == RunStatus.COMPLETED:

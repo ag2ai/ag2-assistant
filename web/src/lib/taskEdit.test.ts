@@ -1,7 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { folderGrantDiff, recallCount, scheduleValue, taskEditPatch, watchThreshold } from './taskEdit.ts'
+import { folderGrantDiff, localScheduleTime, recallCount, scheduleValue, taskEditPatch, watchThreshold } from './taskEdit.ts'
 import type { FolderGrantIntent, FolderGrantState } from './taskEdit.ts'
+
+test('a saved one-off reopens at the same local time in the Task editor', () => {
+  const saved = new Date(2099, 0, 3, 11, 15).toISOString()
+  assert.equal(localScheduleTime(saved), '2099-01-03T11:15')
+  assert.equal(localScheduleTime(null), '')
+})
 
 test('watchThreshold accepts equivalent decimals, not silent rounding or overflow', () => {
   for (const raw of ['0', '-0.25', '.125', '150.00', '1e20', '-1.5e-3', '9007199254740992']) {

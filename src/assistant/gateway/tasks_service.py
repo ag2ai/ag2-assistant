@@ -33,7 +33,6 @@ from assistant.tasks.model import (
     normalize_schedule,
 )
 from assistant.tasks.scheduling import compute_next_run, parse_dt, schedule_text
-from assistant.tasks.store import TaskStoreCorruptionError
 from assistant.tasks.summary import default_summarizer, suggest_task_meta, summarize_run
 
 if TYPE_CHECKING:
@@ -498,8 +497,6 @@ class TaskService:
         description = (description or "").strip()
         bound_watch = None
         if price_watch is not None:
-            if schedule["kind"] != ScheduleKind.MANUAL:
-                raise ValueError("Price watches support manual checks only")
             if prompt or model or recall_depth:
                 raise ValueError("A price watch cannot run a prompt, model or recall earlier runs")
             bound_watch = price_watch.bind(self._require_card_sources(), selected_revision)
@@ -529,12 +526,27 @@ class TaskService:
             raise ValueError("Recreate the watch to change its rule")
         if "schedule" in patch:
             patch["schedule"] = normalize_schedule(patch["schedule"])
-        current = await self._require_store().get_task(task_id)
-        if current is None:
-            return None
+        store = self._require_store()
+        async with store.control_task(task_id) as current:
+            if current is None:
+                return None
+            self._validate_patch(current, patch)
+            if current.price_watch and patch.get("paused"):
+                await store.cancel_scheduled_checks(task_id)
+            task = await store.update_task(task_id, **patch)
+        await self.refresh_scheduled()
+        return None if task is None else await self.get_task(task_id)
+
+    def _validate_patch(self, current: Task, patch: dict) -> None:
         schedule = patch.get("schedule", current.schedule)
-        if current.price_watch is not None and patch.keys() - {"name", "description", "starred"}:
-            raise ValueError("Only the name, description and star can change on a price watch")
+        if current.price_watch and patch.keys() - {
+            "name",
+            "description",
+            "starred",
+            "schedule",
+            "paused",
+        }:
+            raise ValueError("A price watch cannot run a prompt, model or recall earlier runs")
         if not self.local_timed_tasks:
             if schedule["kind"] != ScheduleKind.MANUAL and (
                 "schedule" in patch
@@ -550,30 +562,27 @@ class TaskService:
             patch["name"] = (patch["name"] or "").strip()
         if "description" in patch:
             patch["description"] = (patch["description"] or "").strip()
-        task = await self._require_store().update_task(task_id, **patch)
-        await self.refresh_scheduled()
-        return None if task is None else await self.get_task(task_id)
 
     async def delete_task(self, task_id: str) -> bool:
         """Delete a task, all its runs, and each run's chat stream. Stops any
         in-flight run first. Irreversible; the GUI gates it behind a confirm."""
-        task = await self._require_store().get_task(task_id)
-        if task is None:
-            return False
         store = self._require_store()
-        for run_id in await store.owned_run_ids(task):
-            if task.price_watch:
-                with contextlib.suppress(TaskStoreCorruptionError):
+        async with store.control_task(task_id) as task:
+            if task is None:
+                return False
+            for run_id in await store.owned_run_ids(task):
+                if task.price_watch:
+                    if job := self._jobs.get(run_id):
+                        job.cancel()
+                    async with store.watch_delivery_lock(task_id):
+                        await store.delete_run(run_id)
+                else:
                     await self.stop_run(run_id)
-                async with store.watch_delivery_lock(task_id):
                     await store.delete_run(run_id)
-            else:
-                await self.stop_run(run_id)
-                await store.delete_run(run_id)
-            if self._gateway is not None:
-                with contextlib.suppress(Exception):
-                    await self._gateway.delete_chat(f"task-run:{run_id}")
-        await store.delete_task(task_id)
+                if self._gateway is not None:
+                    with contextlib.suppress(Exception):
+                        await self._gateway.delete_chat(f"task-run:{run_id}")
+            await store.delete_task(task_id)
         if self._gateway is not None:
             # Best-effort: a stub gateway in unit tests may have no `.permissions`
             # at all, and a real deleted task's grants are gone either way once the
@@ -588,11 +597,11 @@ class TaskService:
         return True
 
     async def _run_history(self, task_id: str | None = None) -> list[Run]:
-        """Label each watch's first completed observation from the durable history."""
+        """Label the first observation of Watches recorded before history compaction."""
         runs = await self._require_store().list_runs(task_id)
         first: dict[str, Run] = {}
         for run in runs:
-            if run.price_sample is None:
+            if run.price_sample is None or run.routine_before is not None:
                 continue
             run.summary = run.summary.removeprefix("Baseline: ")
             if run.observation_order < first.setdefault(run.task_id, run).observation_order:
@@ -762,7 +771,7 @@ class TaskService:
 
     # ---- execution ----
 
-    async def _fire(self, task_id: str) -> None:
+    async def _fire(self, task_id: str, expected_slot: str | None = None) -> None:
         """Scheduler callback: start a run and re-arm (cron) / disarm (once). The slot
         is work from this moment, so the host never sees a gap between the scheduled
         hold going and the run's hold opening."""
@@ -770,16 +779,23 @@ class TaskService:
             return
         release = self._activity.acquire("run")
         try:
-            await self._fire_held(task_id, release)
+            async with self._require_store().control_task(task_id) as task:
+                if (
+                    not task
+                    or task.paused
+                    or not task.next_run_at
+                    or (expected_slot and task.next_run_at != expected_slot)
+                ):
+                    release()
+                    return
+                trigger = await self._advance_slot(task)
+                await self.refresh_scheduled()
+                await self._launch(task, trigger, release)
         except BaseException:
             release()
             raise
 
-    async def _fire_held(self, task_id: str, release) -> None:
-        t = await self._require_store().get_task(task_id)
-        if t is None or t.paused or not t.next_run_at:
-            release()
-            return
+    async def _advance_slot(self, t: Task) -> RunTrigger:
         once = t.schedule.get("kind") == ScheduleKind.ONCE
         # Re-arm base = max(now, slot). Plain `now` re-arms onto the SAME slot when
         # `_fire` runs ahead of it (e.g. a direct/test-driven fire before the cron
@@ -798,32 +814,29 @@ class TaskService:
         rearm: dict = {"next_run_at": compute_next_run(t.schedule, base, after_fire=True)}
         if once:
             rearm["schedule"] = manual_schedule()  # exhausted → back to on-demand
-        await self._require_store().update_task(task_id, **rearm)
-        await self.refresh_scheduled()
-        await self.start_run(task_id, trigger="once" if once else "schedule", hold=release)
+        await self._require_store().update_task(t.id, **rearm)
+        return "once" if once else "schedule"
 
-    async def start_run(
-        self, task_id: str, trigger: RunTrigger = "manual", *, hold=None
-    ) -> Run | None:
-        """Create a run and its job. The job holds ``work`` from now until it is done,
-        however it ends; ``hold`` hands over a hold the caller already opened."""
-        if not self.local_timed_tasks and trigger in {"once", "schedule"}:
-            if hold is not None:
-                hold()
+    async def start_run(self, task_id: str, trigger: RunTrigger = "manual") -> Run | None:
+        """Start a Run without moving its scheduled slot."""
+        if not self.local_timed_tasks and trigger != "manual":
             raise ValueError("Local timed tasks are disabled")
-        release = hold or self._activity.acquire("run")
+        release = self._activity.acquire("run")
         try:
-            t = await self._require_store().get_task(task_id)
-            if t is None:
-                release()
-                return None
-            run = await self._require_store().create_run(
-                task_id, trigger=trigger, watch=t.price_watch is not None
-            )
+            async with self._require_store().control_task(task_id) as task:
+                if not task or (task.paused and trigger != "manual"):
+                    release()
+                    return None
+                return await self._launch(task, trigger, release)
         except BaseException:
             release()
             raise
-        job = asyncio.create_task(self._execute(run, t))
+
+    async def _launch(self, task: Task, trigger: RunTrigger, release: Callable[[], None]) -> Run:
+        run = await self._require_store().create_run(
+            task.id, trigger=trigger, watch=task.price_watch is not None
+        )
+        job = asyncio.create_task(self._execute(run, task))
         self._jobs[run.id] = job
         run_id = run.id  # bound here, not as a lambda default, so the closure is typed
         job.add_done_callback(lambda _j: self._jobs.pop(run_id, None))

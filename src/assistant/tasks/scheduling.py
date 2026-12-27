@@ -122,7 +122,7 @@ class Scheduler:
 
     def __init__(self, store, fire, interval: float = 30.0) -> None:
         self._store = store
-        self._fire = fire  # async (task_id) -> None
+        self._fire = fire  # async (task_id, scanned_slot) -> None
         self._interval = interval
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -155,7 +155,7 @@ class Scheduler:
         fired = []
         for t in await self._store.list_tasks():
             if not t.paused and t.next_run_at and is_due(t.next_run_at, now):
-                await self._fire(t.id)
+                await self._fire(t.id, t.next_run_at)
                 fired.append(t.id)
         return fired
 

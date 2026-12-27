@@ -69,10 +69,10 @@
   const watching = $derived(isNew ? createWatch : !!task?.price_watch)
   const newDraft = $derived.by((): TaskDraft | null => {
     if (!isNew) return null
-    const meta = { name: ename.trim(), description: edesc.trim() }
+    const meta = { name: ename.trim(), description: edesc.trim(), schedule: eschedule }
     if (createWatch) return watchDraft && { ...meta, ...watchDraft }
     const prompt = eprompt.trim()
-    return prompt ? { ...meta, prompt, model: emodel ?? '', schedule: eschedule, recall_depth: erecall } : null
+    return prompt ? { ...meta, prompt, model: emodel ?? '', recall_depth: erecall } : null
   })
   const canSave = $derived(isNew ? !!newDraft : watching || !!eprompt.trim())
   let checkId = $state('')
@@ -249,8 +249,8 @@
     if (row && cur.price_watch && !inEdit && !checking && cur.id === $route.id &&
       (row.unread !== cur.unread || row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
       void refreshWatch(cur.id)
-    } else if (row && (row.name !== cur.name || row.paused !== cur.paused)) {
-      task = { ...cur, name: row.name, paused: row.paused }
+    } else if (row && (row.name !== cur.name || row.paused !== cur.paused || row.next_run_at !== cur.next_run_at)) {
+      task = { ...cur, name: row.name, paused: row.paused, next_run_at: row.next_run_at }
     }
   })
 
@@ -399,8 +399,14 @@
     const cur = task
     if (!cur || pausing) return
     pausing = true
-    try { task = await api.updateTask(cur.id, { paused: !cur.paused }); patchTaskInStore(task) }
-    catch (e) { error = errText(e, 'pause failed') } finally { pausing = false }
+    const epoch = $profileEpoch
+    try {
+      const updated = await api.updateTask(cur.id, { paused: !cur.paused })
+      if (epoch !== $profileEpoch) return
+      if ($route.id === cur.id && !inEdit) task = updated
+      patchTaskInStore(updated)
+    } catch (e) { if ($route.id === cur.id) error = errText(e, 'pause failed') }
+    finally { pausing = false }
   }
 
   async function del() {
@@ -449,16 +455,16 @@
           {:else if task}
             <h1>{task.name}</h1>
             {#if task.description}<div class="tpdesc">{task.description}</div>{/if}
-            {#if !watching}
             <div class="tpstatus">
               <label class="tpswitch">
-                <input type="checkbox" checked={!task.paused} disabled={pausing} onchange={togglePause} />
+                <input type="checkbox" aria-label="Enable schedule" checked={!task.paused} disabled={pausing} onchange={togglePause} />
                 <span class="tpknob"></span>
               </label>
               <span class="badge" class:paused={task.paused}>{task.paused ? 'Paused' : 'Active'}</span>
-              {#if task.next_run_at && !task.paused}<span class="muted">Next run: {fmtNextIn(task.next_run_at)}</span>{/if}
+              {#if task.next_run_at && !task.paused}
+                <span class="muted">Next run: {watching ? new Date(task.next_run_at).toLocaleString() : fmtNextIn(task.next_run_at)}</span>
+              {/if}
             </div>
-            {/if}
           {/if}
         </div>
         <div class="tpactions">
@@ -499,12 +505,12 @@
                 </button>
               {/if}
             </div>
-            {#if !task.runs.length}<div class="none">{watching ? 'Check now to set the baseline.' : 'No runs yet — hit Run now, or wait for the schedule.'}</div>{/if}
+            {#if !task.runs.length}<div class="none">{watching ? 'The first successful check sets the baseline.' : 'No runs yet — hit Run now, or wait for the schedule.'}</div>{/if}
             <div class="runslist">
               {#each task.runs as r (r.id)}
                 {#if watching}
                   <div class="runrow sample" class:unseen={r.watch_triggered && !r.seen}>
-                    <span class="runwhen">{fmtStamp(r.ended_at || r.started_at)} · {r.status}</span>
+                    <span class="runwhen">{fmtStamp(r.ended_at || r.started_at)} · {r.trigger === 'manual' ? 'manual' : 'scheduled'} · {r.status}</span>
                     {#if r.watch_triggered}<strong>Price alert{r.seen ? '' : ' · Unread'}</strong>{/if}
                     {#if r.summary || r.error}<span>{r.summary || r.error}</span>{/if}
                   </div>
@@ -537,7 +543,7 @@
                 <PriceWatchFields selection={watchSelection} bind:watchDraft />
               {/key}
             {/if}
-            <p class="muted">Checks are manual and use no model. The first valid price sets the baseline. You’ll see an alert here only when the condition changes from false to true.</p>
+            <p class="muted">Scheduled checks run while the gateway is running, even with the browser closed. No model is used. Only a change from false to true creates an alert.</p>
           {:else}
           <h2>Instructions</h2>
           {#if inEdit}
@@ -677,6 +683,8 @@
             <p class="tpmeta">—</p>
           {/if}
 
+          {/if}
+
           <h2>Repeats</h2>
           {#if inEdit}
             <ScheduleField bind:schedule={eschedule} />
@@ -684,6 +692,7 @@
             <p class="tpmeta">{task.schedule_desc}</p>
           {/if}
 
+          {#if !watching}
           <h2>Recall earlier runs</h2>
           {#if inEdit}
             <RecallField bind:depth={erecall} />

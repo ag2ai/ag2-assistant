@@ -16,7 +16,8 @@ async def test_tick_fires_due_unpaused_tasks_only(tmp_path):
 
     fired: list[str] = []
 
-    async def fire(task_id: str) -> None:
+    async def fire(task_id: str, slot: str) -> None:
+        assert slot == past
         fired.append(task_id)
         # a real fire re-arms/disarms; mimic it so a second tick can't re-fire
         await st.update_task(task_id, next_run_at=None)

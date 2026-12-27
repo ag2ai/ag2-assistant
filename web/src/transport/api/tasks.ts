@@ -15,9 +15,9 @@ import {
 } from '../../schemas/index.ts'
 
 export type WatchDraft = { price_watch: PriceWatch; watch_revision: string }
-export type TaskDraft = { name?: string; description?: string } & (
-  | (WatchDraft & { prompt?: never; model?: never; schedule?: never; recall_depth?: never })
-  | { price_watch?: never; prompt: string; model?: string | null; schedule?: Record<string, unknown> | null; recall_depth?: number }
+export type TaskDraft = { name?: string; description?: string; schedule?: Record<string, unknown> | null } & (
+  | (WatchDraft & { prompt?: never; model?: never; recall_depth?: never })
+  | { price_watch?: never; prompt: string; model?: string | null; recall_depth?: number }
 )
 
 // TaskPatch — absent means unchanged; model '' clears back to the profile default.

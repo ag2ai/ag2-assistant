@@ -352,7 +352,10 @@
     menuTask = ''
     const next = !t.paused
     $tasks = $tasks.map((x) => (x.id === t.id ? { ...x, paused: next } : x))
-    try { await api.updateTask(t.id, { paused: next }) } catch (error) {
+    try {
+      const updated = await api.updateTask(t.id, { paused: next })
+      if (get(profileEpoch) === epoch) $tasks = $tasks.map(x => x.id === t.id ? updated : x)
+    } catch (error) {
       if (get(profileEpoch) !== epoch) return
       $tasks = $tasks.map((x) => (x.id === t.id ? { ...x, paused: !next } : x))
       taskActionError = error instanceof Error ? error.message : String(error)
@@ -597,11 +600,9 @@
               <button class="cmitem" role="menuitem" onclick={() => startTaskRename(t)}>
                 <Icon name="pencil" size={14} /> Rename
               </button>
-              {#if !t.price_watch}
-                <button class="cmitem" role="menuitem" onclick={() => toggleTaskPause(t)}>
-                  <Icon name={t.paused ? 'play' : 'pause'} size={14} /> {t.paused ? 'Enable' : 'Disable'}
-                </button>
-              {/if}
+              <button class="cmitem" role="menuitem" onclick={() => toggleTaskPause(t)}>
+                <Icon name={t.paused ? 'play' : 'pause'} size={14} /> {t.paused ? 'Enable' : 'Disable'}
+              </button>
               <button class="cmitem" role="menuitem" onclick={() => editTask(t)}>
                 <Icon name="pencil" size={14} /> Edit…
               </button>

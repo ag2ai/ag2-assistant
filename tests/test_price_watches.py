@@ -689,6 +689,7 @@ def test_unassignable_legacy_history_fails_closed_until_repaired(paths, pid):
     legacy = json.loads(asyncio.run(store.read(current)))
     legacy.pop("watch_event")
     legacy.pop("observation_number")
+    legacy.pop("routine_before")
     legacy["id"] = "run-legacy"
     original = json.dumps(legacy)
     asyncio.run(store.delete(current))
@@ -1396,7 +1397,7 @@ def test_invalid_quotes_are_visible_failures_not_samples(paths, pid):
         assert check_now(client, pid, tid)["summary"] == "NVDA: 0 USD"
 
 
-def test_only_manual_rules_with_a_finite_threshold_and_no_agent_settings(paths, pid):
+def test_watch_requires_a_finite_threshold_and_no_agent_settings(paths, pid):
     url = api(pid, "/tasks")
     with watch_gateway(paths) as client:
         upload_board(client, pid)
@@ -1418,7 +1419,7 @@ def test_only_manual_rules_with_a_finite_threshold_and_no_agent_settings(paths, 
             {"prompt": "do this"},
             {"model": "model"},
             {"recall_depth": 1},
-            {"schedule": {"kind": "cron", "cron": "*/15 * * * *"}},
+            {"schedule": {"kind": "cron", "cron": "invalid"}},
         ]
         for patch in conflicts:
             assert client.post(url, json={"price_watch": RULE, **patch}).status_code == 422
@@ -1427,8 +1428,7 @@ def test_only_manual_rules_with_a_finite_threshold_and_no_agent_settings(paths, 
         detail = f"{url}/{task['id']}"
         for patch in conflicts + [
             {"price_watch": {**RULE, "threshold": 1}},
-            {"paused": True},
-            {"schedule": {"kind": "manual"}},
+            {"watch_revision": "new", "schedule": {"kind": "manual"}},
         ]:
             assert client.patch(detail, json=patch).status_code == 422
         meta = {"name": "Markets", "description": "My watch", "starred": True}

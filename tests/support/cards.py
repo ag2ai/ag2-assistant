@@ -148,7 +148,14 @@ def prime_watch(client, pid, rule, *, baseline_client=None):
 
 
 def watch_gateway(
-    paths, *samples, models=None, provider=None, stream_observers=(), persist=True, env=None
+    paths,
+    *samples,
+    models=None,
+    provider=None,
+    stream_observers=(),
+    persist=True,
+    env=None,
+    local_timed_tasks=True,
 ):
     queue = iter(samples)
 
@@ -157,7 +164,12 @@ def watch_gateway(
         return json.dumps({"title": "Markets", "source": "Yahoo Finance", "quotes": next(queue)})
 
     manager = make_manager(
-        paths, model_factory=models, persist=persist, stream_observers=stream_observers, env=env
+        paths,
+        model_factory=models,
+        persist=persist,
+        stream_observers=stream_observers,
+        env=env,
+        local_timed_tasks=local_timed_tasks,
     )
     return TestClient(create_app(manager, card_source_tools={"get_quotes": provider or quotes}))
 
