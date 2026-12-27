@@ -331,6 +331,31 @@ def test_custom_code_needs_profile_version_approval_and_explicit_stable_secret_b
         )
 
 
+def test_file_approval_advances_only_the_displayed_revision(paths):
+    pid = ProfileRegistry(paths).create_profile("Sources", "#109e91").id
+    source = {"code": "print('{}')", "fields": {"summary": {"type": "string"}}}
+    with TestClient(create_app(make_manager(paths))) as client:
+        path = upload(client, pid, source=source)
+        target = {"path": path, "source_id": "root"}
+        refresh = api(pid, "/card-sources/refresh")
+        review = client.post(refresh, json=target).json()["events"][0]["data"]
+        approval = {
+            **target,
+            "code_version": review["code_version"],
+            "preview_revision": review["revision"],
+            "approved": True,
+        }
+        url = api(pid, "/card-sources/approval")
+        response = client.post(url, json=approval)
+        assert response.is_success, response.text
+        event = response.json()["events"][0]["data"]
+        assert event["previous_revision"] == review["revision"]
+        assert event["revision"] != review["revision"]
+        preview = client.get(api(pid, "/card-instances/preview"), params={"path": path}).json()
+        assert event["revision"] == preview["revision"]
+        assert client.post(url, json=approval).status_code == 409
+
+
 @pytest.mark.parametrize("target", ["file", "chat"])
 def test_execution_error_preserves_approval_and_replay_uses_current_consent(paths, target):
     pid = ProfileRegistry(paths).create_profile("Sources", "#109e91").id

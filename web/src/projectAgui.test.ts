@@ -79,10 +79,11 @@ test('a Card surface keeps its kind from the content it carries', () => {
   const component = { id: 'root', component: 'Text', text: 'x' }
   const items = fold([
     activity({ surface_id: 's', component }),
-    activity({ surface_id: 'f', component, file_path: 'cards/a.json', file_surface_id: 'inst' }, 'surface-f'),
+    activity({ surface_id: 'f', component, file_path: 'cards/a.json', file_surface_id: 'inst', file_revision: 'shown' }, 'surface-f'),
   ])
   assert.equal(items.length, 2)
   assert.equal(items[1].kind === 'a2ui' && items[1].filePath, 'cards/a.json')
+  assert.equal(items[1].kind === 'a2ui' && items[1].fileRevision, 'shown')
 })
 
 test('an assistant event rides CUSTOM and folds as it always did', () => {

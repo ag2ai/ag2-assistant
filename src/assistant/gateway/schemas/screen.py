@@ -29,6 +29,7 @@ class ScreenSource(BaseModel):
     slot: str
     path: str
     surface_id: str
+    revision: str
     source_id: str
     source: dict[str, Any]
 

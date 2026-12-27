@@ -421,6 +421,7 @@ function fold(items: ThreadItem[], type: HandledEvent, data: Record<string, unkn
         const reference = EventData.CardInstanceReference.parse(data)
         item.filePath = reference.file_path
         item.fileSurfaceId = reference.file_surface_id
+        item.fileRevision = reference.file_revision
       }
       if (type === 'EphemeralCard') {
         const draft = EventData.EphemeralCard.parse(data)

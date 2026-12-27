@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { captureInstance, instanceFilename } from './cardInstances.ts'
-import { cardSources } from './cardSources.ts'
+import { cardSources, projectSourceEvent } from './cardSources.ts'
 import { viewerKind } from './preview.ts'
 import { foldEvent } from '../project.ts'
 import type { ThreadItem } from '../schemas/events.ts'
@@ -39,6 +39,22 @@ test('Chat hides ambiguous source controls but Save keeps their metadata', () =>
   const saved = captureInstance(item, data, 'copy.card-instance.yaml', 'request')
   assert.deepEqual(saved.message.data, data)
   assert.deepEqual(Object.keys(data._sources), ['left', 'right', 'prices'])
+})
+
+test('Chat accepts an approval for the displayed revision but not a replacement or late data', () => {
+  const path = 'saved.card-instance.yaml'
+  const ref = { ...item, filePath: path, fileSurfaceId: 'instance', fileRevision: 'old' }
+  const event = (revision: string, previous_revision = '') => ({ type: 'assistant.events.CardSourceUpdated', data: {
+    path, surface_id: 'instance', source_id: 'root', revision, previous_revision,
+    status: previous_revision ? 'configured' : 'updated', data: { note: revision },
+    approval_required: false, code_version: '', error: '',
+  } })
+  assert.equal(projectSourceEvent(ref, event('replacement'), path), false)
+  assert.equal(projectSourceEvent(ref, event('approved', 'old'), path), true)
+  assert.equal(ref.fileRevision, 'approved')
+  assert.equal(projectSourceEvent(ref, event('old'), path), false)
+  assert.equal(projectSourceEvent(ref, event('replacement', 'old'), path), false)
+  assert.deepEqual(ref.data, { note: 'approved' })
 })
 
 test('Only the dedicated instance suffix selects the Card preview', () => {

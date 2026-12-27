@@ -107,6 +107,25 @@ test('Files retains an early source error only for the affected revision', async
   assert.equal(errors.at(-1), '')
 })
 
+test('A replacement error appears only with the replacement preview', async () => {
+  const shown: [string, string][] = []
+  let revision = 'one'
+  const preview = filePreview(path, async () => snapshot(revision, 123),
+    (value, states) => shown.push([value.revision, states.right?.error ?? '']),
+    cause => { throw cause })
+  await preview.load()
+  const original = update('one', 123, 'approval_required')
+  original.data.error = 'Review first'
+  preview.onEvent(original)
+  const failed = update('two', 123, 'error')
+  failed.data.error = 'New source failed'
+  revision = 'two'
+  const loading = preview.onEvent(failed)
+  assert.deepEqual(shown.at(-1), ['one', 'Review first'])
+  await loading
+  assert.deepEqual(shown.at(-1), ['two', 'New source failed'])
+})
+
 test('A late recovery clears its own error without replacing fresher sibling data', async () => {
   const shown: [unknown, string][] = []
   const preview = filePreview(path, async () => snapshot('one', 123),

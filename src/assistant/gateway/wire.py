@@ -46,11 +46,13 @@ def as_drawn(event, catalog: CardCatalog, instances=None):
         try:
             if instances is None:
                 raise ValueError("File instance reader is unavailable")
-            message = instances.file_instance(event.file_path).message
+            instance, revision = instances.file_preview(event.file_path)
+            message = instance.message
             return CardInstanceReference(
                 event.surface_id,
                 file_path=event.file_path,
                 file_surface_id=message.surface_id,
+                file_revision=revision,
                 component=message.component,
                 data=message.data,
                 title=message.title,

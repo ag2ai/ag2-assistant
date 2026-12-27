@@ -11,7 +11,7 @@ export const CardSource = z.object({
 export type CardSource = z.infer<typeof CardSource>
 export const CardSourceEvent = z.object({
   created_at: z.number().optional(), surface_id: z.string(), source_id: z.string(), path: z.string(),
-  revision: z.string().optional(),
+  revision: z.string().optional(), previous_revision: z.string().optional(),
   status: z.enum(['updated', 'error', 'approval_required', 'discarded', 'configured']),
   error: z.string(), data: z.record(z.string(), z.unknown()), code_version: z.string(),
   approval_required: z.boolean(),

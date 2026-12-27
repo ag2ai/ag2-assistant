@@ -15,11 +15,15 @@ export function filePreview(
   let closed = false
   let lastUpdate = 0
   let current: CardInstancePreview | undefined
-  let states: Record<string, CardSourceEvent> = {}
+  const states = new Map<string, Record<string, CardSourceEvent>>()
   let pending: PendingPreview | undefined
 
   function matches(preview: CardInstancePreview, event: CardSourceEvent) {
     return preview.message.surface_id === event.surface_id && preview.revision === event.revision
+  }
+
+  function display(preview: CardInstancePreview) {
+    show(preview, states.get(preview.revision) ?? {})
   }
 
   async function load(): Promise<void> {
@@ -46,24 +50,27 @@ export function filePreview(
       if (!matches(result, update)) return load()
       result.message.data = update.data
     }
-    states = Object.fromEntries(Object.entries(states).filter(([, event]) => matches(result, event)))
+    for (const revision of states.keys()) if (revision !== result.revision) states.delete(revision)
     current = result
-    show(current, states)
+    display(current)
   }
 
   function onEvent(wire: WireEvent) {
     if (closed || !wire.type.endsWith('.CardSourceUpdated')) return
     const event = parse(CardSourceEvent, wire.data, 'CardSourceUpdated')
     if (event.path !== path) return
-    const { created_at, source_id, status } = event
+    const { created_at, source_id, status, revision } = event
     const applies = current && matches(current, event)
     // Status belongs to one source; each data snapshot covers the whole message.
-    if (created_at !== undefined && created_at <= (states[source_id]?.created_at ?? 0)) return
+    const prior = revision ? states.get(revision) : undefined
+    if (created_at !== undefined && created_at <= (prior?.[source_id]?.created_at ?? 0)) return
     const stale = created_at !== undefined && created_at < lastUpdate
     const replaced = status === 'discarded' || (!applies && !!event.revision)
-    if (applies || pending || (replaced && !stale)) states = { ...states, [source_id]: event }
+    if (revision && (applies || pending || (replaced && !stale))) {
+      states.set(revision, { ...prior, [source_id]: event })
+    }
     if (stale || (!replaced && status !== 'updated' && status !== 'configured')) {
-      if (current && applies) show(current, states)
+      if (current && applies) display(current)
       return
     }
     lastUpdate = created_at ?? lastUpdate
@@ -71,13 +78,13 @@ export function filePreview(
       if (pending) pending.update = event
       if (current && applies) {
         current = { ...current, message: { ...current.message, data: event.data } }
-        show(current, states)
+        display(current)
         return
       }
     }
     if (current?.watch) {
       current = { ...current, watch: null }
-      show(current, states)
+      display(current)
     }
     if (!pending || status === 'configured' || status === 'discarded') return load()
     if (replaced) pending.changed = event

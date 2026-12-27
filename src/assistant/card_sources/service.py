@@ -18,7 +18,6 @@ from ag2.stream import MemoryStream
 from assistant.card_instances import (
     InstanceError,
     check_json,
-    read_instance,
     read_versioned_instance,
 )
 from assistant.card_sources.runtime import execute_source
@@ -142,9 +141,6 @@ class CardSources:
         data = envelope.message.data
         envelope.message.data = source_view(data, sources_from(data))
         return envelope, revision
-
-    def file_instance(self, path: str):
-        return self.file_preview(path)[0]
 
     async def _target(
         self, *, path="", chat_id="", surface_id="", for_watch=False
@@ -363,9 +359,14 @@ class CardSources:
             )
             return await self._publish(event, target.get("chat_id", ""), emit)
 
-    async def approve(self, source_id, code_version, approved, secrets, **target):
+    async def approve(
+        self, source_id, code_version, approved, secrets, *, preview_revision=None, **target
+    ):
         async with self.gateway.event_transaction() as emit:
             data, revision, surface = await self._target(**target)
+            if preview_revision is not None and revision != preview_revision:
+                raise InstanceError("Saved Card instance changed. Reopen it to review.", 409)
+            previous_revision = ""
             source = sources_from(data).get(source_id)
             if source is None or not source.code:
                 raise InstanceError("Custom source not found", 404)
@@ -387,18 +388,24 @@ class CardSources:
                 data[SOURCE_KEY][source_id]["secrets"] = secrets
                 if target.get("path"):
                     path = target["path"]
-                    envelope = read_instance(self.config().workspace_dir, path)
-                    envelope.message.data = data
                     root = self.config().workspace_dir
+                    token = etag_for_path(Path(root) / path)
+                    envelope, previous_revision = read_versioned_instance(root, path)
+                    if previous_revision != revision:
+                        raise InstanceError("Instance changed before approval was saved", 409)
+                    envelope.message.data = data
                     status, _ = write_text(
                         root,
                         path,
                         yaml.safe_dump(envelope.model_dump(), sort_keys=False),
-                        base_token=etag_for_path(Path(root) / path),
+                        base_token=token,
                     )
                     if status != "ok":
                         raise InstanceError("Instance changed before approval was saved", 409)
                     self.overlays.pop(path, None)
+                    saved, revision = read_versioned_instance(root, path)
+                    if saved != envelope:
+                        raise InstanceError("Instance changed while saving approval", 409)
             else:
                 consent.pop(code_version, None)
             location = self._consent_path()
@@ -411,7 +418,8 @@ class CardSources:
                     surface,
                     source_id=source_id,
                     path=target.get("path", ""),
-                    revision=revision if target.get("path") and not approved else "",
+                    revision=revision if target.get("path") else "",
+                    previous_revision=previous_revision,
                     status="configured",
                     data=data,
                     code_version=code_version,

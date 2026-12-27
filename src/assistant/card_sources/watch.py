@@ -121,6 +121,9 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
     def compatible(tickers):
         for fields in (None, required):
             shape = quote_result_shape(tickers, title, required=fields)
+            # A multi-ticker result can have per-quote currencies without a shared currency.
+            if len(tickers) > 1 and "currency" not in source.fields:
+                del shape["currency"]
             try:
                 if validator.is_valid(shape):
                     return True

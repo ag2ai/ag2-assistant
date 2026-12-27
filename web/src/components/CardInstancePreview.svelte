@@ -2,7 +2,7 @@
   import { SvelteMap } from 'svelte/reactivity'
   import { api } from '../transport/api/index.ts'
   import { go } from '../router.ts'
-  import { pendingPriceWatch, profileEpoch, resetPreviewView, type WatchSelection } from '../store.ts'
+  import { pendingPriceWatch, previewExpanded, profileEpoch, type WatchSelection } from '../store.ts'
   import { CardSourceSocket } from '../transport/cardSourceSocket.ts'
   import { filePreview } from '../lib/cardPreview.ts'
   import { cardSources } from '../lib/cardSources.ts'
@@ -46,7 +46,7 @@
   }
 
   function startWatch(selected: WatchSelection) {
-    resetPreviewView()
+    previewExpanded.set(false)
     pendingPriceWatch.set(selected)
     go('/tasks/t/new')
   }

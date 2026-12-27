@@ -3,7 +3,6 @@
   import { api } from '../../transport/api/index.ts'
   import { profileEpoch } from '../../store.ts'
   import { errText } from '../../lib/errors.ts'
-  import { cardSources, sameSourceCode } from '../../lib/cardSources.ts'
   import type { CardSource, CardSourceEvent, SourceTarget } from '../../schemas/card_source.ts'
   import type { WireEvent } from '../../schemas/events.ts'
   import type { Secret } from '../../schemas/secret.ts'
@@ -26,37 +25,39 @@
   let visible = $state(false)
   let tabVisible = $state(true)
   let busy = $state(false)
+  let approving = $state(false)
   let error = $state('')
   let version = $state('')
+  let reviewedRevision: string | undefined
   let keys: Secret[] = $state([])
   let selected: Record<string, string> = $state({})
   const needsApproval = $derived(!!source.code && !!refreshState?.approval_required)
   const controlsVisible = $derived(showControls || needsApproval || !!error || !!refreshState?.error)
   const scheduleKey = $derived(JSON.stringify([target, source]))
-  const canPoll = $derived(autoRefresh && !refreshState?.approval_required)
+  const canPoll = $derived(autoRefresh && !approving && !refreshState?.approval_required)
   let disposed = false
+
+  $effect(() => {
+    void previewRevision
+    error = ''
+  })
 
   async function refresh(trigger: 'manual' | 'shown' | 'interval' = 'manual') {
     if (busy || disposed) return
     const epoch = $profileEpoch
+    const revision = previewRevision
     busy = true; error = ''
     try {
-      let revision = previewRevision
-      const request = target
-      if (!revision && request.path && source.code && trigger !== 'manual') {
-        // Screens and Chat references carry the displayed code but not the Files revision.
-        const displayed = source
-        const preview = await api.previewCardInstance(request.path)
-        if (disposed || epoch !== $profileEpoch) return
-        if (!sameSourceCode(displayed, cardSources(preview.message.data)[request.source_id])) {
-          throw new Error('Saved Card source changed. Reopen it to refresh.')
-        }
-        revision = preview.revision
-      }
-      const response = await api.refreshCardSource(request, trigger, revision)
+      if (target.path && !revision) throw new Error('Reopen the saved Card instance to refresh it.')
+      const response = await api.refreshCardSource(target, trigger, revision)
       if (disposed || epoch !== $profileEpoch) return
       for (const event of response.events) onEvent(event)
-    } catch (cause) { if (!disposed && epoch === $profileEpoch) error = errText(cause) }
+      if (target.path && response.status === 'discarded' && revision === previewRevision) {
+        error = 'Saved Card instance changed. Reopen it to refresh.'
+      }
+    } catch (cause) {
+      if (!disposed && epoch === $profileEpoch && revision === previewRevision) error = errText(cause)
+    }
     finally { busy = false }
   }
 
@@ -87,6 +88,7 @@
     if (!refreshState?.code_version) { await refresh(); await tick() }
     if (!refreshState?.code_version) return
     version = refreshState.code_version
+    reviewedRevision = previewRevision
     selected = { ...source.secrets }
     dialog.showModal()
     try { keys = (await api.secrets()).secrets }
@@ -95,16 +97,19 @@
 
   async function approve(approved: boolean) {
     const epoch = $profileEpoch
-    busy = true; error = ''
+    approving = true; busy = true; error = ''
     try {
       const bindings = Object.fromEntries(Object.entries(selected).filter(([, value]) => value))
-      const response = await api.approveCardSource(target, version, approved, bindings)
+      const response = await api.approveCardSource(target, version, approved, bindings, reviewedRevision)
       if (disposed || epoch !== $profileEpoch) return
       for (const event of response.events) onEvent(event)
       dialog.close()
-      if (approved && !previewRevision) { busy = false; await refresh() }
+      if (approved && refreshOnLoad) {
+        await tick()
+        busy = false; await refresh()
+      }
     } catch (cause) { error = errText(cause) }
-    finally { busy = false }
+    finally { approving = false; busy = false }
   }
 </script>
 

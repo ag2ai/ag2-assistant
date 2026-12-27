@@ -1156,6 +1156,10 @@ a.tasklink { color: var(--accent); font-weight: 600; border-bottom: 1px dashed v
 /* Right column (preview aside or Inspector) sized by the drag-resizable --rail-w;
    the main column flexes (1fr). */
 .app.ag2, .app.rail { grid-template-columns: var(--drawer-w, 270px) 1fr var(--rail-w, 380px); }
+/* Leave room for the Price Watch editor without changing the saved preview width. */
+.app.rail:not(.railfull):has(.taskpage.watching) {
+  grid-template-columns: var(--drawer-w) 1fr clamp(280px, var(--rail-w), 100% - var(--drawer-w) - 320px);
+}
 /* Preview expanded: the preview fills the Thread column; the middle collapses to 0
    but the Thread stays mounted (clipped, not display:none) — see ADR 0009 amendment. */
 .app.rail.railfull { grid-template-columns: var(--drawer-w, 270px) 0 1fr; }

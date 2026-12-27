@@ -28,10 +28,19 @@ export function sameSourceCode(before: CardSource | undefined, after: CardSource
   return !!before?.code && before.code === after?.code && JSON.stringify(before.files ?? {}) === JSON.stringify(after.files ?? {})
 }
 
+export function matchesFileRevision(revision: string | undefined, event: CardSourceEvent): boolean {
+  return !!revision && !!event.revision && (event.revision === revision ||
+    (event.status === 'configured' && event.previous_revision === revision))
+}
+
 export function projectSourceEvent(item: Surface, wire: WireEvent, path = ''): boolean {
   if (!wire.type.endsWith('.CardSourceUpdated')) return false
   const event = CardSourceEvent.parse(wire.data)
   if (event.path !== path || event.surface_id !== (item.fileSurfaceId || item.surfaceId)) return false
+  if (path) {
+    if (!matchesFileRevision(item.fileRevision, event)) return false
+    item.fileRevision = event.revision
+  }
   item.sourceStates = { ...item.sourceStates, [event.source_id]: event }
   if (event.status === 'updated' || event.status === 'configured') item.data = event.data
   return true

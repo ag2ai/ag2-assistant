@@ -14,7 +14,7 @@ from ag2.stream import MemoryStream
 
 from assistant.a2ui import CardCatalog
 from assistant.agent import build_skills_plugin, build_skills_runtime
-from assistant.card_instances import decode_instance, read_instance
+from assistant.card_instances import decode_instance, read_instance, read_versioned_instance
 from assistant.card_sources.runtime import execute_source
 from assistant.card_sources.schema import bind_arguments, sources_from
 from assistant.cards import validate_card_data
@@ -110,7 +110,7 @@ async def test_documented_source_can_be_saved_attached_and_executed(paths):
     screen = expand_screen(
         decode_screen(yaml.safe_dump(screen_document).encode()),
         "summary.screen.yaml",
-        partial(read_instance, config.workspace_dir),
+        partial(read_versioned_instance, config.workspace_dir),
     )
     assert screen.message.data["_cards"]["summary_file"]["summary"] == data["summary"]
 

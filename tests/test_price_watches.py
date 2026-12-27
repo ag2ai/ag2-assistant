@@ -57,6 +57,32 @@ def pid(paths):
     return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
 
 
+def test_mixed_currency_board_needs_no_shared_currency_for_a_watch(paths, pid):
+    source = {
+        **SOURCE,
+        "parameters": {"tickers": "NVDA,SAP.DE"},
+        "fields": {key: value for key, value in SOURCE["fields"].items() if key != "currency"},
+    }
+    board = build_board(
+        [
+            ({"symbol": "NVDA", "currency": "USD", "regularMarketPrice": 149}, []),
+            ({"symbol": "SAP.DE", "currency": "EUR", "regularMarketPrice": 198}, []),
+        ]
+    )
+
+    async def quotes(symbols):
+        return board
+
+    with watch_gateway(paths, provider=quotes) as client:
+        upload_board(client, pid, _sources={"root": source}, **board)
+        preview = client.get(api(pid, "/card-instances/preview"), params={"path": PATH}).json()
+        assert preview["watch"]["sources"] == {"root": ["NVDA", "SAP.DE"]}
+        rule = {**RULE, "symbol": "SAP.DE", "currency": "EUR"}
+        created = client.post(api(pid, "/tasks"), json=watch_draft(rule, preview["watch"]))
+        run = check_now(client, pid, created.json()["task"]["id"])
+        assert run["summary"] == "Baseline: SAP.DE: 198 EUR"
+
+
 def test_saved_marketboard_accepts_full_provider_result_and_exact_ticker(paths, pid):
     card = yaml.safe_load((bundled_cards_dir() / "marketboard.card.yaml").read_text())
     source = {

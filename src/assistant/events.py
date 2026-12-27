@@ -126,6 +126,7 @@ class CardInstanceReference(A2UISurface):
 
     file_path: str = ""
     file_surface_id: str = ""
+    file_revision: str = ""
 
 
 class EphemeralCard(A2UISurface):
@@ -171,6 +172,7 @@ class CardSourceUpdated(AssistantEvent):
     source_id: str = ""
     path: str = ""
     revision: str = ""
+    previous_revision: str = ""
     status: str = "updated"
     error: str = ""
     data: dict = Field(default_factory=dict)

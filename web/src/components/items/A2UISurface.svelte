@@ -92,8 +92,8 @@
     const stream = new CardSourceSocket({
       onEvent: event => { if (!stale && epoch === $profileEpoch) sourceEvent(event) },
       onReady: () => {
-        void api.cardInstance(path).then(instance => {
-          if (stale || epoch !== $profileEpoch) return
+        void api.previewCardInstance(path).then(instance => {
+          if (stale || epoch !== $profileEpoch || instance.revision !== item.fileRevision) return
           const message = instance.message
           item = { ...item, fileSurfaceId: message.surface_id, component: asComponent(message.component),
             components: asComponents(message.component._components), data: message.data }
@@ -120,7 +120,7 @@
 </script>
 
 {#snippet sourceControls(id: string)}
-  <CardSourceControls source={sources[id]} refreshState={item.sourceStates?.[id]} {previewRevision}
+  <CardSourceControls source={sources[id]} refreshState={item.sourceStates?.[id]} previewRevision={previewRevision ?? item.fileRevision}
     autoRefresh={!openedSources || !sources[id].code || sameSourceCode(openedSources[id], sources[id])}
     target={fileTarget ? { path: fileTarget, source_id: id } : { chat_id: $thread.chat, surface_id: item.surfaceId, source_id: id }}
     onEvent={onFileSource ?? sourceEvent}>

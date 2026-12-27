@@ -436,7 +436,7 @@
   title={inEdit ? (ename || (isNew ? 'New task' : task?.name) || 'Task') : (task?.name || 'Task')}
   {subtitle} />
 
-<div class="thread taskpage">
+<div class="thread taskpage" class:watching>
   <div class="inner">
     {#if error}<div class="taskerror"><Icon name="x" size={13} /> {error}</div>{/if}
 
