@@ -11,7 +11,15 @@ import builtins
 import uuid
 from datetime import datetime
 
-from ag2.knowledge import ChangeCallback, ChangeSubscription, KnowledgeStore
+from ag2.knowledge import ChangeCallback, ChangeSubscription, KnowledgeStore, SqliteKnowledgeStore
+
+
+class CommittedSqliteStore(SqliteKnowledgeStore):
+    """Roll back failed writes before a retry can read its own uncommitted changes."""
+
+    def _sync_write(self, normalized: str, payload: bytes, version: int) -> None:
+        with self._ensure_connected():
+            super()._sync_write(normalized, payload, version)
 
 
 class SerialStore:

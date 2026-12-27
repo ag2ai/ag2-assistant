@@ -164,8 +164,10 @@ def test_a_started_run_answers_a_detail_carrying_its_task_name(client_pid):
         "error",
         "seen",
         "price_sample",
+        "watch_triggered",
         "task_name",
     }
+    assert run["watch_triggered"] is False
     fetched = client.get(f"/api/p/{pid}/runs/{run['id']}").json()["run"]
     assert fetched["id"] == run["id"]
 

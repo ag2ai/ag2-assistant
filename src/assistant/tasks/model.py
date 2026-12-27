@@ -3,7 +3,10 @@
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
-from assistant.card_sources.watch import BoundPriceWatch, PriceSample
+from assistant.card_sources.watch import BoundPriceWatch, PriceSample, PriceWatch
+from assistant.events import WatchTriggered
+from assistant.storage import now_iso
+from assistant.tasks.scheduling import parse_dt
 
 # What started a run: the scheduler's regular firing, an exhausted one-shot
 # slot, or an explicit "Run now" (UI button / agent tool).
@@ -121,6 +124,24 @@ class Task:
         return cls(**known)
 
 
+@dataclass(frozen=True)
+class WatchObservation:
+    rule: PriceWatch
+    sample: PriceSample
+
+
+@dataclass(frozen=True)
+class WatchFailure:
+    error: str
+
+    @classmethod
+    def unreadable_history(cls) -> "WatchFailure":
+        return cls("Cannot verify price watch history: a Run is unreadable.")
+
+
+type WatchResult = WatchObservation | WatchFailure | Literal["cancelled"]
+
+
 @dataclass
 class Run:
     """One execution of a Task. Only prompt runs have a transcript on a chat stream."""
@@ -134,6 +155,8 @@ class Run:
     summary: str = ""  # one-line outcome (cheap-model distilled)
     error: str | None = None
     price_sample: PriceSample | None = None
+    watch_event: WatchTriggered | None = None
+    settlement_number: int = 0
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
 
@@ -141,17 +164,133 @@ class Run:
     def stream_id(self) -> str:
         return f"task-run:{self.id}"
 
+    @property
+    def observation_order(self) -> tuple[int, float, str]:
+        """Unnumbered observations precede numbered ones in their original completion order."""
+        ended = parse_dt(self.ended_at)
+        return self.settlement_number, ended.timestamp() if ended else 0, self.id
+
+    def unread_for(self, task: Task) -> bool:
+        return (
+            self.status in RunStatus.TERMINAL
+            and self.seen_at is None
+            and (task.price_watch is None or self.watch_event is not None)
+        )
+
+    @property
+    def pending_crossing(self) -> bool:
+        return self.watch_event is not None and self.status == RunStatus.RUNNING
+
+    @property
+    def accepts_watch_result(self) -> bool:
+        return self.status == RunStatus.RUNNING and self.watch_event is None
+
+    def valid_watch_outcome(self, rule: PriceWatch) -> bool:
+        """Check a stored comparison and any crossing against the immutable rule."""
+        sample = self.price_sample
+        event = self.watch_event
+        if sample is None:
+            return event is None and self.status in {
+                RunStatus.RUNNING,
+                RunStatus.CANCELLED,
+                RunStatus.FAILED,
+            }
+        if sample.matched != rule.matches(sample.price):
+            return False
+        if event is None:
+            return self.status == RunStatus.COMPLETED
+        return (
+            self.status in {RunStatus.COMPLETED, RunStatus.RUNNING}
+            and self.settlement_number > 0
+            and sample.matched
+            and rule.matches_event(event, sample)
+        )
+
+    def settle_watch(self, result: WatchResult, history: list["Run"] | None) -> None:
+        """Record the outcome. A crossing stays in flight until its stream is durable."""
+        numbers = sorted(r.settlement_number for r in history or [] if r.settlement_number)
+        if history is not None and numbers == list(range(1, len(numbers) + 1)):
+            self.settlement_number = len(numbers) + 1
+        if isinstance(result, WatchObservation) and (
+            not self.settlement_number
+            or not all(r.valid_watch_outcome(result.rule) for r in history or [])
+        ):
+            result = WatchFailure.unreadable_history()
+        if isinstance(result, WatchObservation):
+            previous = max(
+                (r for r in history or [] if r.price_sample is not None),
+                key=lambda r: r.observation_order,
+                default=None,
+            )
+            rule, sample = result.rule, result.sample
+            self.price_sample = sample
+            self.summary = f"{rule.symbol}: {sample.price} {rule.currency}"
+            self.watch_event = rule.crossing(
+                self.task_id, self.id, previous.price_sample if previous else None, sample
+            )
+            if self.watch_event is not None:
+                return
+            self.status = RunStatus.COMPLETED
+        elif isinstance(result, WatchFailure):
+            self.status = RunStatus.FAILED
+            self.error = result.error
+        else:
+            self.status = RunStatus.CANCELLED
+        self.seen_at = self.ended_at = now_iso()
+
     def sample_data(self) -> dict | None:
         return self.price_sample.model_dump() if self.price_sample else None
 
     def to_dict(self) -> dict:
         data = asdict(self)
+        number = data.pop("settlement_number")
+        data.pop("watch_event")
+        if number:
+            data["observation_number"] = number
+            data["watch_event"] = self.watch_event.to_dict() if self.watch_event else None
         data["price_sample"] = self.sample_data()
         return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Run":
         known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
+        if not all(
+            isinstance(data.get(key, ""), str)
+            for key in ("started_at", "summary", "status", "task_id", "id", "trigger")
+        ):
+            raise ValueError("Invalid Run metadata")
+        if data.get("status", RunStatus.RUNNING) not in RunStatus.ALL:
+            raise ValueError("Invalid Run status")
+        if any(
+            data.get(k) is not None and not isinstance(data[k], str)
+            for k in ("ended_at", "error", "delivery_error", "seen_at")
+        ):
+            raise ValueError("Invalid Run outcome metadata")
+        number = data.get("observation_number", 0)
+        if (
+            type(number) is not int
+            or number < 0
+            or ("watch_event" in data and data.get("price_sample") is not None and not number)
+        ):
+            raise ValueError("Invalid watch observation number")
+        known["settlement_number"] = number
         if data.get("price_sample") is not None:
+            if data.get("status") == RunStatus.COMPLETED:
+                if parse_dt(data.get("ended_at")) is None:
+                    raise ValueError("Invalid observation completion time")
+            elif (
+                data.get("status") != RunStatus.RUNNING
+                or data.get("ended_at") is not None
+                or not data.get("watch_event")
+            ):
+                raise ValueError("Invalid observation status")
             known["price_sample"] = PriceSample.model_validate(data["price_sample"])
+        if data.get("watch_event") is not None:
+            event = WatchTriggered.from_dict(data["watch_event"])
+            if (event.task_id, event.run_id) != (data["task_id"], data["id"]):
+                raise ValueError("Crossing belongs to a different Run")
+            known["watch_event"] = event
+        elif (number or known.get("price_sample")) and not known.get("seen_at"):
+            # Quiet Watch outcomes are read at settlement, including unnumbered baselines.
+            known["seen_at"] = data.get("ended_at")
         return cls(**known)

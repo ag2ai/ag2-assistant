@@ -5,7 +5,7 @@
   import { api } from '../../transport/api/index.ts'
   import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
-  import { profiles, tasks, pendingTaskEdit, SETTINGS_PAGE } from '../../store.ts'
+  import { profiles, profileEpoch, tasks, pendingTaskEdit, SETTINGS_PAGE } from '../../store.ts'
   import { getActiveProfileId } from '../../lib/profile.ts'
   import { foldersStore, loadFolders, applyFolders } from '../../lib/folders.ts'
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
@@ -238,7 +238,7 @@
     if (!cur) return
     const row = $tasks.find((x) => x.id === cur.id)
     if (row && cur.price_watch && !inEdit && !checking && cur.id === $route.id &&
-      (row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
+      (row.unread !== cur.unread || row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
       void refreshWatch(cur.id)
     } else if (row && (row.name !== cur.name || row.paused !== cur.paused)) {
       task = { ...cur, name: row.name, paused: row.paused }
@@ -340,8 +340,12 @@
     error = ''
     try {
       if (newDraft) {
+        const epoch = $profileEpoch
         const created = await api.createTask($state.snapshot(newDraft))
-        patchTaskInStore(created)
+        if (created.price_watch) {
+          if (epoch !== $profileEpoch) return
+          tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
+        } else patchTaskInStore(created)
         try { await saveFolders(created, []) } catch { /* task saved */ }
         go('/t/' + created.id)
       } else if (cur) {
@@ -488,8 +492,9 @@
             <div class="runslist">
               {#each task.runs as r (r.id)}
                 {#if watching}
-                  <div class="runrow sample">
+                  <div class="runrow sample" class:unseen={r.watch_triggered && !r.seen}>
                     <span class="runwhen">{fmtStamp(r.ended_at || r.started_at)} · {r.status}</span>
+                    {#if r.watch_triggered}<strong>Price alert{r.seen ? '' : ' · Unread'}</strong>{/if}
                     {#if r.summary || r.error}<span>{r.summary || r.error}</span>{/if}
                   </div>
                 {:else}
@@ -519,7 +524,7 @@
             {:else}
               <PriceWatchFields bind:watchDraft />
             {/if}
-            <p class="muted">Manual checks only. The first valid price sets the baseline. No model or alerts.</p>
+            <p class="muted">Checks are manual and use no model. The first valid price sets the baseline. You’ll see an alert here only when the condition changes from false to true.</p>
           {:else}
           <h2>Instructions</h2>
           {#if inEdit}

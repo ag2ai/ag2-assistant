@@ -334,6 +334,13 @@ function fold(items: ThreadItem[], type: HandledEvent, data: Record<string, unkn
       items.push({ id: nid(), kind: 'taskcard', taskId: d.task_id, title: d.title, scheduled: d.kind === 'scheduled' })
       break
     }
+    case 'WatchTriggered': {
+      const d = EventData.WatchTriggered.parse(data)
+      if (items.some(i => i.kind === 'note' && i.watchRunId === d.run_id)) break
+      const text = `Price alert: ${d.symbol} ${d.price} ${d.currency} (${d.comparison} ${d.threshold} ${d.currency})`
+      items.push({ id: nid(), kind: 'note', icon: 'zap', text, watchRunId: d.run_id })
+      break
+    }
     case 'TaskScheduled': {
       const d = EventData.TaskScheduled.parse(data)
       const repeats = d.recurrence ? ' · ' + (d.recurrence_desc || 'repeats ' + d.recurrence) : ''

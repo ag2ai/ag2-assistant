@@ -21,6 +21,7 @@ export const Run = z.object({
   error: z.string(),
   seen: z.boolean(),
   price_sample: z.object({ price: z.number(), matched: z.boolean() }).nullish(),
+  watch_triggered: z.boolean().optional(),
 })
 export type Run = z.infer<typeof Run>
 
