@@ -443,7 +443,7 @@ async def test_a_fired_slot_is_work_before_its_schedule_is_disarmed(paths, tmp_p
             name="once", prompt="p", schedule={"kind": "once", "at": soon}
         )
         seen.clear()
-        await tasks._fire(task["id"])
+        await tasks._fire(task["id"], soon)
         assert seen == [{"run": 1}]
         await asyncio.wait_for(tasks._jobs_done(), 10)
         assert activity.holds() == []

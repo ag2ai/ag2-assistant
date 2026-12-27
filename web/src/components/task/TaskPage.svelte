@@ -687,7 +687,9 @@
 
           <h2>Repeats</h2>
           {#if inEdit}
-            <ScheduleField bind:schedule={eschedule} />
+            {#key task?.id ?? watchSelection}
+              <ScheduleField bind:schedule={eschedule} />
+            {/key}
           {:else if task}
             <p class="tpmeta">{task.schedule_desc}</p>
           {/if}

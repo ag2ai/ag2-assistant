@@ -219,6 +219,11 @@ links and adopts existing flat Run IDs. If a legacy Run has no readable owner,
 unindexed Watches fail closed until it is repaired and adoption resumes on
 restart. Checks enumerate keys but only decode that Watch’s Run documents.
 
+The scheduler reserves a Watch Run with `scheduled_for` before advancing the
+slot. A retry of that slot reuses the reservation. After restart only the
+scheduler owner resumes unfinished checks whose slots were already consumed.
+A pending crossing resumes delivery instead of fetching another quote.
+
 After saving an outcome the store trims superseded automatic checks, retaining
 manual Runs, alerts and the last valid sample. `routine_before` counts consecutive
 non-alert automatic checks before each settlement. Only those checks may leave

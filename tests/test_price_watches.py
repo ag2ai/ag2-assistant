@@ -25,6 +25,7 @@ from assistant.events import A2UISurface, WatchTriggered
 from assistant.profiles import ProfileRegistry
 from tests.support.apps import api
 from tests.support.cards import PRICE_PATH as PATH
+from tests.support.cards import PRICE_RULE as RULE
 from tests.support.cards import QUOTE_SOURCE as SOURCE
 from tests.support.cards import (
     DeferredQuote,
@@ -48,8 +49,6 @@ from tests.support.cards import (
 from tests.support.chat import gateway_of
 from tests.support.fakes import ScriptedModels
 from tests.support.http import client as http_client
-
-RULE = {"path": PATH, "symbol": "NVDA", "comparison": "<", "threshold": 150, "currency": "USD"}
 
 
 @pytest.fixture

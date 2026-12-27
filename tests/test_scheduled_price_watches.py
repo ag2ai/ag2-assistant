@@ -1,50 +1,39 @@
 """Price Watch schedules on the Profile Gateway's own scheduler and persistent stores."""
 
-from datetime import datetime
+import asyncio
+import json
+import sqlite3
+from contextlib import closing
 
 import pytest
+from ag2.knowledge import SqliteKnowledgeStore
 
 from assistant.profiles import ProfileRegistry
 from tests.support.apps import api
 from tests.support.cards import (
+    HOURLY,
     PRICE_PATH,
+    PRICE_RULE,
     DeferredQuote,
     WatchEvents,
     check_now,
+    create_watch,
     quote,
-    upload_board,
+    scheduled_check,
+    task_service,
+    tick,
     wait_for_run,
     watch_gateway,
 )
 from tests.support.chat import wait_for
 from tests.support.fakes import ScriptedModels
 
-RULE = {
-    "path": PRICE_PATH,
-    "symbol": "NVDA",
-    "comparison": "<",
-    "threshold": 150,
-    "currency": "USD",
-}
 ONCE = {"kind": "once", "at": "2099-01-01T10:00:00+00:00"}
-HOURLY = {"kind": "cron", "cron": "@hourly"}
 
 
 @pytest.fixture
 def pid(paths):
     return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
-
-
-def create_watch(client, pid, schedule=HOURLY):
-    upload_board(client, pid)
-    response = client.post(api(pid, "/tasks"), json={"price_watch": RULE, "schedule": schedule})
-    assert response.is_success, response.text
-    return response.json()["task"]
-
-
-def tick(client, pid, slot):
-    service = client.app.state.profiles.get(pid).require_tasks()
-    return client.portal.call(service._scheduler.tick, datetime.fromisoformat(slot))
 
 
 def test_one_off_sets_a_silent_baseline_then_cron_alerts_after_restart(paths, pid):
@@ -89,8 +78,8 @@ def test_inflight_schedule_cannot_consume_the_next_crossing(paths, pid, action):
         watch_gateway(paths, provider=slow) as owner,
         watch_gateway(paths, [quote(155)], [quote(148)]) as peer,
     ):
-        assert owner.app.state.profiles.get(pid).require_tasks().scheduler_running
-        assert not peer.app.state.profiles.get(pid).require_tasks().scheduler_running
+        assert task_service(owner, pid).scheduler_running
+        assert not task_service(peer, pid).scheduler_running
         task = create_watch(owner, pid)
         tid = task["id"]
         url = api(pid, f"/tasks/{tid}")
@@ -119,6 +108,69 @@ def test_inflight_schedule_cannot_consume_the_next_crossing(paths, pid, action):
         assert peer.get(url).json()["task"]["unread"] == 1
 
 
+@pytest.mark.parametrize("failure", ["/runs/%", "/tasks/%"])
+def test_failed_launch_leaves_one_off_armed_across_restart(paths, pid, failure):
+    with (
+        watch_gateway(paths) as client,
+        closing(sqlite3.connect(paths.profile_dir(pid) / "tasks.db")) as writer,
+    ):
+        watch = create_watch(client, pid, ONCE)
+        tid = watch["id"]
+        writer.execute(f"""
+            CREATE TRIGGER unavailable BEFORE INSERT ON entries WHEN NEW.path LIKE '{failure}'
+            BEGIN SELECT RAISE(ROLLBACK, 'temporary failure'); END
+        """)
+        with pytest.raises(sqlite3.Error, match="temporary failure"):
+            tick(client, pid, ONCE["at"])
+        writer.execute("DROP TRIGGER unavailable")
+        assert client.get(api(pid, f"/tasks/{tid}")).json()["task"]["next_run_at"] == ONCE["at"]
+    with watch_gateway(paths, [quote(149)]) as client:
+        assert tick(client, pid, ONCE["at"]) == [tid]
+        task = client.get(api(pid, f"/tasks/{tid}")).json()["task"]
+        assert wait_for_run(client, pid, task["last_run"])["summary"] == "Baseline: NVDA: 149 USD"
+        assert len(task["runs"]) == 1
+
+
+def test_owner_resumes_a_consumed_one_off_before_the_first_http_request(paths, pid):
+    with watch_gateway(paths, [quote(155)]) as client:
+        tid = create_watch(client, pid, ONCE)["id"]
+        run = scheduled_check(client, pid, tid)
+    # The slot is disarmed but the Gateway exited with only the reservation persisted.
+    reservation = {k: run[k] for k in ("id", "task_id", "started_at", "trigger")}
+    reservation.update(status="running", scheduled_for=ONCE["at"])
+    store = SqliteKnowledgeStore(str(paths.profile_dir(pid) / "tasks.db"))
+    asyncio.run(store.write(f"/runs/{run['id']}.json", json.dumps(reservation)))
+    slow = DeferredQuote(149)
+    with watch_gateway(paths, provider=slow) as client:
+        try:
+            assert slow.pending.wait(5)
+        finally:
+            slow.release.set()
+        result = wait_for_run(client, pid, reservation)
+        assert result["summary"] == "Baseline: NVDA: 149 USD"
+        assert tick(client, pid, ONCE["at"]) == []
+
+
+def test_unreadable_history_does_not_accumulate_scheduled_failures(paths, pid):
+    with watch_gateway(paths, [quote(155)]) as client:
+        tid = create_watch(client, pid)["id"]
+        run = check_now(client, pid, tid)
+    store = SqliteKnowledgeStore(str(paths.profile_dir(pid) / "tasks.db"))
+    key = f"/runs/{run['id']}.json"
+    original = asyncio.run(store.read(key))
+    asyncio.run(store.write(key, "{"))
+    with watch_gateway(paths, *([[quote(149)]] * 3)) as client:
+        for _ in range(3):
+            failure = scheduled_check(client, pid, tid)
+            assert failure["status"] == "failed" and "history" in failure["error"]
+        task = client.get(api(pid, f"/tasks/{tid}")).json()["task"]
+        assert [r["id"] for r in task["runs"]] == [failure["id"]]
+    asyncio.run(store.write(key, original))
+    with watch_gateway(paths, [quote(149)]) as client:
+        assert scheduled_check(client, pid, tid)["watch_triggered"]
+        assert len(client.get(api(pid, f"/tasks/{tid}")).json()["task"]["runs"]) == 2
+
+
 def test_disabled_host_keeps_the_slot_dormant_and_allows_manual_checks(paths, pid):
     with watch_gateway(paths) as client:
         watch = create_watch(client, pid, ONCE)
@@ -127,11 +179,11 @@ def test_disabled_host_keeps_the_slot_dormant_and_allows_manual_checks(paths, pi
         assert any(h["kind"] == "scheduled" for h in client.app.state.profiles.activity.holds())
     with watch_gateway(paths, [quote(155)], local_timed_tasks=False) as client:
         manager = client.app.state.profiles
-        assert not manager.get(pid).require_tasks().scheduler_running
+        assert not task_service(client, pid).scheduler_running
         task = client.get(url).json()["task"]
         assert not task["next_run_at"] and "disabled" in task["schedule_desc"]
         assert not any(h["kind"] == "scheduled" for h in manager.activity.holds())
-        draft = {"price_watch": RULE, "schedule": HOURLY}
+        draft = {"price_watch": PRICE_RULE, "schedule": HOURLY}
         assert client.post(api(pid, "/tasks"), json=draft).status_code == 422
         assert client.patch(url, json={"schedule": HOURLY}).status_code == 422
         assert check_now(client, pid, tid)["summary"] == "Baseline: NVDA: 155 USD"
@@ -169,19 +221,12 @@ def test_display_refresh_does_not_consume_a_crossing_and_manual_overlap_alerts_o
         finally:
             slow.release.set()
         assert wait_for_run(client, pid, manual)["summary"] == "NVDA: 148 USD"
+        wait_for(lambda: not client.app.state.profiles.activity.busy)
         task = client.get(url).json()["task"]
         assert task["unread"] == 1
         (alert,) = [r for r in task["runs"] if r["watch_triggered"]]
         assert alert["trigger"] == "schedule" and alert["summary"] == "NVDA: 149 USD"
-        wait_for(lambda: not client.app.state.profiles.activity.busy)
         assert [event.run_id for event in live] == [alert["id"]]
-
-
-def scheduled_check(client, pid, tid):
-    url = api(pid, f"/tasks/{tid}")
-    slot = client.get(url).json()["task"]["next_run_at"]
-    assert tick(client, pid, slot) == [tid]
-    return wait_for_run(client, pid, client.get(url).json()["task"]["last_run"])
 
 
 def test_history_keeps_alerts_manual_checks_and_last_good_price_during_outage(paths, pid):

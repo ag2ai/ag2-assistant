@@ -33,7 +33,7 @@ from assistant.events import A2UISurface
 from assistant.gateway.app import create_app
 from assistant.skills import FilteredSkillRuntime
 from tests.support.apps import api, make_manager
-from tests.support.chat import logged
+from tests.support.chat import logged, wait_for
 
 # One minimal Card: a title drawn in a Card, which is the smallest file that loads.
 CARD = """
@@ -50,6 +50,14 @@ example: {{title: {example}}}
 
 
 PRICE_PATH = "prices.card-instance.yaml"
+PRICE_RULE = {
+    "path": PRICE_PATH,
+    "symbol": "NVDA",
+    "comparison": "<",
+    "threshold": 150,
+    "currency": "USD",
+}
+HOURLY = {"kind": "cron", "cron": "@hourly"}
 QUOTE_SOURCE = {
     "tool": "get_quotes",
     "args": {"symbols": {"parameter": "tickers"}},
@@ -136,6 +144,33 @@ class DeferredQuote:
 class WatchEvents(list):
     async def observe(self, profile, stream, event):
         self.append(event)
+
+
+def create_watch(client, pid, schedule=HOURLY):
+    upload_board(client, pid)
+    response = client.post(
+        api(pid, "/tasks"), json={"price_watch": PRICE_RULE, "schedule": schedule}
+    )
+    assert response.is_success, response.text
+    return response.json()["task"]
+
+
+def task_service(client, pid):
+    return client.app.state.profiles.get(pid).require_tasks()
+
+
+def tick(client, pid, slot):
+    scheduler = task_service(client, pid)._scheduler
+    assert scheduler is not None
+    return client.portal.call(scheduler.tick, datetime.fromisoformat(slot))
+
+
+def scheduled_check(client, pid, tid):
+    url = api(pid, f"/tasks/{tid}")
+    slot = client.get(url).json()["task"]["next_run_at"]
+    assert tick(client, pid, slot) == [tid]
+    wait_for(lambda: not client.app.state.profiles.activity.busy)
+    return client.get(url).json()["task"]["last_run"]
 
 
 def prime_watch(client, pid, rule, *, baseline_client=None):

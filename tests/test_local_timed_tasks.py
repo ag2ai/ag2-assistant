@@ -55,7 +55,7 @@ async def test_disabled_timed_tasks_preserve_legacy_and_manual_runs(paths, tmp_p
         ]:
             with pytest.raises(ValueError, match="Local timed tasks are disabled"):
                 await service.update_task(task_id, **patch)
-        await service._fire(legacy.id)
+        await service._fire(legacy.id, legacy.next_run_at)
         for trigger in ("schedule", "once"):
             with pytest.raises(ValueError, match="Local timed tasks are disabled"):
                 await service.start_run(legacy.id, trigger=trigger)

@@ -320,7 +320,6 @@ class TaskService:
         await self._migrate_workdirs()
         await self._migrate_origin_connections()
         await self._migrate_recall()
-        await self._deliver_or_retry("discovery", self._recover_watch_events)
         if self.local_timed_tasks and scheduler and self._scheduler is None:
             from assistant.scheduler_lock import SchedulerLock
             from assistant.tasks import Scheduler
@@ -331,7 +330,9 @@ class TaskService:
                 self._scheduler = Scheduler(
                     self._require_store(), self._fire, interval=self._scheduler_interval
                 )
-                await self._scheduler.start()
+        await self._deliver_or_retry("discovery", self._recover_watches)
+        if self._scheduler:
+            await self._scheduler.start()
         await self.refresh_scheduled()
 
     async def refresh_scheduled(self, *, final: bool = False) -> None:
@@ -679,13 +680,24 @@ class TaskService:
         view["task_name"] = t.name if t else ""
         return view
 
-    async def _recover_watch_events(self) -> None:
-        """Publish committed crossings missing from the event log after an interrupted check."""
+    async def _recover_watches(self) -> None:
+        """Repair event logs. Only the scheduler owner resumes interrupted, consumed slots."""
         store = self._require_store()
         await store.index_watch_runs()
         for task in await store.list_tasks():
-            if task.price_watch:
-                await self._drain_watch(await store.list_runs(task.id), task.price_watch)
+            if not task.price_watch:
+                continue
+            runs = await store.list_runs(task.id)
+            await self._drain_watch(runs, task.price_watch)
+            if self.scheduler_running and not task.paused:
+                for run in runs:
+                    if (
+                        run.scheduled_for
+                        and run.scheduled_for != task.next_run_at
+                        and run.accepts_watch_result
+                        and run.id not in self._jobs
+                    ):
+                        self._launch(task, run, self._activity.acquire("run"))
 
     async def _drain_watch(self, runs: list[Run], watch: BoundPriceWatch) -> None:
         """Resume pending deliveries on any Gateway; verify completed logs only at startup."""
@@ -771,42 +783,14 @@ class TaskService:
 
     # ---- execution ----
 
-    async def _fire(self, task_id: str, expected_slot: str | None = None) -> None:
-        """Scheduler callback: start a run and re-arm (cron) / disarm (once). The slot
-        is work from this moment, so the host never sees a gap between the scheduled
-        hold going and the run's hold opening."""
-        if not self.local_timed_tasks:
-            return
-        release = self._activity.acquire("run")
-        try:
-            async with self._require_store().control_task(task_id) as task:
-                if (
-                    not task
-                    or task.paused
-                    or not task.next_run_at
-                    or (expected_slot and task.next_run_at != expected_slot)
-                ):
-                    release()
-                    return
-                trigger = await self._advance_slot(task)
-                await self.refresh_scheduled()
-                await self._launch(task, trigger, release)
-        except BaseException:
-            release()
-            raise
+    async def _fire(self, task_id: str, slot: str) -> None:
+        """Claim only the slot observed by this scheduler scan."""
+        if self.local_timed_tasks:
+            await self._start_run(task_id, "schedule", slot)
 
-    async def _advance_slot(self, t: Task) -> RunTrigger:
+    async def _advance_slot(self, t: Task) -> None:
         once = t.schedule.get("kind") == ScheduleKind.ONCE
-        # Re-arm base = max(now, slot). Plain `now` re-arms onto the SAME slot when
-        # `_fire` runs ahead of it (e.g. a direct/test-driven fire before the cron
-        # time has actually arrived) — advancing "strictly after now" just returns
-        # the slot that hasn't happened yet. Plain `slot` breaks after downtime: a
-        # stale next_run_at (process off for 3 days on a daily cron) would advance
-        # only one period per call, so the scheduler's next few 30s ticks would all
-        # still find it <= now and fire again — catch-up spam the old system
-        # deliberately avoided by skipping missed slots. Taking the max gives one
-        # fire per stale slot (base becomes `now`, landing next_run_at in the
-        # future) while still handling the early-fire case (base becomes `slot`).
+        # Advance beyond both the scanned slot and any occurrences missed during downtime.
         now = datetime.now().astimezone()
         slot = parse_dt(t.next_run_at)
         base = slot if slot is not None and slot > now else now
@@ -815,33 +799,56 @@ class TaskService:
         if once:
             rearm["schedule"] = manual_schedule()  # exhausted → back to on-demand
         await self._require_store().update_task(t.id, **rearm)
-        return "once" if once else "schedule"
+        await self.refresh_scheduled()
 
     async def start_run(self, task_id: str, trigger: RunTrigger = "manual") -> Run | None:
         """Start a Run without moving its scheduled slot."""
         if not self.local_timed_tasks and trigger != "manual":
             raise ValueError("Local timed tasks are disabled")
+        return await self._start_run(task_id, trigger, None)
+
+    async def _start_run(self, task_id: str, trigger: RunTrigger, slot: str | None) -> Run | None:
+        """Hold activity through reservation, re-arm and execution without an idle gap."""
+        store = self._require_store()
         release = self._activity.acquire("run")
         try:
-            async with self._require_store().control_task(task_id) as task:
-                if not task or (task.paused and trigger != "manual"):
+            async with store.control_task(task_id) as task:
+                if (
+                    not task
+                    or (task.paused and trigger != "manual")
+                    or (slot is not None and task.next_run_at != slot)
+                ):
                     release()
                     return None
-                return await self._launch(task, trigger, release)
+                if slot and task.schedule["kind"] == ScheduleKind.ONCE:
+                    trigger = "once"
+                if task.price_watch:
+                    run = await store.create_run(task.id, trigger, watch=True, scheduled_for=slot)
+                    if slot:
+                        await self._advance_slot(task)
+                else:
+                    if slot:
+                        await self._advance_slot(task)
+                        task = await store.get_task(task_id)
+                        if not task:
+                            release()
+                            return None
+                    run = await store.create_run(task.id, trigger)
+                if run.id in self._jobs:
+                    release()
+                else:
+                    self._launch(task, run, release)
+                return run
         except BaseException:
             release()
             raise
 
-    async def _launch(self, task: Task, trigger: RunTrigger, release: Callable[[], None]) -> Run:
-        run = await self._require_store().create_run(
-            task.id, trigger=trigger, watch=task.price_watch is not None
-        )
+    def _launch(self, task: Task, run: Run, release: Callable[[], None]) -> None:
         job = asyncio.create_task(self._execute(run, task))
         self._jobs[run.id] = job
         run_id = run.id  # bound here, not as a lambda default, so the closure is typed
         job.add_done_callback(lambda _j: self._jobs.pop(run_id, None))
         job.add_done_callback(lambda _j: release())
-        return run
 
     async def _execute(self, run: Run, task: Task) -> None:
         try:

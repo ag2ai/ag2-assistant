@@ -324,14 +324,14 @@ async def test_fire_rearms_cron_and_exhausts_once(paths, tmp_path):
     svc = await _svc(paths, tmp_path, gw)
     t = await svc.create_task(name="C", prompt="p", schedule={"kind": "cron", "cron": "0 9 * * *"})
     before = (await svc.get_task(t["id"]))["next_run_at"]
-    await svc._fire(t["id"])
+    await svc._fire(t["id"], before)
     await asyncio.wait_for(svc._jobs_done(), 5)
     after = await svc.get_task(t["id"])
     assert after["next_run_at"] is not None and after["next_run_at"] != before
     o = await svc.create_task(
         name="O", prompt="p", schedule={"kind": "once", "at": "2026-01-01T00:00:00+00:00"}
     )
-    await svc._fire(o["id"])
+    await svc._fire(o["id"], o["next_run_at"])
     await asyncio.wait_for(svc._jobs_done(), 5)
     got = await svc.get_task(o["id"])
     assert got["schedule"]["kind"] == "manual" and got["next_run_at"] is None
@@ -348,7 +348,7 @@ async def test_fire_after_downtime_skips_missed_slots(paths, tmp_path):
     t = await svc.create_task(name="C", prompt="p", schedule={"kind": "cron", "cron": "0 9 * * *"})
     stale = (datetime.now().astimezone() - timedelta(days=3)).isoformat()
     await svc.store.update_task(t["id"], next_run_at=stale)
-    await svc._fire(t["id"])
+    await svc._fire(t["id"], stale)
     await asyncio.wait_for(svc._jobs_done(), 5)
     after = await svc.get_task(t["id"])
     assert (

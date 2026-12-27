@@ -157,6 +157,7 @@ class Run:
     price_sample: PriceSample | None = None
     watch_event: WatchTriggered | None = None
     settlement_number: int = 0
+    scheduled_for: str | None = None  # durable slot reservation for a scheduled Watch
     routine_before: int | None = None  # consecutive disposable checks before this settlement
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
@@ -207,6 +208,14 @@ class Run:
             and rule.matches_event(event, sample)
         )
 
+    @staticmethod
+    def last_observation(history: list["Run"]) -> "Run | None":
+        return max(
+            (r for r in history if r.price_sample is not None),
+            key=lambda r: r.observation_order,
+            default=None,
+        )
+
     @property
     def routine_check(self) -> bool:
         return self.trigger in {"once", "schedule"} and self.watch_event is None
@@ -236,11 +245,7 @@ class Run:
         ):
             result = WatchFailure.unreadable_history()
         if isinstance(result, WatchObservation):
-            previous = max(
-                (r for r in history or [] if r.price_sample is not None),
-                key=lambda r: r.observation_order,
-                default=None,
-            )
+            previous = self.last_observation(history or [])
             rule, sample = result.rule, result.sample
             self.price_sample = sample
             prefix = "Baseline: " if previous is None else ""
@@ -266,6 +271,8 @@ class Run:
         number = data.pop("settlement_number")
         if self.routine_before is None:
             data.pop("routine_before")
+        if self.scheduled_for is None:
+            data.pop("scheduled_for")
         data.pop("watch_event")
         if number:
             data["observation_number"] = number
@@ -295,6 +302,11 @@ class Run:
             or ("watch_event" in data and data.get("price_sample") is not None and not number)
         ):
             raise ValueError("Invalid watch observation number")
+        if "scheduled_for" in data and (
+            data.get("trigger") not in {"once", "schedule"}
+            or parse_dt(data["scheduled_for"]) is None
+        ):
+            raise ValueError("Invalid scheduled check slot")
         if "routine_before" in data:
             count = data["routine_before"]
             if type(count) is not int or not 0 <= count < number:

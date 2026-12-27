@@ -309,10 +309,25 @@ class TaskStore:
             logger.exception("Indexing deferred for self-identifying Run %s", entry)
 
     async def create_run(
-        self, task_id: str, trigger: RunTrigger = "manual", *, watch: bool = False
+        self,
+        task_id: str,
+        trigger: RunTrigger = "manual",
+        *,
+        watch: bool = False,
+        scheduled_for: str | None = None,
     ) -> Run:
+        if scheduled_for:
+            for run in await self.list_runs(task_id):
+                if run.scheduled_for == scheduled_for and run.accepts_watch_result:
+                    return run  # the previous launch stopped before re-arming
         run_id = new_id(f"run-{task_id}" if watch else "run")
-        run = Run(id=run_id, task_id=task_id, trigger=trigger, started_at=now_iso())
+        run = Run(
+            id=run_id,
+            task_id=task_id,
+            trigger=trigger,
+            started_at=now_iso(),
+            scheduled_for=scheduled_for,
+        )
         await self.save_run(run)
         if watch:
             await self._index_run(task_id, f"{run.id}.json")
@@ -419,29 +434,29 @@ class TaskStore:
             history = None
         run.settle_watch(result, history)
         await self.save_run(run)
-        if history and run.settlement_number:
-            try:
-                await self._trim_watch(run, history)
-            except sqlite3.Error, OSError:
-                logger.exception("Watch cleanup deferred until the next check of %s", run.task_id)
+        try:
+            await self._trim_watch(run, history)
+        except sqlite3.Error, OSError:
+            logger.exception("Watch cleanup deferred until the next check of %s", run.task_id)
         pending = [r for r in history or [] if r.pending_crossing]
         if run.pending_crossing:
             pending.append(run)
         return pending
 
-    async def _trim_watch(self, latest: Run, history: list[Run]) -> None:
+    async def _trim_watch(self, latest: Run, history: list[Run] | None) -> None:
         """Keep the latest outcome, last good comparison, all alerts and all manual Runs."""
-        baseline = (
-            latest
-            if latest.price_sample
-            else max(
-                (r for r in history if r.price_sample),
-                key=lambda r: r.observation_order,
-                default=None,
-            )
-        )
+        if history is None:
+            history = await self.list_runs(latest.task_id)
+        last_valid_run = latest if latest.price_sample else Run.last_observation(history)
         for prior in history:
-            if prior is baseline or not prior.routine_check or not prior.settlement_number:
+            if not latest.settlement_number and (prior.settlement_number or prior.price_sample):
+                continue  # Unverified history: trim only unsequenced failures and cancellations.
+            if (
+                prior.id == latest.id
+                or prior is last_valid_run
+                or not prior.routine_check
+                or prior.status not in RunStatus.TERMINAL
+            ):
                 continue
             # A self-identifying Run remains discoverable if interrupted between deletes.
             await self._store.delete(f"{_WATCH_RUNS}{prior.task_id}/{prior.id}.json")
