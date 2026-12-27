@@ -149,23 +149,21 @@ class CheckpointData(BaseModel):
         """Every source reference its items cite."""
         return {ref for item in self.evidence() for ref in item.refs}
 
-    def drop_unknown(self, refs: set[str], skills: set[str], resources: set[str]) -> None:
-        """Remove references, Skills and resources outside the given sets; items stay."""
+    def drop_unknown(
+        self, refs: set[str], skills: set[str], resources: set[str]
+    ) -> tuple[int, int, int]:
+        """Remove references, Skills and resources outside the given sets, and count them."""
         cited = self.cited()
         unknown = (
             len(cited - refs),
             len(set(self.needed_skills) - skills),
             len(set(self.resource_refs) - resources),
         )
-        if not any(unknown):
-            return
-        logger.warning(
-            "Dropped unknown checkpoint entries: references=%d skills=%d resources=%d", *unknown
-        )
         for item in self.evidence():
             item.refs = [ref for ref in item.refs if ref in refs]
         self.needed_skills = [name for name in self.needed_skills if name in skills]
         self.resource_refs = [name for name in self.resource_refs if name in resources]
+        return unknown
 
 
 CHECKPOINT_SCHEMA = ResponseSchema(CheckpointData)
@@ -201,6 +199,25 @@ class CompactionLimits:
 
 class ContextBudgetError(ValueError):
     """The model input cannot be prepared within its configured limits."""
+
+
+class UnusableSummary(Exception):
+    """A summarizer answer to correct once; ``error`` is what the Turn fails with."""
+
+    def __init__(self, reason: str, error: ValueError) -> None:
+        super().__init__(reason)
+        self.reason, self.error = reason, error
+
+
+# Estimated tokens a summarizer request leaves free for a correction when it has room.
+_CORRECTION_TOKENS = 64
+
+
+def _correction(reason: str) -> str:
+    return (
+        f"\nYour last answer was rejected: {reason}. "
+        "Answer again from the same input with ONLY the corrected JSON."
+    )
 
 
 def _json_value(value: Any) -> Any:
@@ -357,6 +374,10 @@ async def retire_checkpoint(store: KnowledgeStore, stream_id: object, record: Ch
     logger.warning("Retiring stale compaction checkpoint absent from history: stream=%s", stream_id)
     await store.write(root + f"retired-{record.revision}.json", record.model_dump_json())
     await store.delete(root + "active.json")
+
+
+class CompactionUnfinished:
+    """Context dependency marker: this run's compaction has started and not succeeded."""
 
 
 class ChatModelOverride:
@@ -593,6 +614,7 @@ class CheckpointCompact:
 
     async def guard(self, events, context, config, *, tools, response_schema):
         session = context.dependencies[CompactionSession]
+        context.dependencies.pop(CompactionUnfinished, None)
         await self.hydrate(session, context)
         raw = list(await context.stream.history.get_events())
         self.collect_texts(raw, session, context)
@@ -637,6 +659,7 @@ class CheckpointCompact:
                 <= budget
             ):
                 return [*protected, *reduced]
+            context.dependencies[CompactionUnfinished] = True
             await context.send(
                 CompactionStarted(
                     agent=session.actor, strategy=type(self).__name__, event_count=len(original)
@@ -665,7 +688,7 @@ class CheckpointCompact:
                 )
         except BaseException as exc:
             error = str(exc) or (
-                "Compaction cancelled"
+                "Compaction stopped before it finished"
                 if isinstance(exc, asyncio.CancelledError)
                 else f"Compaction failed ({type(exc).__name__})"
             )
@@ -680,6 +703,7 @@ class CheckpointCompact:
             if isinstance(exc, TimeoutError):
                 raise ContextBudgetError(error) from exc
             raise
+        context.dependencies.pop(CompactionUnfinished, None)
         usage: dict[str, Any] = {}
         for event in spent:
             for key, value in event.to_dict()["usage"].items():
@@ -896,6 +920,57 @@ class CheckpointCompact:
         # A chat on its own llm-config never sends history to the profile-built model.
         own = ChatModelOverride in context.dependencies
         client = (config if own else self.model or config).create()
+
+        async def answer(inputs: list) -> ModelResponse:
+            """One summarizer call, counted against the limits and reported as usage."""
+            request = ModelRequest.ensure_request(inputs)
+            calls[0] += 1
+            deadline = asyncio.timeout(self.limits.timeout_s)
+            try:
+                async with deadline:
+                    response = await client(
+                        [request],
+                        ConversationContext(MemoryStream()),
+                        tools=[],
+                        response_schema=CHECKPOINT_SCHEMA,
+                        serializer=serializer,
+                    )
+            except TimeoutError as exc:
+                if not deadline.expired():
+                    raise
+                raise TimeoutError(
+                    f"A compaction model call timed out after {self.limits.timeout_s:g} seconds"
+                ) from exc
+            usage = UsageEvent(
+                response.usage, kind="compaction", model=response.model, provider=response.provider
+            )
+            spent.append(usage)
+            await context.send(usage)
+            return response
+
+        dropped: list[tuple[int, int, int]] = []
+
+        def accept(response: ModelResponse) -> CheckpointData:
+            """The checkpoint an answer holds, or ``UnusableSummary``."""
+            if response.tool_calls:
+                raise UnusableSummary(
+                    "it called tools", ValueError("Checkpoint summarizer returned tool calls")
+                )
+            try:
+                found = CheckpointData.model_validate_json(response.content or "")
+            except ValidationError as exc:
+                raise UnusableSummary("it was not valid JSON for the schema", exc) from None
+            unknown = found.drop_unknown(refs, set(available_skills), set(available_resources))
+            found.needed_skills = sorted(set(found.needed_skills) | session.required_skills)
+            size = len(found.model_dump_json()) // 4
+            if size > target:
+                raise UnusableSummary(
+                    f"it was about {size} tokens, over the hard limit of {target}",
+                    ContextBudgetError("Checkpoint exceeds its configured token allowance"),
+                )
+            dropped.append(unknown)
+            return found
+
         data = previous
         while fragments:
             if calls[0] >= self.limits.max_calls:
@@ -922,7 +997,10 @@ class CheckpointCompact:
                     [],
                     response_schema=CHECKPOINT_SCHEMA,
                 )
-                capacity = (self.limits.max_tokens - overhead - 32) * 4
+                room = self.limits.max_tokens - overhead - 32
+                if consumed or room >= 4 * _CORRECTION_TOKENS:
+                    room -= _CORRECTION_TOKENS
+                capacity = room * 4
                 if capacity <= 0:
                     if consumed:
                         break
@@ -937,38 +1015,28 @@ class CheckpointCompact:
                     fragments[0] = (text[capacity:], [])
                     break
                 fragments.pop(0)
-            request = ModelRequest.ensure_request(inputs)
-            calls[0] += 1
-            deadline = asyncio.timeout(self.limits.timeout_s)
             try:
-                async with deadline:
-                    response = await client(
-                        [request],
-                        ConversationContext(MemoryStream()),
-                        tools=[],
-                        response_schema=CHECKPOINT_SCHEMA,
-                        serializer=serializer,
-                    )
-            except TimeoutError as exc:
-                if not deadline.expired():
-                    raise
-                raise TimeoutError(
-                    f"A compaction model call timed out after {self.limits.timeout_s:g} seconds"
-                ) from exc
-            usage = UsageEvent(
-                response.usage, kind="compaction", model=response.model, provider=response.provider
-            )
-            spent.append(usage)
-            await context.send(usage)
-            if response.tool_calls:
-                raise ValueError("Checkpoint summarizer returned tool calls")
-            data = CheckpointData.model_validate_json(response.content or "")
-            data.drop_unknown(refs, set(available_skills), set(available_resources))
-            data.needed_skills = sorted(set(data.needed_skills) | session.required_skills)
-            if len(data.model_dump_json()) // 4 > target:
-                raise ContextBudgetError("Checkpoint exceeds its configured token allowance")
+                data = accept(await answer(inputs))
+            except UnusableSummary as unusable:
+                corrected = [*inputs, _correction(unusable.reason)]
+                size = request_tokens(
+                    [ModelRequest.ensure_request(corrected)], [], response_schema=CHECKPOINT_SCHEMA
+                )
+                if calls[0] >= self.limits.max_calls or size > self.limits.max_tokens:
+                    raise unusable.error from None
+                logger.warning("Asking for a corrected checkpoint: %s", unusable.reason)
+                try:
+                    data = accept(await answer(corrected))
+                except UnusableSummary as again:
+                    raise again.error from None
         if data is None:
             raise ValueError("Checkpoint has no source events")
+        if any(map(any, dropped)):
+            logger.warning(
+                "Dropped unknown checkpoint entries: stream=%s references=%d skills=%d resources=%d",
+                context.stream.id,
+                *map(sum, zip(*dropped, strict=True)),
+            )
         return data
 
 
