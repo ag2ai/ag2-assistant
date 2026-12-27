@@ -164,7 +164,7 @@ def watchable_sources(data: dict) -> dict[str, list[str]]:
                 continue
             supported = _compatible_tickers(source, configured, args.get("title", ""))
             compatible = [ticker for ticker in supported if ticker in tickers]
-        except ValueError, Unresolvable:
+        except ValueError, Unresolvable, RecursionError:
             continue
         if compatible:
             options[name] = compatible
@@ -180,7 +180,7 @@ class PriceSample(BaseModel):
 
 
 class PriceWatch(BaseModel):
-    """One exact symbol and currency on one source in a Profile's saved card."""
+    """One exact symbol and currency on one source in a Profile's saved Card instance."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     path: str = Field(min_length=1, max_length=4096)
@@ -199,14 +199,14 @@ class PriceWatch(BaseModel):
         limit = sys.float_info.max
         if not -limit <= self.threshold <= limit or float(self.threshold) != self.threshold:
             raise ValueError("Use a finite threshold that the browser can represent exactly")
-        _, revision, options = sources.watch_selection(self.path)
-        if selected_revision is not None and revision != selected_revision:
-            raise ValueError("Saved card changed; select it again before saving")
-        if self.source_id not in options:
-            raise ValueError("Select a saved card with a configured get_quotes source")
-        if self.symbol not in options[self.source_id]:
+        selection = sources.watch_selection(self.path)
+        if selected_revision is not None and selection.revision != selected_revision:
+            raise ValueError("Saved Card instance changed; select it again before saving")
+        if self.source_id not in selection.sources:
+            raise ValueError("Select a saved Card instance with a configured get_quotes source")
+        if self.symbol not in selection.sources[self.source_id]:
             raise ValueError(f"{self.symbol} is not in this source's configured symbols")
-        return BoundPriceWatch(rule=self, revision=revision)
+        return BoundPriceWatch(rule=self, revision=selection.revision)
 
     def matches_event(self, event: WatchTriggered, sample: PriceSample) -> bool:
         return (

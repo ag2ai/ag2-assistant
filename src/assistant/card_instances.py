@@ -210,7 +210,7 @@ def read_versioned_instance(
     ) as location:
         data, info = _read_at(*location)
     if unlinked_from is not None and info.st_nlink != 1:
-        raise InstanceError("Select a saved card without hard links")
+        raise InstanceError("Select a saved Card instance without hard links")
     identity = f"{info.st_dev}:{info.st_ino}:{info.st_nlink}:{info.st_mtime_ns}:"
     revision = hashlib.sha256(identity.encode())
     revision.update(data)

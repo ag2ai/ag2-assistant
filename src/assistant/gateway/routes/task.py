@@ -80,10 +80,10 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
     @r.get("/tasks/price-watch/sources", response_model=PriceWatchSources)
     async def watch_sources(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
         try:
-            _, revision, sources = runtime.require_gateway().card_sources.watch_selection(path)
+            selection = runtime.require_gateway().card_sources.watch_selection(path)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
-        return {"revision": revision, "sources": sources}
+        return PriceWatchSources(revision=selection.revision, sources=selection.sources)
 
     @r.post("/tasks", response_model=NewTaskEnvelopeResponse)
     async def create_task(

@@ -95,9 +95,17 @@ def price_board(**data):
     )
 
 
-def upload_board(client, pid, path=PRICE_PATH, **data):
-    response = client.post(api(pid, "/files/upload"), files={"files": (path, price_board(**data))})
+def upload_instance(client, pid, path, content):
+    response = client.post(api(pid, "/files/upload"), files={"files": (path, content)})
     assert response.is_success, response.text
+
+
+def upload_board(client, pid, path=PRICE_PATH, **data):
+    upload_instance(client, pid, path, price_board(**data))
+
+
+def watch_draft(rule, selection):
+    return {"price_watch": rule, "watch_revision": selection["revision"]}
 
 
 def quote(price, symbol="NVDA", currency="USD"):
@@ -139,7 +147,9 @@ def prime_watch(client, pid, rule, *, baseline_client=None):
     return task["id"]
 
 
-def watch_gateway(paths, *samples, models=None, provider=None, stream_observers=(), persist=True):
+def watch_gateway(
+    paths, *samples, models=None, provider=None, stream_observers=(), persist=True, env=None
+):
     queue = iter(samples)
 
     async def quotes(symbols):
@@ -147,7 +157,7 @@ def watch_gateway(paths, *samples, models=None, provider=None, stream_observers=
         return json.dumps({"title": "Markets", "source": "Yahoo Finance", "quotes": next(queue)})
 
     manager = make_manager(
-        paths, model_factory=models, persist=persist, stream_observers=stream_observers
+        paths, model_factory=models, persist=persist, stream_observers=stream_observers, env=env
     )
     return TestClient(create_app(manager, card_source_tools={"get_quotes": provider or quotes}))
 

@@ -11,6 +11,10 @@ export function cardSources(data: Record<string, unknown>): Record<string, CardS
   }))
 }
 
+export function sourceMetadataChanged(before: Surface['data'], after: Surface['data']): boolean {
+  return JSON.stringify(before._sources) !== JSON.stringify(after._sources)
+}
+
 export function projectSourceEvent(item: Surface, wire: WireEvent, path = ''): boolean {
   if (!wire.type.endsWith('.CardSourceUpdated')) return false
   const event = CardSourceEvent.parse(wire.data)

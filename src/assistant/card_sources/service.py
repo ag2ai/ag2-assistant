@@ -7,6 +7,7 @@ import inspect
 import json
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from assistant.cards import validate_card_data
 from assistant.cards.bundled.marketboard import fetch_quotes, quote_float
 from assistant.cards.bundled.weatherpanel import fetch_weather
 from assistant.events import A2UISurface, A2UISurfaceDataUpdated, CardSourceUpdated
+from assistant.gateway.schemas.card_instance import CardInstanceResponse
 from assistant.secrets import SecretStore
 from assistant.workspace import etag_for_path, write_text
 
@@ -44,6 +46,13 @@ async def weather(**args):
 
 async def quotes(**args):
     return await asyncio.to_thread(fetch_quotes, **args)
+
+
+@dataclass(frozen=True)
+class WatchSelection:
+    instance: CardInstanceResponse
+    revision: str
+    sources: dict[str, list[str]]
 
 
 class CardSources:
@@ -95,14 +104,16 @@ class CardSources:
         config = self.config()
         return read_versioned_instance(config.workspace_dir, path, unlinked_from=config.root_dir)
 
-    def watch_selection(self, path: str):
-        """Pair the displayed instance with selectable symbols from the same authored revision."""
+    def watch_selection(self, path: str, *, preview: bool = False) -> WatchSelection:
+        """Derive watchable symbols from the authored revision before applying preview data."""
         try:
             envelope, revision = self.watch_target(path)
         except OSError as exc:
-            raise ValueError("Cannot open the saved card in this profile's Files") from exc
+            raise ValueError("Cannot open the saved Card instance in this Profile's Files") from exc
         options = watchable_sources(envelope.message.data)
-        return self._with_overlay(path, envelope, revision), revision, options
+        if preview:
+            envelope = self._with_overlay(path, envelope, revision)
+        return WatchSelection(instance=envelope, revision=revision, sources=options)
 
     def saved_target(self, path: str, *, for_watch: bool = False):
         if for_watch:
@@ -172,7 +183,11 @@ class CardSources:
             if event.status == "discarded":
                 raise InstanceError(event.error)
         except (InstanceError, OSError) as exc:
-            reason = str(exc)[:400] if isinstance(exc, InstanceError) else "Saved card unavailable"
+            reason = (
+                str(exc)[:400]
+                if isinstance(exc, InstanceError)
+                else "Saved Card instance unavailable"
+            )
             raise ValueError(f"{reason}; recreate the price watch from Files") from exc
         if event.status != "updated":
             raise ValueError(event.error or "Source refresh failed")
@@ -191,7 +206,7 @@ class CardSources:
             target["for_watch"] = True
         data, revision, surface = await self._target(**target)
         if expected_revision is not None and revision != expected_revision:
-            raise InstanceError("Saved card changed", 409)
+            raise InstanceError("Saved Card instance changed", 409)
         source = sources_from(data).get(source_id)
         if source is None:
             raise InstanceError("Source not found on this instance", 404)

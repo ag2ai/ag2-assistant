@@ -4,7 +4,7 @@
   import { closeAside, go } from '../router.ts'
   import { pendingPriceWatch, profileEpoch, type WatchSelection } from '../store.ts'
   import { CardSourceSocket } from '../transport/cardSourceSocket.ts'
-  import { projectSourceEvent } from '../lib/cardSources.ts'
+  import { projectSourceEvent, sourceMetadataChanged } from '../lib/cardSources.ts'
   import type { CardSourceEvent } from '../schemas/card_source.ts'
   import { asComponent, asComponents } from '../lib/a2ui.ts'
   import { errText } from '../lib/errors.ts'
@@ -30,7 +30,7 @@
     return Object.keys(watch?.sources ?? {}).filter(id => !visible.has(id))
   })
 
-  function place(id: string) {
+  function registerInlineSource(id: string) {
     return (node: HTMLElement) => {
       inlineSources.set(node, id)
       return () => { inlineSources.delete(node) }
@@ -69,8 +69,7 @@
         const updated = { ...item }
         if (!projectSourceEvent(updated, event, p)) return
         sourceStates = updated.sourceStates || {}
-        const metadataChanged = JSON.stringify(updated.data._sources) !== JSON.stringify(instance.message.data._sources)
-        if (event.data.status === 'configured' || metadataChanged) {
+        if (event.data.status === 'configured' || sourceMetadataChanged(instance.message.data, updated.data)) {
           instance = { ...instance, watch: null }
           void load()
         } else instance = { ...instance, message: { ...instance.message, data: updated.data } }
@@ -89,7 +88,7 @@
   {#snippet sourceAction(id: string, inline = true)}
     {@const selected = selection(id)}
     {#if selected}
-      <button class="open" {@attach inline ? place(id) : undefined} onclick={() => startWatch(selected)}>Watch price</button>
+      <button class="open" {@attach inline ? registerInlineSource(id) : undefined} onclick={() => startWatch(selected)}>Watch price</button>
     {/if}
   {/snippet}
   <A2UISurface {item} passive filePath={path} {sourceAction} />

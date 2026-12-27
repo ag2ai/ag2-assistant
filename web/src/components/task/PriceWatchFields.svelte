@@ -19,7 +19,7 @@
   let comparison = $state<PriceWatch['comparison']>('<')
   let thresholdText = $state('')
   const threshold = $derived(watchThreshold(thresholdText))
-  let message = $state('Loading saved cards…')
+  let message = $state('Loading saved Card instances…')
   const symbols = $derived(sources.find((source) => source.id === sourceId)?.symbols ?? [])
 
   onMount(async () => {
@@ -35,7 +35,7 @@
     try {
       const listing = await api.files()
       files = listing.files.map((file) => file.path).filter((name) => name.endsWith(INSTANCE_SUFFIX))
-      message = files.length ? '' : 'Save a card with a quotes source in Files first.'
+      message = files.length ? '' : 'Save a Card instance with a quotes source in Files first.'
     } catch (e) { message = errText(e, 'Could not load Files.') }
   })
 
@@ -51,8 +51,8 @@
       revision = options.revision
       sources = Object.entries(options.sources).map(([id, symbols]) => ({ id, symbols }))
       if (sources.length === 1) sourceId = sources[0].id
-      message = sources.length ? '' : 'This saved card has no configured quotes source.'
-    }).catch((e) => { if (!stale) message = errText(e, 'Could not open the saved card.') })
+      message = sources.length ? '' : 'This Card instance has no configured quotes source.'
+    }).catch((e) => { if (!stale) message = errText(e, 'Could not open the saved Card instance.') })
     return () => { stale = true }
   })
 
@@ -64,9 +64,9 @@
 </script>
 
 <div class="watchfields">
-  <label>Saved card in Files
+  <label>Saved Card instance in Files
     <select bind:value={path} disabled={!!selection || !files.length}>
-      <option value="" disabled>Select a saved card</option>
+      <option value="" disabled>Select a saved Card instance</option>
       {#each files as file}<option value={file}>{file}</option>{/each}
     </select>
   </label>

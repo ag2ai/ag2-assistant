@@ -65,7 +65,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
     async def preview_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
         sources = runtime.require_gateway().card_sources
         try:
-            instance, revision, options = sources.watch_selection(path)
+            selection = sources.watch_selection(path, preview=True)
         except ValueError:
             # Fall back to an ordinary Files preview for unbindable paths.
             result = await get_instance(path, runtime)
@@ -73,8 +73,8 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
                 return result
             return CardInstancePreview(message=result.message, watch=None)
         return CardInstancePreview(
-            message=instance.message,
-            watch=PriceWatchSources(revision=revision, sources=options),
+            message=selection.instance.message,
+            watch=PriceWatchSources(revision=selection.revision, sources=selection.sources),
         )
 
     return r

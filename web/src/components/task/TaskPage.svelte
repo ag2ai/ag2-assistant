@@ -167,13 +167,13 @@
   // resolve after B's has started. Each call claims the next token and checks
   // it's still current before committing ANY state.
   let _loadSeq = 0
-  async function load(id: string | null) {
+  async function load(id: string | null, selection: WatchSelection | null = null) {
     const seq = ++_loadSeq
     error = ''
     confirmDel = false
     editing = false
     _createFoldersSeeded = false
-    if (id === 'new') { task = null; perms = []; seedBuffer(null); editing = true; return }
+    if (id === 'new') { task = null; perms = []; seedBuffer(null, selection); editing = true; return }
     // The shell only mounts this page for /t/{id}, so a missing id means there is
     // nothing to load rather than a task to report as absent.
     if (!id) { task = null; perms = []; return }
@@ -188,16 +188,15 @@
       patchTaskInStore(t)
     } catch { if (seq === _loadSeq) { error = 'Task not found.'; task = null; perms = [] } }
   }
-  // reload when the route's id changes
+  // A Files selection starts a fresh draft even when /t/new is already open.
   let _lastId: string | null = ''
-  $effect(() => { const id = $route.id; if (id !== _lastId) { _lastId = id; load(id) } })
-
   $effect(() => {
-    if (!isNew || !$pendingPriceWatch) return
-    watchSelection = $pendingPriceWatch
-    pendingPriceWatch.set(null)
-    watchDraft = null
-    createWatch = true
+    const id = $route.id
+    const selection = isNew ? $pendingPriceWatch : null
+    if (id === _lastId && !selection) return
+    _lastId = id
+    if (selection) pendingPriceWatch.set(null)
+    void load(id, selection)
   })
 
   async function refreshWatch(id: string) {
@@ -259,12 +258,12 @@
   // Snapshot the task (and its effective folder set) into the local buffer. `t` may be
   // null for create. $state.snapshot, not structuredClone: `task` is a $state proxy and
   // structuredClone throws DataCloneError on proxies.
-  function seedBuffer(t: TaskWithRuns | null) {
+  function seedBuffer(t: TaskWithRuns | null, selection: WatchSelection | null = null) {
     ename = t?.name || ''
     edesc = t?.description || ''
     eprompt = t?.prompt || ''
-    createWatch = false
-    watchSelection = null
+    createWatch = !!selection
+    watchSelection = selection
     watchDraft = null
     emodel = t?.model ?? null
     eschedule = t ? scheduleValue($state.snapshot(t.schedule)) : { kind: 'manual', at: null, cron: null }
