@@ -37,6 +37,7 @@ class CardInstanceResponse(BaseModel):
 
 class CardInstancePreview(BaseModel):
     message: CardInstanceMessage
+    revision: str
     watch: PriceWatchSources | None
 
 

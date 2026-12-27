@@ -52,14 +52,18 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
         except OSError as exc:
             return JSONResponse({"error": f"File could not be saved: {exc}"}, status_code=500)
 
-    @r.get("/card-instances", response_model=CardInstanceResponse)
-    async def get_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
+    def saved_target(path: str, runtime: ProfileRuntime):
         try:
-            return runtime.require_gateway().card_sources.file_instance(path)
+            return runtime.require_gateway().card_sources.saved_target(path)
         except InstanceError as exc:
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
         except OSError as exc:
             return JSONResponse({"error": f"File could not be read: {exc}"}, status_code=400)
+
+    @r.get("/card-instances", response_model=CardInstanceResponse)
+    async def get_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
+        result = saved_target(path, runtime)
+        return result if isinstance(result, JSONResponse) else result[0]
 
     @r.get("/card-instances/preview", response_model=CardInstancePreview)
     async def preview_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
@@ -68,12 +72,14 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
             selection = sources.watch_selection(path, preview=True)
         except ValueError:
             # Fall back to an ordinary Files preview for unbindable paths.
-            result = await get_instance(path, runtime)
+            result = saved_target(path, runtime)
             if isinstance(result, JSONResponse):
                 return result
-            return CardInstancePreview(message=result.message, watch=None)
+            instance, revision = result
+            return CardInstancePreview(message=instance.message, revision=revision, watch=None)
         return CardInstancePreview(
             message=selection.instance.message,
+            revision=selection.revision,
             watch=PriceWatchSources(revision=selection.revision, sources=selection.sources),
         )
 

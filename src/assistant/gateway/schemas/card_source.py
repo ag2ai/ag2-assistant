@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 class SourceData(BaseModel):
     created_at: float = 0
+    revision: str = ""
     surface_id: str
     source_id: str
     path: str

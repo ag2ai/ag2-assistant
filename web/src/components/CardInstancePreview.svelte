@@ -4,7 +4,7 @@
   import { closeAside, go } from '../router.ts'
   import { pendingPriceWatch, profileEpoch, type WatchSelection } from '../store.ts'
   import { CardSourceSocket } from '../transport/cardSourceSocket.ts'
-  import { projectSourceEvent, sourceMetadataChanged } from '../lib/cardSources.ts'
+  import { filePreview } from '../lib/cardPreview.ts'
   import type { CardSourceEvent } from '../schemas/card_source.ts'
   import { asComponent, asComponents } from '../lib/a2ui.ts'
   import { errText } from '../lib/errors.ts'
@@ -14,6 +14,7 @@
 
   let { path, revision }: { path: string; revision: string } = $props()
   let instance: CardInstancePreview | null = $state(null)
+  let onFileSource = $state<ReturnType<typeof filePreview>['onEvent']>()
   let error = $state('')
   let sourceStates: Record<string, CardSourceEvent> = $state({})
   const item = $derived.by((): Extract<ThreadItem, { kind: 'a2ui' }> | null => {
@@ -52,31 +53,14 @@
     const p = path
     void $profileEpoch
     void revision
-    let stale = false
     instance = null; error = ''; sourceStates = {}
-    let request = 0
-    const load = async () => {
-      const current = ++request
-      try {
-        const result = await api.previewCardInstance(p)
-        if (!stale && current === request) { instance = result; error = '' }
-      } catch (cause) { if (!stale && current === request) error = errText(cause) }
-    }
-    const stream = new CardSourceSocket({
-      onReady: () => { void load() },
-      onEvent: event => {
-        if (stale || !item || !instance) return
-        const updated = { ...item }
-        if (!projectSourceEvent(updated, event, p)) return
-        sourceStates = updated.sourceStates || {}
-        if (event.data.status === 'configured' || sourceMetadataChanged(instance.message.data, updated.data)) {
-          instance = { ...instance, watch: null }
-          void load()
-        } else instance = { ...instance, message: { ...instance.message, data: updated.data } }
-      },
-    }).connect()
-    void load()
-    return () => { stale = true; stream.close() }
+    const preview = filePreview(p, api.previewCardInstance, (result, states) => {
+      instance = result; sourceStates = states; error = ''
+    }, cause => { error = errText(cause) })
+    onFileSource = preview.onEvent
+    const stream = new CardSourceSocket({ onReady: preview.load, onEvent: preview.onEvent }).connect()
+    void preview.load()
+    return () => { preview.close(); stream.close() }
   })
 </script>
 
@@ -91,7 +75,7 @@
       <button class="open" {@attach inline ? registerInlineSource(id) : undefined} onclick={() => startWatch(selected)}>Watch price</button>
     {/if}
   {/snippet}
-  <A2UISurface {item} passive filePath={path} {sourceAction} />
+  <A2UISurface {item} passive filePath={path} {onFileSource} {sourceAction} />
   {#each unplaced as id}
     <div class="quote-source"><span class="muted">Quotes · {id}</span> {@render sourceAction(id, false)}</div>
   {/each}

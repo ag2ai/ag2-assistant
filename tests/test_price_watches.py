@@ -1537,15 +1537,26 @@ def test_watch_accepts_long_saved_instance_paths(paths, pid):
         assert check_now(client, pid, task["id"])["status"] == "completed"
 
 
-def test_unusable_quote_contract_does_not_hide_a_watchable_sibling(paths, pid):
-    fields = {**SOURCE["fields"], "quotes": {"$ref": "#/properties/quotes"}}
+@pytest.mark.parametrize(
+    "ref", ["#/properties/quotes", "#/properties/title/type", "#/properties/title/minLength"]
+)
+def test_unusable_quote_contract_does_not_hide_a_watchable_sibling(paths, pid, ref):
+    fields = {
+        **SOURCE["fields"],
+        "title": {"type": "string", "minLength": 1},
+        "quotes": {"$ref": ref},
+    }
+    valid = {
+        **SOURCE["fields"],
+        "quotes": {"$defs": {"rows": {"type": "array"}}, "$ref": "#/properties/quotes/$defs/rows"},
+    }
     with watch_gateway(paths, [quote(149)]) as client:
         upload_board(
             client,
             pid,
             _sources={
                 "broken": {**SOURCE, "fields": fields, "path": "/_cards/broken"},
-                "prices": {**SOURCE, "path": "/_cards/prices"},
+                "prices": {**SOURCE, "fields": valid, "path": "/_cards/prices"},
             },
         )
         params = {"path": PATH}
@@ -1553,6 +1564,8 @@ def test_unusable_quote_contract_does_not_hide_a_watchable_sibling(paths, pid):
         assert preview["watch"]["sources"] == {"prices": ["AAPL", "NVDA"]}
         tasks = api(pid, "/tasks")
         assert client.get(tasks + "/price-watch/sources", params=params).json() == preview["watch"]
+        broken = watch_draft({**RULE, "source_id": "broken"}, preview["watch"])
+        assert client.post(tasks, json=broken).status_code == 422
         rule = {**RULE, "source_id": "prices"}
         draft = watch_draft(rule, preview["watch"])
         task = client.post(tasks, json=draft).json()["task"]
@@ -1677,6 +1690,60 @@ def test_existing_watch_rejects_linked_workspace_even_with_same_file(paths, pid)
         assert check_now(client, pid, task["id"])["status"] == "failed"
         preview = client.get(api(pid, "/card-instances/preview"), params={"path": PATH})
         assert preview.is_success and preview.json()["watch"] is None
+        target = {"path": PATH, "source_id": "root"}
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["events"][0]["data"]["revision"] == preview.json()["revision"]
+
+
+def test_streamed_quotes_identify_the_preview_revision_even_after_a_layout_edit(paths, pid):
+    with watch_gateway(paths, [quote(149)], [quote(151)]) as client:
+        upload_board(client, pid)
+        params = {"path": PATH}
+        preview = api(pid, "/card-instances/preview")
+        raw = api(pid, "/files/raw")
+        with client.websocket_connect(api(pid, "/card-sources/stream")) as ws:
+            assert ws.receive_json()["type"] == "ready"
+            before = client.get(preview, params=params).json()
+            for price in (149, 151):
+                target = {**params, "source_id": "root"}
+                response = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+                assert response["status"] == "updated"
+                event = ws.receive_json()["event"]["data"]
+                current = client.get(preview, params=params).json()
+                assert event["data"]["quotes"] == [quote(price)]
+                assert event["revision"] == current["watch"]["revision"]
+                if price == 149:
+                    assert current["watch"] == before["watch"]
+                    doc = client.get(raw, params=params).json()
+                    doc["message"]["component"]["text"] = "Edited"
+                    assert client.put(raw, params=params, content=json.dumps(doc)).is_success
+                else:
+                    assert current["watch"]["revision"] != before["watch"]["revision"]
+
+
+def test_sources_with_the_same_decoded_target_cannot_bind_or_refresh(paths, pid):
+    with watch_gateway(paths, [quote(123)]) as client:
+        upload_board(
+            client,
+            pid,
+            _sources={
+                "left": {**SOURCE, "path": "/_cards/a~b"},
+                "right": {**SOURCE, "path": "/_cards/a~0b"},
+            },
+            _cards={"a~b": {"quotes": [quote(999)]}},
+        )
+        params = {"path": PATH}
+        raw = api(pid, "/files/raw")
+        original = client.get(raw, params=params).content
+        preview = client.get(api(pid, "/card-instances/preview"), params=params)
+        assert preview.status_code == 400 and "independent data targets" in preview.text
+        tasks = api(pid, "/tasks")
+        assert client.get(tasks + "/price-watch/sources", params=params).status_code == 422
+        target = {**params, "source_id": "right"}
+        assert client.post(tasks, json={"price_watch": {**RULE, **target}}).status_code == 422
+        assert client.get(tasks).json()["tasks"] == []
+        assert client.post(api(pid, "/card-sources/refresh"), json=target).status_code == 400
+        assert client.get(raw, params=params).content == original
 
 
 @pytest.mark.parametrize("left", [{"quotes": [quote(999)]}, None])
@@ -1687,9 +1754,9 @@ def test_selects_only_the_named_nested_source(paths, pid, left):
             pid,
             _sources={
                 "left": {**SOURCE, "path": "/_cards/left"},
-                "right": {**SOURCE, "path": "/_cards/a~1b"},
+                "right": {**SOURCE, "path": "/_cards/a~1b~01"},
             },
-            _cards={"left": left, "a/b": {}},
+            _cards={"left": left, "a/b~1": {}},
         )
         options = client.get(api(pid, "/tasks/price-watch/sources"), params={"path": PATH})
         assert options.is_success, options.text
@@ -1704,7 +1771,7 @@ def test_selects_only_the_named_nested_source(paths, pid, left):
             "data"
         ]
         assert data["_cards"]["left"] == left
-        assert data["_cards"]["a/b"]["quotes"] == [quote(123.456)]
+        assert data["_cards"]["a/b~1"]["quotes"] == [quote(123.456)]
 
 
 def test_check_from_saved_composite_changes_only_the_selected_file_source(paths, pid):

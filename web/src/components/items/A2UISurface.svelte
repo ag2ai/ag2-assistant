@@ -20,8 +20,8 @@
   import { thread } from '../../store.ts'
   import type { ThreadItem } from '../../schemas/events.ts'
 
-  type Props = { item: Extract<ThreadItem, { kind: 'a2ui' }>; passive?: boolean; filePath?: string; sourceAction?: Snippet<[string]> }
-  let { item, passive = false, filePath = '', sourceAction }: Props = $props()
+  type Props = { item: Extract<ThreadItem, { kind: 'a2ui' }>; passive?: boolean; filePath?: string; onFileSource?: (event: WireEvent) => void; sourceAction?: Snippet<[string]> }
+  let { item, passive = false, filePath = '', onFileSource, sourceAction }: Props = $props()
   const linkedPath = $derived(item.filePath || '')
   const fileTarget = $derived(filePath || linkedPath)
   const readOnly = $derived(passive || !!linkedPath)
@@ -112,7 +112,7 @@
 </script>
 
 {#snippet sourceControls(id: string)}
-  <CardSourceControls source={sources[id]} refreshState={item.sourceStates?.[id]} target={fileTarget ? { path: fileTarget, source_id: id } : { chat_id: $thread.chat, surface_id: item.surfaceId, source_id: id }} onEvent={sourceEvent}>
+  <CardSourceControls source={sources[id]} refreshState={item.sourceStates?.[id]} target={fileTarget ? { path: fileTarget, source_id: id } : { chat_id: $thread.chat, surface_id: item.surfaceId, source_id: id }} onEvent={onFileSource ?? sourceEvent}>
     {@render sourceAction?.(id)}
   </CardSourceControls>
 {/snippet}

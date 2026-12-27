@@ -94,15 +94,20 @@ class CardSource(SourceDefinition):
         bind_arguments(self.args, self.parameters)
         return self
 
+    @property
+    def target_path(self) -> tuple[str, ...]:
+        """Decode JSON Pointer tokens, with an empty tuple for the message root."""
+        return tuple(
+            part.replace("~1", "/").replace("~0", "~") for part in self.path.split("/")[1:]
+        )
+
     def target_data(self, data: dict, *, create: bool = False) -> dict:
         """Locate the root or nested Card that owns the source fields."""
         target = data
-        if self.path:
-            for part in self.path.lstrip("/").split("/"):
-                name = part.replace("~1", "/").replace("~0", "~")
-                target = target.setdefault(name, {}) if create else target.get(name, {})
-                if not isinstance(target, dict):
-                    raise ValueError("Source data target is not an object")
+        for name in self.target_path:
+            target = target.setdefault(name, {}) if create else target.get(name, {})
+            if not isinstance(target, dict):
+                raise ValueError("Source data target is not an object")
         return target
 
     @property
@@ -134,7 +139,7 @@ def sources_from(data: dict) -> dict[str, CardSource]:
     if any(not isinstance(name, str) or not name or len(name) > 200 for name in raw):
         raise ValueError("Invalid source identity")
     sources = {name: CardSource.model_validate(item) for name, item in raw.items()}
-    paths = [source.path for source in sources.values()]
-    if len(paths) != len(set(paths)) or ("" in paths and len(paths) > 1):
+    paths = [source.target_path for source in sources.values()]
+    if len(paths) != len(set(paths)) or (() in paths and len(paths) > 1):
         raise ValueError("Sources must own independent data targets")
     return sources

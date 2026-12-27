@@ -170,6 +170,7 @@ class CardSourceUpdated(AssistantEvent):
     surface_id: str = Field(kw_only=False)
     source_id: str = ""
     path: str = ""
+    revision: str = ""
     status: str = "updated"
     error: str = ""
     data: dict = Field(default_factory=dict)

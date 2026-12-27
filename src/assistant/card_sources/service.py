@@ -327,6 +327,7 @@ class CardSources:
                 surface,
                 source_id=source_id,
                 path=target.get("path", ""),
+                revision=revision if target.get("path") and status == "updated" else "",
                 status=status,
                 error=error,
                 data=result_data,

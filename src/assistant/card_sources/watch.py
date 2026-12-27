@@ -162,10 +162,14 @@ def watchable_sources(data: dict) -> dict[str, list[str]]:
             tickers = _exact_tickers(configured, saved.get("quotes", []))
             if not tickers:
                 continue
-            supported = _compatible_tickers(source, configured, args.get("title", ""))
-            compatible = [ticker for ticker in supported if ticker in tickers]
-        except ValueError, Unresolvable, RecursionError:
+        except ValueError:
             continue
+        try:
+            supported = _compatible_tickers(source, configured, args.get("title", ""))
+        except ValueError, Unresolvable, RecursionError, AttributeError, TypeError:
+            # Local references can be missing, recursive or resolve to a non-schema value.
+            continue
+        compatible = [ticker for ticker in supported if ticker in tickers]
         if compatible:
             options[name] = compatible
     return options
