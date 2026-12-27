@@ -240,17 +240,28 @@ class TaskStore:
         task = await self.get_task(task_id)
         if task is None:
             return None
-        explicit_next = "next_run_at" in fields
+        slot = task.next_run_at
+        self._apply_fields(task, fields)
+        if (
+            task.price_watch
+            and "next_run_at" not in fields
+            and (fields.get("paused") or ("schedule" in fields and slot))
+        ):
+            await self._save_and_cancel(task, None if task.paused else slot)
+        else:
+            await self.save_task(task)
+        return task
+
+    @staticmethod
+    def _apply_fields(task: Task, fields: dict) -> None:
         protected = {"id", "created_at"}
         for k, v in fields.items():
             if k in protected or k not in Task.__dataclass_fields__:
                 continue
             setattr(task, k, v)
-        if not explicit_next and ("schedule" in fields or "paused" in fields):
+        if "next_run_at" not in fields and ("schedule" in fields or "paused" in fields):
             task.next_run_at = None if task.paused else compute_next_run(task.schedule, _now_dt())
         task.updated_at = now_iso()
-        await self.save_task(task)
-        return task
 
     # ---- runs ----
 
@@ -289,7 +300,9 @@ class TaskStore:
                 if links or owner in watches:
                     self._legacy_owners[entry] = owner
             if owner in watches and owner not in links:
-                await self._index_run(owner, entry)
+                async with self.watch_commit_lock(owner):
+                    if await self._store.exists(_RUNS + entry):
+                        await self._index_run(owner, entry)
             for stale in links - {owner}:
                 await self._store.delete(f"{_WATCH_RUNS}{stale}/{entry}")
         if complete:
@@ -307,10 +320,25 @@ class TaskStore:
             logger.exception("Indexing deferred for self-identifying Run %s", entry)
 
     async def create_run(
-        self, task_id: str, trigger: RunTrigger = "manual", *, watch: bool = False
+        self,
+        task_id: str,
+        trigger: RunTrigger = "manual",
+        *,
+        watch: bool = False,
+        scheduled_for: str | None = None,
     ) -> Run:
+        if scheduled_for:
+            for run in await self.list_runs(task_id):
+                if run.scheduled_for == scheduled_for and run.accepts_watch_result:
+                    return run  # the previous launch stopped before re-arming
         run_id = new_id(f"run-{task_id}" if watch else "run")
-        run = Run(id=run_id, task_id=task_id, trigger=trigger, started_at=now_iso())
+        run = Run(
+            id=run_id,
+            task_id=task_id,
+            trigger=trigger,
+            started_at=now_iso(),
+            scheduled_for=scheduled_for,
+        )
         await self.save_run(run)
         if watch:
             await self._index_run(task_id, f"{run.id}.json")
@@ -382,22 +410,83 @@ class TaskStore:
         """Serialize publication, repair and removal of a Watch's event logs."""
         return self._lock(f"watch-{task_id}-delivery.lock")
 
+    def watch_commit_lock(self, task_id: str):
+        """Serialize short configuration, launch and settlement writes, never quote requests."""
+        return self._lock(f"watch-{task_id}-commit.lock")
+
+    @asynccontextmanager
+    async def control_task(self, task_id: str):
+        """Read the current Task under its Watch commit lock, if applicable."""
+        task = await self.get_task(task_id)
+        if task and task.price_watch:
+            async with self.watch_commit_lock(task.id):
+                yield await self.get_task(task_id)
+        else:
+            yield task
+
+    async def _watch_history(self, task_id: str) -> list[Run] | None:
+        try:
+            return await self._read_all(_RUNS, Run, task_id=task_id, strict=True)
+        except TaskStoreCorruptionError:
+            return None
+
+    async def _save_and_cancel(self, task: Task, slot: str | None) -> None:
+        """Commit the Task and its discarded reservation (all automatic checks on pause)."""
+        history = await self._watch_history(task.id)
+        runs = history if history is not None else await self.list_runs(task.id)
+        cancelled = [
+            run
+            for run in runs
+            if run.trigger != "manual"
+            and run.accepts_watch_result
+            and (slot is None or run.scheduled_for == slot)
+        ]
+        if not cancelled:
+            await self.save_task(task)
+            return
+        cancelled.sort(key=lambda run: (run.started_at, run.id))
+        documents = {}
+        for run in cancelled:
+            run.settle_watch("cancelled", history)
+            documents[f"{_RUNS}{run.id}.json"] = json.dumps(run.to_dict())
+        documents[f"{_TASKS}{task.id}.json"] = json.dumps(task.to_dict())
+        await self._store.write_many(documents)
+        await self._trim_watch(cancelled[-1], runs)
+
     async def settle_watch(self, started: Run, result: WatchResult) -> list[Run] | None:
         """Return pending crossings from this settlement, or None if stop/finish lost the race."""
-        async with self._lock(f"watch-{started.task_id}-commit.lock"):
+        async with self.watch_commit_lock(started.task_id):
             run = await self.get_run(started.id)
             if run is None or not run.accepts_watch_result:
                 return None
-            try:
-                history = await self._read_all(_RUNS, Run, task_id=run.task_id, strict=True)
-            except TaskStoreCorruptionError:
-                history = None
+            if result == "cancelled" and run.scheduled_for:
+                task = await self.get_task(run.task_id)
+                if task and task.next_run_at == run.scheduled_for:
+                    self._apply_fields(task, task.after_fire())
+                    await self._save_and_cancel(task, run.scheduled_for)
+                    return []
+            history = await self._watch_history(run.task_id)
             run.settle_watch(result, history)
             await self.save_run(run)
+            await self._trim_watch(run, history)
             pending = [r for r in history or [] if r.pending_crossing]
             if run.pending_crossing:
                 pending.append(run)
             return pending
+
+    async def _trim_watch(self, latest: Run, history: list[Run] | None) -> None:
+        """Keep the latest outcome, last good comparison, all alerts and all manual Runs."""
+        try:
+            if history is None:
+                history = await self.list_runs(latest.task_id)
+            last_valid = latest if latest.price_sample else Run.last_observation(history)
+            for prior in history:
+                if prior.superseded_by(latest, last_valid):
+                    # Self-identifying Runs remain discoverable between deletes.
+                    await self._store.delete(f"{_WATCH_RUNS}{prior.task_id}/{prior.id}.json")
+                    await self.delete_run(prior.id)
+        except sqlite3.Error, OSError:
+            logger.exception("Watch cleanup deferred until the next check of %s", latest.task_id)
 
     async def set_run_status(self, run_id: str, status: str, **fields) -> Run | None:
         """Transition a run (+ optional fields). Terminal states are sticky —

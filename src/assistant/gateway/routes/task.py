@@ -55,6 +55,7 @@ def _validate_threshold(body: bytes, threshold: int | float) -> None:
 class TaskPatch(BaseModel):
     name: str | None = None
     price_watch: PriceWatch | None = None  # rejected by the service: rules are immutable
+    watch_revision: str | None = None
     prompt: str | None = None
     model: str | None = None  # "" clears back to the profile default
     schedule: dict | None = None
@@ -90,7 +91,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
     async def create_task(
         req: TaskCreate, request: Request, runtime: ProfileRuntime = Depends(get_runtime)
     ):
-        """Create a prompt task or a manual price watch."""
+        """Create a prompt task or a price watch."""
         if req.price_watch is None and "prompt" not in req.model_fields_set:
             return JSONResponse(
                 {"error": "A task requires a prompt or price watch"}, status_code=422
@@ -150,7 +151,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
     @r.post("/tasks/{task_id}/run", response_model=RunDetailEnvelopeResponse)
     async def run_task(task_id: str, runtime: ProfileRuntime = Depends(get_runtime)):
         """Run now — start a run immediately; the schedule is unchanged."""
-        run = await runtime.require_tasks().start_run(task_id, trigger="manual")
+        run = await runtime.require_tasks().start_run(task_id)
         if run is None:
             return Response(status_code=404)
         return {"run": await runtime.require_tasks().get_run(run.id)}

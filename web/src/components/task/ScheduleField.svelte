@@ -2,7 +2,7 @@
   // Maps UI presets ⇄ the schedule union {kind, at, cron}. Presets serialise to
   // cron; anything unrecognised round-trips through the Custom field untouched.
 
-  import type { ScheduleValue } from '../../lib/taskEdit.ts'
+  import { localScheduleTime, type ScheduleValue } from '../../lib/taskEdit.ts'
 
   type Preset = 'manual' | 'once' | 'hourly' | 'daily' | 'weekly' | 'weekdays' | 'custom'
   type Props = { schedule: ScheduleValue }
@@ -37,7 +37,7 @@
   let preset = $state(detect(schedule))
   let time = $state(timeOf(schedule.cron))            // HH:MM for daily/weekly/weekdays
   let cron = $state(schedule.cron || '')              // raw, for custom
-  let at = $state(schedule.at ? schedule.at.slice(0, 16) : '')  // datetime-local
+  let at = $state(localScheduleTime(schedule.at))
 
   function apply() {
     const [h, m] = (time || '09:00').split(':').map(Number)

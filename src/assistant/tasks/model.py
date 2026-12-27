@@ -1,12 +1,13 @@
 """Standing task configuration and the durable outcome of each prompt or watch run."""
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from typing import Literal
 
 from assistant.card_sources.watch import BoundPriceWatch, PriceSample, PriceWatch
 from assistant.events import WatchTriggered
 from assistant.storage import now_iso
-from assistant.tasks.scheduling import parse_dt
+from assistant.tasks.scheduling import compute_next_run, normalize_cron, parse_dt, schedule_instant
 
 # What started a run: the scheduler's regular firing, an exhausted one-shot
 # slot, or an explicit "Run now" (UI button / agent tool).
@@ -40,14 +41,8 @@ def manual_schedule() -> dict:
     return {"kind": ScheduleKind.MANUAL, "at": None, "cron": None}
 
 
-def normalize_schedule(raw: dict | None) -> dict:
-    """Canonical ``{kind, at, cron}`` for a schedule union.
-
-    Raises ``ValueError`` with a user/agent-correctable message on bad input —
-    callers map it to HTTP 422 or a tool reply.
-    """
-    from assistant.tasks.scheduling import normalize_cron, parse_dt
-
+def normalize_schedule(raw: dict | None, *, pin_once: bool = False) -> dict:
+    """Validate the schedule. Watches pin one-offs; prompt Tasks keep the authored time."""
     if raw is None:
         return manual_schedule()
     kind = str(raw.get("kind") or "").strip().lower()
@@ -59,12 +54,13 @@ def normalize_schedule(raw: dict | None) -> dict:
         return manual_schedule()
     if kind == ScheduleKind.ONCE:
         at = str(raw.get("at") or "").strip()
-        if not at or parse_dt(at) is None:
+        instant = schedule_instant(at)
+        if instant is None:
             raise ValueError(
                 "schedule.at must be an ISO 8601 datetime for kind='once', "
                 "e.g. 2026-08-01T09:00:00+03:00"
             )
-        return {"kind": ScheduleKind.ONCE, "at": at, "cron": None}
+        return {"kind": ScheduleKind.ONCE, "at": instant if pin_once else at, "cron": None}
     cron = normalize_cron(str(raw.get("cron") or ""))
     if cron is None:
         raise ValueError(
@@ -104,6 +100,14 @@ class Task:
     next_run_at: str | None = None  # ISO; derived from schedule (None: manual/paused)
     created_at: str = ""
     updated_at: str = ""
+
+    def after_fire(self) -> dict:
+        """Consume a one-off or re-arm beyond both the slot and any missed occurrences."""
+        if self.schedule["kind"] == ScheduleKind.ONCE:
+            return {"schedule": manual_schedule(), "next_run_at": None}
+        now = datetime.now().astimezone()
+        base = max(now, parse_dt(self.next_run_at) or now)
+        return {"next_run_at": compute_next_run(self.schedule, base, after_fire=True)}
 
     def watch_rule(self) -> dict | None:
         return self.price_watch.rule.model_dump() if self.price_watch else None
@@ -157,6 +161,9 @@ class Run:
     price_sample: PriceSample | None = None
     watch_event: WatchTriggered | None = None
     settlement_number: int = 0
+    scheduled_for: str | None = None  # durable slot reservation for a scheduled Watch
+    routine_before: int = 0  # consecutive disposable checks before this settlement
+    replaces_sample: bool = False  # the previous sample can be trimmed
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
 
@@ -206,24 +213,58 @@ class Run:
             and rule.matches_event(event, sample)
         )
 
+    @staticmethod
+    def last_observation(history: list["Run"]) -> "Run | None":
+        return max(
+            (r for r in history if r.price_sample is not None),
+            key=lambda r: r.observation_order,
+            default=None,
+        )
+
+    @property
+    def routine_check(self) -> bool:
+        return self.trigger in {"once", "schedule"} and self.watch_event is None
+
+    def superseded_by(self, latest: "Run", last_valid: "Run | None") -> bool:
+        """Trim only settled routine checks outside the retained comparison history."""
+        if not latest.settlement_number and (self.settlement_number or self.price_sample):
+            return False
+        return (
+            self.id != latest.id
+            and self is not last_valid
+            and self.routine_check
+            and self.status in RunStatus.TERMINAL
+        )
+
+    def _sequence_watch(self, history: list["Run"]) -> None:
+        """Accept gaps only within recorded stretches of routine scheduled checks."""
+        last = retained = 0
+        for prior in sorted(history, key=lambda r: r.settlement_number):
+            number = prior.settlement_number
+            if not number:
+                continue
+            if number <= last or number - 1 - prior.routine_before != retained:
+                return
+            last = number
+            if not prior.routine_check:
+                retained = number
+        self.settlement_number = last + 1
+        self.routine_before = last - retained
+
     def settle_watch(self, result: WatchResult, history: list["Run"] | None) -> None:
         """Record the outcome. A crossing stays in flight until its stream is durable."""
-        numbers = sorted(r.settlement_number for r in history or [] if r.settlement_number)
-        if history is not None and numbers == list(range(1, len(numbers) + 1)):
-            self.settlement_number = len(numbers) + 1
+        if history is not None:
+            self._sequence_watch(history)
         if isinstance(result, WatchObservation) and (
             not self.settlement_number
             or not all(r.valid_watch_outcome(result.rule) for r in history or [])
         ):
             result = WatchFailure.unreadable_history()
         if isinstance(result, WatchObservation):
-            previous = max(
-                (r for r in history or [] if r.price_sample is not None),
-                key=lambda r: r.observation_order,
-                default=None,
-            )
+            previous = self.last_observation(history or [])
             rule, sample = result.rule, result.sample
             self.price_sample = sample
+            self.replaces_sample = previous is not None and previous.routine_check
             self.summary = f"{rule.symbol}: {sample.price} {rule.currency}"
             self.watch_event = rule.crossing(
                 self.task_id, self.id, previous.price_sample if previous else None, sample
@@ -244,6 +285,12 @@ class Run:
     def to_dict(self) -> dict:
         data = asdict(self)
         number = data.pop("settlement_number")
+        if not self.routine_before:
+            data.pop("routine_before")
+        if not self.replaces_sample:
+            data.pop("replaces_sample")
+        if self.scheduled_for is None:
+            data.pop("scheduled_for")
         data.pop("watch_event")
         if number:
             data["observation_number"] = number
@@ -273,6 +320,17 @@ class Run:
             or ("watch_event" in data and data.get("price_sample") is not None and not number)
         ):
             raise ValueError("Invalid watch observation number")
+        if "scheduled_for" in data and (
+            data.get("trigger") not in {"once", "schedule"}
+            or parse_dt(data["scheduled_for"]) is None
+        ):
+            raise ValueError("Invalid scheduled check slot")
+        if type(data.get("replaces_sample", False)) is not bool:
+            raise ValueError("Invalid sample replacement flag")
+        if "routine_before" in data:
+            count = data["routine_before"]
+            if type(count) is not int or not 0 <= count < number:
+                raise ValueError("Invalid routine check count")
         known["settlement_number"] = number
         if data.get("price_sample") is not None:
             if data.get("status") == RunStatus.COMPLETED:

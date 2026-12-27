@@ -1,6 +1,7 @@
 """TaskService v2: a run is one agent chat turn on its own stream."""
 
 import asyncio
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -33,6 +34,19 @@ async def test_create_validates_schedule_and_model(paths, tmp_path):
         await svc.create_task(name="x", prompt="p", model="cfg_missing")
     t = await svc.create_task(name="Digest", prompt="collect news")
     assert t["schedule_desc"] == "manual" and t["last_run"] is None
+
+
+async def test_prompt_one_off_keeps_authored_time_and_projects_gateway_offset(paths, tmp_path):
+    svc = await _svc(paths, tmp_path, FakeGateway())
+    at = "2099-01-03T11:15:00"
+    schedule = {"kind": "once", "at": at}
+    legacy = await svc.store.create_task("Legacy", "p", schedule=schedule)
+    created = await svc.create_task(name="New", prompt="p", schedule=schedule)
+    for row in (await svc.get_task(legacy.id), created):
+        instant = datetime.fromisoformat(at).astimezone().isoformat()
+        assert row["schedule"]["at"] == row["next_run_at"] == instant
+        stored = await svc.store.get_task(row["id"])
+        assert stored.schedule["at"] == stored.next_run_at == at
 
 
 async def test_run_executes_as_chat_turn(paths, tmp_path):
@@ -319,36 +333,41 @@ async def test_stop_run_cancels_the_turn(paths, tmp_path):
     assert (await svc.get_run(run.id))["status"] == "cancelled"
 
 
-async def test_fire_rearms_cron_and_exhausts_once(paths, tmp_path):
-    gw = FakeGateway()
-    svc = await _svc(paths, tmp_path, gw)
+@pytest.fixture
+async def scheduled_service(paths, tmp_path):
+    svc = await _svc(paths, tmp_path, FakeGateway())
+    await svc.start()
+    try:
+        yield svc
+    finally:
+        await svc.close()
+
+
+async def test_fire_rearms_cron_and_exhausts_once(scheduled_service):
+    svc = scheduled_service
     t = await svc.create_task(name="C", prompt="p", schedule={"kind": "cron", "cron": "0 9 * * *"})
     before = (await svc.get_task(t["id"]))["next_run_at"]
-    await svc._fire(t["id"])
+    assert await svc.tick(datetime.fromisoformat(before)) == [t["id"]]
     await asyncio.wait_for(svc._jobs_done(), 5)
     after = await svc.get_task(t["id"])
     assert after["next_run_at"] is not None and after["next_run_at"] != before
     o = await svc.create_task(
         name="O", prompt="p", schedule={"kind": "once", "at": "2026-01-01T00:00:00+00:00"}
     )
-    await svc._fire(o["id"])
+    assert await svc.tick(datetime.fromisoformat(o["next_run_at"])) == [o["id"]]
     await asyncio.wait_for(svc._jobs_done(), 5)
     got = await svc.get_task(o["id"])
     assert got["schedule"]["kind"] == "manual" and got["next_run_at"] is None
     assert got["runs"][0]["trigger"] == "once"
 
 
-async def test_fire_after_downtime_skips_missed_slots(paths, tmp_path):
-    """A cron task whose next_run_at went stale during downtime fires ONCE and
-    re-arms into the future — no catch-up run per missed slot."""
-    from datetime import datetime, timedelta
-
-    gw = FakeGateway()
-    svc = await _svc(paths, tmp_path, gw)
+async def test_fire_after_downtime_skips_missed_slots(scheduled_service):
+    """A stale cron task fires once and skips missed slots."""
+    svc = scheduled_service
     t = await svc.create_task(name="C", prompt="p", schedule={"kind": "cron", "cron": "0 9 * * *"})
     stale = (datetime.now().astimezone() - timedelta(days=3)).isoformat()
     await svc.store.update_task(t["id"], next_run_at=stale)
-    await svc._fire(t["id"])
+    assert await svc.tick(datetime.now().astimezone()) == [t["id"]]
     await asyncio.wait_for(svc._jobs_done(), 5)
     after = await svc.get_task(t["id"])
     assert (

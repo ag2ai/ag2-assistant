@@ -1,6 +1,7 @@
 """Hosts can disable native timed tasks while keeping on-demand task execution."""
 
 import asyncio
+from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -55,10 +56,7 @@ async def test_disabled_timed_tasks_preserve_legacy_and_manual_runs(paths, tmp_p
         ]:
             with pytest.raises(ValueError, match="Local timed tasks are disabled"):
                 await service.update_task(task_id, **patch)
-        await service._fire(legacy.id)
-        for trigger in ("schedule", "once"):
-            with pytest.raises(ValueError, match="Local timed tasks are disabled"):
-                await service.start_run(legacy.id, trigger=trigger)
+        assert await service.tick(datetime.fromisoformat(legacy.next_run_at)) == []
         assert await store.list_runs() == []
         assert (await store.get_task(legacy.id)).to_dict() == legacy.to_dict()
         assert (await store.get_task(paused.id)).paused

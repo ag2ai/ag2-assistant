@@ -436,14 +436,14 @@ async def test_a_fired_slot_is_work_before_its_schedule_is_disarmed(paths, tmp_p
     gateway = await _gateway(paths, agent, activity)
     tasks = _tasks(gateway.config, tmp_path, activity, store=_Probing(path=tmp_path / "tasks.db"))
     tasks.set_gateway(gateway)
-    await tasks.start(scheduler=False)
+    await tasks.start()
     try:
         soon = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
         task = await tasks.create_task(
             name="once", prompt="p", schedule={"kind": "once", "at": soon}
         )
         seen.clear()
-        await tasks._fire(task["id"])
+        assert await tasks.tick(datetime.fromisoformat(soon)) == [task["id"]]
         assert seen == [{"run": 1}]
         await asyncio.wait_for(tasks._jobs_done(), 10)
         assert activity.holds() == []

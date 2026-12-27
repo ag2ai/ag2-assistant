@@ -25,6 +25,7 @@ from assistant.events import A2UISurface, WatchTriggered
 from assistant.profiles import ProfileRegistry
 from tests.support.apps import api
 from tests.support.cards import PRICE_PATH as PATH
+from tests.support.cards import PRICE_RULE as RULE
 from tests.support.cards import QUOTE_SOURCE as SOURCE
 from tests.support.cards import (
     DeferredQuote,
@@ -48,13 +49,6 @@ from tests.support.cards import (
 from tests.support.chat import gateway_of
 from tests.support.fakes import ScriptedModels
 from tests.support.http import client as http_client
-
-RULE = {"path": PATH, "symbol": "NVDA", "comparison": "<", "threshold": 150, "currency": "USD"}
-
-
-@pytest.fixture
-def pid(paths):
-    return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
 
 
 def test_mixed_currency_board_needs_no_shared_currency_for_a_watch(paths, pid):
@@ -1396,7 +1390,7 @@ def test_invalid_quotes_are_visible_failures_not_samples(paths, pid):
         assert check_now(client, pid, tid)["summary"] == "NVDA: 0 USD"
 
 
-def test_only_manual_rules_with_a_finite_threshold_and_no_agent_settings(paths, pid):
+def test_watch_requires_a_finite_threshold_and_no_agent_settings(paths, pid):
     url = api(pid, "/tasks")
     with watch_gateway(paths) as client:
         upload_board(client, pid)
@@ -1418,7 +1412,7 @@ def test_only_manual_rules_with_a_finite_threshold_and_no_agent_settings(paths, 
             {"prompt": "do this"},
             {"model": "model"},
             {"recall_depth": 1},
-            {"schedule": {"kind": "cron", "cron": "*/15 * * * *"}},
+            {"schedule": {"kind": "cron", "cron": "invalid"}},
         ]
         for patch in conflicts:
             assert client.post(url, json={"price_watch": RULE, **patch}).status_code == 422
@@ -1427,8 +1421,7 @@ def test_only_manual_rules_with_a_finite_threshold_and_no_agent_settings(paths, 
         detail = f"{url}/{task['id']}"
         for patch in conflicts + [
             {"price_watch": {**RULE, "threshold": 1}},
-            {"paused": True},
-            {"schedule": {"kind": "manual"}},
+            {"watch_revision": "new", "schedule": {"kind": "manual"}},
         ]:
             assert client.patch(detail, json=patch).status_code == 422
         meta = {"name": "Markets", "description": "My watch", "starred": True}

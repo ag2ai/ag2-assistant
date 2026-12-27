@@ -135,6 +135,14 @@ export type ScheduleRef = { kind?: unknown; at?: unknown; cron?: unknown } | nul
 // `Schedule` is a loose object (the backend may grow it); this is the writable subset.
 export type ScheduleValue = { kind: 'manual' | 'once' | 'cron'; at: string | null; cron: string | null }
 
+// The once input edits browser-local wall time and saves an absolute ISO instant.
+export function localScheduleTime(at: string | null): string {
+  if (!at) return ''
+  const date = new Date(at)
+  if (!Number.isFinite(date.getTime())) return ''
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+}
+
 // Narrow a wire schedule down to the editable triple. Anything the field can't
 // render — a missing schedule, a non-string at/cron — reads as an unset manual one.
 export function scheduleValue(s: ScheduleRef): ScheduleValue {

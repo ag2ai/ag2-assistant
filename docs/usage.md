@@ -915,10 +915,11 @@ the single-shot `ag2-assistant agent` CLI command doesn't carry task tools.)
    as `NVDA < 150 USD`. Fractional and exponential notation are supported. Both
    the editor and the Gateway reject thresholds that would silently round to a
    different number.
-3. Click **Save**. Leave the name blank to use the rule as the name.
-4. Click **Check now** to fetch a fresh price. **History** shows the result and
-   time of each check. The first valid price sets the baseline, even if the
-   condition already holds. A failed check leaves the last valid price intact.
+3. Under **Repeats**, leave **Manual**, pick **Once at…** or choose a recurring
+   schedule. Click **Save**. Leave the name blank to use the rule as the name.
+4. **Check now** fetches a fresh price without moving the next scheduled check.
+   The first valid price only sets the baseline, even if the condition already
+   holds. Use **Check now** before a one-off if you want it to detect a crossing.
 
 An unread **Price alert** appears in **Tasks** and **History** only when a
 successful check changes the condition from false to true. For `NVDA < 150 USD`,
@@ -926,9 +927,15 @@ successful check changes the condition from false to true. For `NVDA < 150 USD`,
 The `150` check silently rearms the rule. **Mark all read** clears the unread
 count, not the alerts in History or the last comparison. Both survive a restart.
 
-Checks are manual. They don't call a model, open a Chat or send external
-notifications. Recreate the watch to change the rule or after moving, editing
-or replacing the saved file. Deleting the watch leaves the file intact.
+With local timed Tasks enabled, the Gateway checks prices while it runs, even
+with the browser closed. Pause discards unfinished scheduled checks. You can
+still use **Check now** while paused. Resuming or editing the schedule keeps the
+last valid price. **History** keeps every alert and manual check, the latest
+outcome and the last valid price, even during a provider outage.
+
+Checks don't call a model, open a Chat or send external notifications. Recreate
+the watch to change the rule or after moving, editing or replacing the saved
+file. Deleting the watch stops future checks and leaves the file intact.
 
 ## How It Works
 

@@ -9,7 +9,7 @@ are wall-clock in the local timezone.
 """
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 
 from cronsim import CronSim, CronSimError
 
@@ -74,6 +74,20 @@ def parse_dt(iso: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.astimezone()
 
 
+def schedule_instant(value: str) -> str | None:
+    """Render a one-off as a browser-readable instant, resolving local times on the Gateway."""
+    instant = parse_dt(value)
+    if instant is None:
+        return None
+    offset = instant.utcoffset()
+    if offset and offset.total_seconds() % 60:
+        instant = instant.astimezone(UTC)
+    if value.endswith("Z"):
+        precision = "milliseconds" if "." in value and not instant.microsecond % 1000 else "auto"
+        return instant.isoformat(timespec=precision).removesuffix("+00:00") + "Z"
+    return instant.isoformat()
+
+
 def is_due(scheduled_for: str | None, now: datetime) -> bool:
     """True if a scheduled time has arrived."""
     dt = parse_dt(scheduled_for)
@@ -122,7 +136,7 @@ class Scheduler:
 
     def __init__(self, store, fire, interval: float = 30.0) -> None:
         self._store = store
-        self._fire = fire  # async (task_id) -> None
+        self._fire = fire  # async (task_id, scanned_slot) -> None
         self._interval = interval
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -155,7 +169,7 @@ class Scheduler:
         fired = []
         for t in await self._store.list_tasks():
             if not t.paused and t.next_run_at and is_due(t.next_run_at, now):
-                await self._fire(t.id)
+                await self._fire(t.id, t.next_run_at)
                 fired.append(t.id)
         return fired
 

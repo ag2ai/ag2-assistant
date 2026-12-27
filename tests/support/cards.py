@@ -6,8 +6,10 @@ plugin is built from, so what a test reads is what a turn would be handed.
 
 import asyncio
 import json
+import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -33,7 +35,7 @@ from assistant.events import A2UISurface
 from assistant.gateway.app import create_app
 from assistant.skills import FilteredSkillRuntime
 from tests.support.apps import api, make_manager
-from tests.support.chat import logged
+from tests.support.chat import logged, wait_for
 
 # One minimal Card: a title drawn in a Card, which is the smallest file that loads.
 CARD = """
@@ -50,6 +52,14 @@ example: {{title: {example}}}
 
 
 PRICE_PATH = "prices.card-instance.yaml"
+PRICE_RULE = {
+    "path": PRICE_PATH,
+    "symbol": "NVDA",
+    "comparison": "<",
+    "threshold": 150,
+    "currency": "USD",
+}
+HOURLY = {"kind": "cron", "cron": "@hourly"}
 QUOTE_SOURCE = {
     "tool": "get_quotes",
     "args": {"symbols": {"parameter": "tickers"}},
@@ -138,6 +148,45 @@ class WatchEvents(list):
         self.append(event)
 
 
+def create_watch(client, pid, schedule=HOURLY):
+    upload_board(client, pid)
+    response = client.post(
+        api(pid, "/tasks"), json={"price_watch": PRICE_RULE, "schedule": schedule}
+    )
+    assert response.is_success, response.text
+    return response.json()["task"]
+
+
+def task_service(client, pid):
+    return client.app.state.profiles.get(pid).require_tasks()
+
+
+def tick(client, pid, slot):
+    return client.portal.call(task_service(client, pid).tick, datetime.fromisoformat(slot))
+
+
+@contextmanager
+def block_watch_writes(paths, pid, pattern="/tasks/%"):
+    """Reject matching writes without rolling back earlier statements in the transaction."""
+    with closing(sqlite3.connect(paths.profile_dir(pid) / "tasks.db")) as writer:
+        writer.execute(f"""
+            CREATE TRIGGER unavailable BEFORE INSERT ON entries WHEN NEW.path LIKE '{pattern}'
+            BEGIN SELECT RAISE(ABORT, 'temporary failure'); END
+        """)
+        try:
+            yield
+        finally:
+            writer.execute("DROP TRIGGER unavailable")
+
+
+def scheduled_check(client, pid, tid):
+    url = api(pid, f"/tasks/{tid}")
+    slot = client.get(url).json()["task"]["next_run_at"]
+    assert tick(client, pid, slot) == [tid]
+    wait_for(lambda: not client.app.state.profiles.activity.busy)
+    return client.get(url).json()["task"]["last_run"]
+
+
 def prime_watch(client, pid, rule, *, baseline_client=None):
     """Create a watch and complete its first check, optionally on a second Gateway."""
     upload_board(client, pid)
@@ -148,7 +197,14 @@ def prime_watch(client, pid, rule, *, baseline_client=None):
 
 
 def watch_gateway(
-    paths, *samples, models=None, provider=None, stream_observers=(), persist=True, env=None
+    paths,
+    *samples,
+    models=None,
+    provider=None,
+    stream_observers=(),
+    persist=True,
+    env=None,
+    local_timed_tasks=True,
 ):
     queue = iter(samples)
 
@@ -157,7 +213,12 @@ def watch_gateway(
         return json.dumps({"title": "Markets", "source": "Yahoo Finance", "quotes": next(queue)})
 
     manager = make_manager(
-        paths, model_factory=models, persist=persist, stream_observers=stream_observers, env=env
+        paths,
+        model_factory=models,
+        persist=persist,
+        stream_observers=stream_observers,
+        env=env,
+        local_timed_tasks=local_timed_tasks,
     )
     return TestClient(create_app(manager, card_source_tools={"get_quotes": provider or quotes}))
 

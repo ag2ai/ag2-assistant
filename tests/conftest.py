@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from assistant.config import Config
 from assistant.paths import Paths
+from assistant.profiles import ProfileRegistry
 from tests.support.apps import make_paths, make_profile_app
 
 
@@ -14,6 +15,12 @@ from tests.support.apps import make_paths, make_profile_app
 def paths(tmp_path) -> Paths:
     """An isolated on-disk layout. Neither the environment nor $HOME take part."""
     return make_paths(tmp_path)
+
+
+@pytest.fixture
+def pid(paths) -> str:
+    """An isolated profile for Price Watch tests."""
+    return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
 
 
 @pytest.fixture
