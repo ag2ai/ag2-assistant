@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
-from assistant.card_sources.watch import PriceWatch, watch_options
+from assistant.card_sources.watch import PriceWatch
 from assistant.gateway.profile_manager import ProfileRuntime
 from assistant.gateway.routes.deps import GatewayDeps
 from assistant.gateway.schemas import (
@@ -80,7 +80,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
     @r.get("/tasks/price-watch/sources", response_model=PriceWatchSources)
     async def watch_sources(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
         try:
-            revision, sources = watch_options(runtime.require_gateway().card_sources, path)
+            _, revision, sources = runtime.require_gateway().card_sources.watch_selection(path)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         return {"revision": revision, "sources": sources}

@@ -140,14 +140,10 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
     return [symbol for symbol in symbols if symbol in accepted]
 
 
-def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[str]]]:
-    """List selectable tickers from the saved source arguments, without a refresh."""
-    try:
-        envelope, revision = sources.watch_target(path)
-    except OSError as exc:
-        raise ValueError("Cannot open the saved card in this profile's Files") from exc
+def watchable_sources(data: dict) -> dict[str, list[str]]:
+    """Use retained arguments and contracts from the authored instance, not live overlays."""
     options = {}
-    for name, source in sources_from(envelope.message.data).items():
+    for name, source in sources_from(data).items():
         if source.tool != "get_quotes":
             continue
         args = bind_arguments(source.args, source.parameters)
@@ -161,7 +157,7 @@ def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[
         if not isinstance(symbols, str):
             continue
         try:
-            saved = source.target_data(envelope.message.data)
+            saved = source.target_data(data)
             configured = list(dict.fromkeys(requested_symbols(symbols)))
             tickers = _exact_tickers(configured, saved.get("quotes", []))
             if not tickers:
@@ -172,7 +168,7 @@ def watch_options(sources: CardSources, path: str) -> tuple[str, dict[str, list[
             continue
         if compatible:
             options[name] = compatible
-    return revision, options
+    return options
 
 
 class PriceSample(BaseModel):
@@ -203,7 +199,7 @@ class PriceWatch(BaseModel):
         limit = sys.float_info.max
         if not -limit <= self.threshold <= limit or float(self.threshold) != self.threshold:
             raise ValueError("Use a finite threshold that the browser can represent exactly")
-        revision, options = watch_options(sources, self.path)
+        _, revision, options = sources.watch_selection(self.path)
         if selected_revision is not None and revision != selected_revision:
             raise ValueError("Saved card changed; select it again before saving")
         if self.source_id not in options:

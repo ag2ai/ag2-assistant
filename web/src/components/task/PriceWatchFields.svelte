@@ -6,8 +6,9 @@
   import { errText } from '../../lib/errors.ts'
   import { watchThreshold } from '../../lib/taskEdit.ts'
   import { PriceWatch } from '../../schemas/task.ts'
+  import type { WatchSelection } from '../../store.ts'
 
-  let { watchDraft = $bindable() }: { watchDraft: WatchDraft | null } = $props()
+  let { watchDraft = $bindable(), selection }: { watchDraft: WatchDraft | null; selection: WatchSelection | null } = $props()
   let revision = $state('')
   let files = $state<string[]>([])
   let sources = $state<{ id: string; symbols: string[] }[]>([])
@@ -22,6 +23,15 @@
   const symbols = $derived(sources.find((source) => source.id === sourceId)?.symbols ?? [])
 
   onMount(async () => {
+    if (selection) {
+      path = selection.path
+      files = [path]
+      sourceId = selection.sourceId
+      sources = [{ id: sourceId, symbols: selection.symbols }]
+      revision = selection.revision
+      message = ''
+      return
+    }
     try {
       const listing = await api.files()
       files = listing.files.map((file) => file.path).filter((name) => name.endsWith(INSTANCE_SUFFIX))
@@ -31,7 +41,7 @@
 
   $effect(() => {
     const selected = path
-    if (!selected) return
+    if (selection || !selected) return
     let stale = false
     sources = []
     sourceId = symbol = ''
@@ -55,14 +65,14 @@
 
 <div class="watchfields">
   <label>Saved card in Files
-    <select bind:value={path} disabled={!files.length}>
+    <select bind:value={path} disabled={!!selection || !files.length}>
       <option value="" disabled>Select a saved card</option>
       {#each files as file}<option value={file}>{file}</option>{/each}
     </select>
   </label>
   {#if message}<span class="muted" role="status">{message}</span>{/if}
   <label>Quotes source
-    <select bind:value={sourceId} disabled={!sources.length} onchange={() => symbol = ''}>
+    <select bind:value={sourceId} disabled={!!selection || !sources.length} onchange={() => symbol = ''}>
       <option value="" disabled>Select a source</option>
       {#each sources as source}<option value={source.id}>{source.id}</option>{/each}
     </select>

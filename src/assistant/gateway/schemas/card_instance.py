@@ -4,6 +4,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from assistant.gateway.schemas.task import PriceWatchSources
+
 
 class CardInstanceMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -31,6 +33,11 @@ class CardInstanceResponse(BaseModel):
     save_request_id: str
     request_hash: str
     message: CardInstanceMessage
+
+
+class CardInstancePreview(BaseModel):
+    message: CardInstanceMessage
+    watch: PriceWatchSources | None
 
 
 class CardInstanceSaveResponse(BaseModel):

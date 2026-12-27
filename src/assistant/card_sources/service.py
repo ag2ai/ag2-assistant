@@ -29,6 +29,7 @@ from assistant.card_sources.schema import (
     bind_arguments,
     sources_from,
 )
+from assistant.card_sources.watch import watchable_sources
 from assistant.cards import validate_card_data
 from assistant.cards.bundled.marketboard import fetch_quotes, quote_float
 from assistant.cards.bundled.weatherpanel import fetch_weather
@@ -94,15 +95,27 @@ class CardSources:
         config = self.config()
         return read_versioned_instance(config.workspace_dir, path, unlinked_from=config.root_dir)
 
+    def watch_selection(self, path: str):
+        """Pair the displayed instance with selectable symbols from the same authored revision."""
+        try:
+            envelope, revision = self.watch_target(path)
+        except OSError as exc:
+            raise ValueError("Cannot open the saved card in this profile's Files") from exc
+        options = watchable_sources(envelope.message.data)
+        return self._with_overlay(path, envelope, revision), revision, options
+
     def saved_target(self, path: str, *, for_watch: bool = False):
         if for_watch:
             envelope, revision = self.watch_target(path)
         else:
             envelope, revision = read_versioned_instance(self.config().workspace_dir, path)
+        return self._with_overlay(path, envelope, revision), revision
+
+    def _with_overlay(self, path: str, envelope, revision: str):
         cached = self.overlays.get(path)
         if cached and cached[0] == revision:
             envelope.message.data = copy.deepcopy(cached[1])
-        return envelope, revision
+        return envelope
 
     def file_instance(self, path: str):
         return self.saved_target(path)[0]
@@ -154,7 +167,13 @@ class CardSources:
 
     async def refresh_saved(self, source_id: str, path: str, revision: str) -> dict:
         """Return only the refreshed source's data from the pinned saved instance."""
-        event = await self.refresh(source_id, path=path, expected_revision=revision)
+        try:
+            event = await self.refresh(source_id, path=path, expected_revision=revision)
+            if event.status == "discarded":
+                raise InstanceError(event.error)
+        except (InstanceError, OSError) as exc:
+            reason = str(exc)[:400] if isinstance(exc, InstanceError) else "Saved card unavailable"
+            raise ValueError(f"{reason}; recreate the price watch from Files") from exc
         if event.status != "updated":
             raise ValueError(event.error or "Source refresh failed")
         source = sources_from(event.data)[source_id]
@@ -171,11 +190,13 @@ class CardSources:
         if expected_revision is not None:
             target["for_watch"] = True
         data, revision, surface = await self._target(**target)
+        if expected_revision is not None and revision != expected_revision:
+            raise InstanceError("Saved card changed", 409)
         source = sources_from(data).get(source_id)
         if source is None:
             raise InstanceError("Source not found on this instance", 404)
-        if expected_revision is not None and revision != expected_revision:
-            raise InstanceError("Saved card changed; recreate the price watch", 409)
+        if expected_revision is not None and source.tool != "get_quotes":
+            raise InstanceError("Source is not a quotes provider", 409)
         key = (target.get("path", ""), target.get("chat_id", ""), surface, source_id, revision)
         cached = self.automatic_results.get(key)
         if (

@@ -94,6 +94,10 @@ export const runInfo: Writable<RunDetail | null> = writable(null)
 // cleared by TaskPage when the matching task has loaded. Null when no request pending.
 export const pendingTaskEdit: Writable<string | null> = writable(null)
 
+// One-shot Files selection consumed by the inline New task form.
+export type WatchSelection = { path: string; sourceId: string; revision: string; symbols: string[] }
+export const pendingPriceWatch = writable<WatchSelection | null>(null)
+
 // Durable HITL: pending questions/permissions across all tasks, answerable
 // anywhere (polled). Survives restarts — backed by the InquiryStore.
 // The "Needs your input" strip merges two sources into one list: durable task

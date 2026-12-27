@@ -5,7 +5,7 @@
   import { api } from '../../transport/api/index.ts'
   import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
-  import { profiles, profileEpoch, tasks, pendingTaskEdit, SETTINGS_PAGE } from '../../store.ts'
+  import { profiles, profileEpoch, tasks, pendingTaskEdit, pendingPriceWatch, type WatchSelection, SETTINGS_PAGE } from '../../store.ts'
   import { getActiveProfileId } from '../../lib/profile.ts'
   import { foldersStore, loadFolders, applyFolders } from '../../lib/folders.ts'
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
@@ -50,6 +50,7 @@
   let edesc = $state('')
   let eprompt = $state('')
   let createWatch = $state(false)
+  let watchSelection = $state<WatchSelection | null>(null)
   let watchDraft = $state<WatchDraft | null>(null)
   let emodel = $state<string | null>(null)
   let eschedule = $state<ScheduleValue>({ kind: 'manual', at: null, cron: null })
@@ -191,6 +192,14 @@
   let _lastId: string | null = ''
   $effect(() => { const id = $route.id; if (id !== _lastId) { _lastId = id; load(id) } })
 
+  $effect(() => {
+    if (!isNew || !$pendingPriceWatch) return
+    watchSelection = $pendingPriceWatch
+    pendingPriceWatch.set(null)
+    watchDraft = null
+    createWatch = true
+  })
+
   async function refreshWatch(id: string) {
     const seq = ++_loadSeq
     try {
@@ -255,6 +264,7 @@
     edesc = t?.description || ''
     eprompt = t?.prompt || ''
     createWatch = false
+    watchSelection = null
     watchDraft = null
     emodel = t?.model ?? null
     eschedule = t ? scheduleValue($state.snapshot(t.schedule)) : { kind: 'manual', at: null, cron: null }
@@ -522,7 +532,9 @@
               {@const saved = task.price_watch}
               <p class="tpmeta">{saved.symbol} {saved.comparison} {saved.threshold} {saved.currency} · {saved.path} ({saved.source_id})</p>
             {:else}
-              <PriceWatchFields bind:watchDraft />
+              {#key watchSelection}
+                <PriceWatchFields selection={watchSelection} bind:watchDraft />
+              {/key}
             {/if}
             <p class="muted">Checks are manual and use no model. The first valid price sets the baseline. You’ll see an alert here only when the condition changes from false to true.</p>
           {:else}

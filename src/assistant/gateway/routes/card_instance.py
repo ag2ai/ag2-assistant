@@ -9,7 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from assistant.card_instances import InstanceError
 from assistant.gateway.profile_manager import ProfileRuntime
 from assistant.gateway.routes.deps import GatewayDeps
-from assistant.gateway.schemas.card_instance import CardInstanceResponse, CardInstanceSaveResponse
+from assistant.gateway.schemas.card_instance import (
+    CardInstancePreview,
+    CardInstanceResponse,
+    CardInstanceSaveResponse,
+)
+from assistant.gateway.schemas.task import PriceWatchSources
 from assistant.workspace import _MAX_WRITE_BYTES
 
 
@@ -55,5 +60,21 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
         except OSError as exc:
             return JSONResponse({"error": f"File could not be read: {exc}"}, status_code=400)
+
+    @r.get("/card-instances/preview", response_model=CardInstancePreview)
+    async def preview_instance(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
+        sources = runtime.require_gateway().card_sources
+        try:
+            instance, revision, options = sources.watch_selection(path)
+        except ValueError:
+            # Fall back to an ordinary Files preview for unbindable paths.
+            result = await get_instance(path, runtime)
+            if isinstance(result, JSONResponse):
+                return result
+            return CardInstancePreview(message=result.message, watch=None)
+        return CardInstancePreview(
+            message=instance.message,
+            watch=PriceWatchSources(revision=revision, sources=options),
+        )
 
     return r

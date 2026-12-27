@@ -10,7 +10,7 @@ import { FeedResponse } from './agui.ts'
 import { ChatEvents, ChatList, ChatSeen, MessageReply, Transcript } from './chat.ts'
 import { CardSave } from './card.ts'
 import { CardSourceResponse } from './card_source.ts'
-import { CardInstance, CardInstanceSave } from './card_instance.ts'
+import { CardInstance, CardInstancePreview, CardInstanceSave } from './card_instance.ts'
 import { Screen, ScreenList, ScreenRow } from './screen.ts'
 import {
   CardList, CardMutated, ProfileCardList, ProfileCardMutated,
@@ -242,6 +242,7 @@ export const ROUTES: Record<string, z.ZodTypeAny> = {
   'POST /api/p/{pid}/card-sources/refresh': CardSourceResponse,
   'POST /api/p/{pid}/card-sources/approval': CardSourceResponse,
   'GET /api/p/{pid}/card-instances': CardInstance,
+  'GET /api/p/{pid}/card-instances/preview': CardInstancePreview,
   'POST /api/p/{pid}/chats/{chat_id}/card-instances/save': CardInstanceSave,
   'GET /api/p/{pid}/cards': ProfileCardList,
   'POST /api/p/{pid}/cards/state': ProfileCardMutated,

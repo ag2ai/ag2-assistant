@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack, tick } from 'svelte'
+  import { onMount, untrack, tick, type Snippet } from 'svelte'
   import { api } from '../../transport/api/index.ts'
   import { profileEpoch } from '../../store.ts'
   import { errText } from '../../lib/errors.ts'
@@ -7,7 +7,7 @@
   import type { WireEvent } from '../../schemas/events.ts'
   import type { Secret } from '../../schemas/secret.ts'
 
-  let { source, refreshState, target, onEvent, showControls = true, refreshOnLoad = false }: { source: CardSource; refreshState?: CardSourceEvent; target: SourceTarget; onEvent: (event: WireEvent) => void; showControls?: boolean; refreshOnLoad?: boolean } = $props()
+  let { source, refreshState, target, onEvent, children, showControls = true, refreshOnLoad = false }: { children?: Snippet; source: CardSource; refreshState?: CardSourceEvent; target: SourceTarget; onEvent: (event: WireEvent) => void; showControls?: boolean; refreshOnLoad?: boolean } = $props()
   let element: HTMLDivElement
   let dialog: HTMLDialogElement
   let visible = $state(false)
@@ -87,6 +87,7 @@
   {#if controlsVisible}
     <span>{source.tool === 'get_weather' ? 'Weather' : source.tool === 'get_quotes' ? 'Quotes' : 'Custom source'}</span>
     <button class="open" disabled={busy} onclick={() => refresh()}>{busy ? 'Refreshing…' : 'Refresh'}</button>
+    {@render children?.()}
     {#if needsApproval}<button class="open" disabled={busy} onclick={review}>Review source</button>{/if}
     {#if error || refreshState?.error}<span role="alert">{error || refreshState?.error}</span>{/if}
   {/if}
