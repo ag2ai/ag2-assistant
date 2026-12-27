@@ -20,7 +20,9 @@ import httpx
 import pytest
 from ag2 import Agent, tool
 from ag2.config import ModelConfig
+from ag2.context import ConversationContext
 from ag2.events import ModelMessage, ModelResponse, ToolCallEvent
+from ag2.stream import MemoryStream
 from ag2.testing import TestConfig
 from openai import APIError, AsyncOpenAI, AsyncStream, BadRequestError, InternalServerError
 
@@ -56,14 +58,15 @@ class _HangingConfig(ModelConfig):
 
 async def test_middleware_raises_on_hung_call():
     """A call that never resolves → LLMCallTimeout at the configured seconds."""
-    mw = LLMTimeoutMiddleware(0.05)(None, None)
+    context = ConversationContext(MemoryStream())
+    mw = LLMTimeoutMiddleware(0.05)(None, context)
 
     async def never(events, ctx):
         await asyncio.Event().wait()
 
     try:
         # Belt-and-braces outer bound so a bug can't hang the suite.
-        await asyncio.wait_for(mw.on_llm_call(never, [], None), timeout=1.0)
+        await asyncio.wait_for(mw.on_llm_call(never, [], context), timeout=1.0)
         raise AssertionError("expected LLMCallTimeout")
     except LLMCallTimeout as exc:
         assert "0.05s" in str(exc)

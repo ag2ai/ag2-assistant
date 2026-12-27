@@ -5,7 +5,8 @@ import json
 from functools import partial
 
 import pytest
-from ag2 import tool
+from ag2 import Agent, tool
+from ag2.annotations import Context
 from ag2.compact import CompactionSummary
 from ag2.config.gemini.events import GeminiServerToolResultEvent
 from ag2.config.openai.events import OpenAIReasoningEvent
@@ -32,6 +33,7 @@ from ag2.knowledge.log import EventLogWriter
 from ag2.middleware import Middleware
 from ag2.stream import MemoryStream
 from ag2.tools.skills import LocalRuntime, SkillPlugin
+from ag2.tools.subagents.run_task import run_task
 from openai.types.responses import ResponseReasoningItem
 
 from assistant.agent import create_agent
@@ -50,7 +52,7 @@ from assistant.compaction import (
 from assistant.config import Config
 from assistant.gateway.history import ChatEventLog
 from assistant.memory import build_compaction_config
-from assistant.middleware import LLMRetryMiddleware
+from assistant.middleware import LLMRetryMiddleware, LLMTimeoutMiddleware
 from assistant.skills import FilteredSkillRuntime
 from assistant.stub_tool_results import stub_old_tool_results
 from tests.support.apps import compacting_agent
@@ -780,6 +782,207 @@ async def test_a_correction_counts_towards_the_call_limit():
     with pytest.raises(ValueError, match="JSON"):
         await asked
     assert len(_summary_requests(config)) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised", "match"),
+    [
+        (RuntimeError("provider failed"), RuntimeError, "provider failed"),
+        (TimeoutError("provider timed out"), ContextBudgetError, "provider timed out"),
+    ],
+)
+async def test_a_failed_correction_fails_the_compaction_once(failure, raised, match):
+    config = _summarizer("not JSON", failure)
+    asked, store, stream = await _ask_after_long_history(config)
+    failed = []
+    stream.where(CompactionFailed).subscribe(lambda event: failed.append(event))
+    with pytest.raises(raised, match=match):
+        await asked
+    assert len(_summary_requests(config)) == 2
+    assert [event.error for event in failed] == [match]
+    assert await load_checkpoint(store, stream.id) is None
+
+
+async def test_cancelling_during_a_correction_keeps_the_history():
+    correcting = asyncio.Event()
+
+    async def pause_on_correction(messages, context, options):
+        if "was rejected" in str(messages[0].parts[-1]):
+            correcting.set()
+            await asyncio.Event().wait()
+
+    config = CheckpointTestConfig("answer", checkpoint="not JSON", before_call=pause_on_correction)
+    asked, store, stream = await _ask_after_long_history(config)
+    task = asyncio.create_task(asked)
+    await asyncio.wait_for(correcting.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    events = list(await stream.history.get_events())
+    assert any(isinstance(e, ModelRequest) and "old " in str(e.parts[0]) for e in events)
+    assert await load_checkpoint(store, stream.id) is None
+
+
+async def test_a_failed_correction_keeps_the_existing_checkpoint():
+    asked, store, stream = await _ask_after_long_history(_summarizer(checkpoint_json(goal="First")))
+    await asked
+    before = await load_checkpoint(store, stream.id)
+    history = [event_ref(e) for e in await stream.history.get_events()]
+
+    config = _summarizer("not JSON")
+    knowledge = build_compaction_config(limits=CompactionLimits(max_tokens=6_000), store=store)
+    with pytest.raises(ValueError, match="JSON"):
+        await compacting_agent(config, knowledge).ask("more " + "z" * 20_000, stream=stream)
+
+    assert len(_summary_requests(config)) == 2
+    assert before.data.goal == "First"
+    assert await load_checkpoint(store, stream.id) == before
+    kept = [event_ref(e) for e in await stream.history.get_events()]
+    assert kept[: len(history)] == history
+
+
+async def test_a_compaction_that_outlasts_the_model_call_limit_is_not_repeated():
+    async def slow(messages, context, options):
+        if options.get("response_schema") is CHECKPOINT_SCHEMA:
+            await asyncio.sleep(0.2)
+
+    config = CheckpointTestConfig("answer", checkpoint="not JSON", before_call=slow)
+    limits = CompactionLimits(max_tokens=6_000, timeout_s=0.3)
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 12_000])])
+    agent = compacting_agent(
+        config,
+        build_compaction_config(limits=limits),
+        middleware=[LLMRetryMiddleware(retries=2, base_delay=0), LLMTimeoutMiddleware(0.3)],
+    )
+    with pytest.raises(ContextBudgetError, match="model call limit of 0.3s"):
+        await agent.ask("continue " + "y" * 12_000, stream=stream)
+    assert len(_summary_requests(config)) == 2
+
+
+async def test_a_model_call_that_times_out_after_compaction_is_still_retried():
+    stalled = []
+
+    async def stall_once(messages, context, options):
+        if options.get("response_schema") is not CHECKPOINT_SCHEMA and not stalled:
+            stalled.append(True)
+            await asyncio.Event().wait()
+
+    config = CheckpointTestConfig("answer", before_call=stall_once)
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 20_000])])
+    agent = compacting_agent(
+        config,
+        build_compaction_config(max_tokens=3_000),
+        middleware=[LLMRetryMiddleware(retries=1, base_delay=0), LLMTimeoutMiddleware(0.5)],
+    )
+    reply = await agent.ask("continue", stream=stream)
+    assert reply.body == "answer"
+    assert stalled and _summary_requests(config)
+
+
+async def test_a_model_call_that_times_out_after_shortening_a_tool_output_is_retried():
+    @tool
+    def big_output() -> str:
+        return "begin " + "x" * 40_000 + " end"
+
+    async def stall_second_call(messages, context, options):
+        if len(config.requests) == 2:
+            await asyncio.Event().wait()
+
+    config = CheckpointTestConfig(
+        ToolCallEvent(name="big_output"), "done", before_call=stall_second_call
+    )
+    stream = MemoryStream()
+    agent = compacting_agent(
+        config,
+        build_compaction_config(max_tokens=2_000),
+        tools=[big_output],
+        middleware=[LLMRetryMiddleware(retries=1, base_delay=0), LLMTimeoutMiddleware(0.5)],
+    )
+    reply = await agent.ask("run", stream=stream)
+    assert reply.body == "done"
+    assert _summary_requests(config) == []
+    assert len(config.requests) == 3
+
+
+async def test_a_background_worker_does_not_take_its_parents_compaction_for_its_own():
+    compacting, worker_done = asyncio.Event(), asyncio.Event()
+
+    async def worker_call(messages, context, options):
+        if len(worker_config.requests) == 1:
+            await compacting.wait()
+            await asyncio.Event().wait()
+
+    async def hold_compaction(messages, context, options):
+        if options.get("response_schema") is CHECKPOINT_SCHEMA:
+            compacting.set()
+            await worker_done.wait()
+
+    worker_config = CheckpointTestConfig("worker answer", before_call=worker_call)
+    worker = Agent(
+        "worker",
+        config=worker_config,
+        middleware=[LLMRetryMiddleware(retries=1, base_delay=0), LLMTimeoutMiddleware(0.5)],
+    )
+    results = []
+
+    @tool
+    async def start_worker(context: Context) -> str:
+        async def work():
+            try:
+                results.append(await run_task(worker, "work", parent_context=context))
+            finally:
+                worker_done.set()
+
+        results.append(asyncio.create_task(work()))
+        return "x" * 400
+
+    config = CheckpointTestConfig(
+        ToolCallEvent(name="start_worker"), "done", before_call=hold_compaction
+    )
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 9_000])])
+    agent = compacting_agent(
+        config, build_compaction_config(max_tokens=2_550), tools=[start_worker]
+    )
+    reply = await asyncio.wait_for(agent.ask("go", stream=stream), timeout=5)
+    await results[0]
+    assert reply.body == "done"
+    assert _summary_requests(config)
+    assert results[1].completed, results[1].error
+    assert results[1].result == "worker answer"
+
+
+async def test_entries_of_a_rejected_summary_are_not_counted_as_dropped(caplog):
+    data = json.loads(checkpoint_json(goal="x" * 9_000))
+    data["completed"] = [{"description": "Drafted", "refs": ["invented"]}]
+    config = _summarizer(json.dumps(data), checkpoint_json())
+    asked, _, _ = await _ask_after_long_history(config)
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        assert (await asked).body == "answer"
+    assert "over the hard limit" in caplog.text
+    assert "Dropped unknown" not in caplog.text
+
+
+@pytest.mark.parametrize("usable", [True, False])
+async def test_a_tight_summarizer_request_works_without_room_for_a_correction(usable):
+    config = CheckpointTestConfig("answer", checkpoint=checkpoint_json() if usable else "not JSON")
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 8_000])])
+    limits = CompactionLimits(max_tokens=6_000, max_calls=200)
+    agent = compacting_agent(config, build_compaction_config(limits=limits))
+    asked = agent.ask("continue " + "y" * 20_500, stream=stream)
+    if usable:
+        assert (await asked).body == "answer"
+    else:
+        with pytest.raises(ValueError, match="JSON"):
+            await asked
+        assert len(_summary_requests(config)) == 1
+    last = _summary_requests(config)[-1]
+    without_source = ModelRequest.ensure_request(last.parts[:-1])
+    fixed = request_tokens([without_source], [], response_schema=CHECKPOINT_SCHEMA)
+    assert 0 < limits.max_tokens - 32 - fixed <= (64 if usable else 128)
 
 
 async def test_a_summary_without_its_checkpoint_record_keeps_its_evidence():
