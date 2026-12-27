@@ -8,7 +8,14 @@ from functools import partial
 
 import pytest
 from ag2.compact import CompactionSummary
-from ag2.events import BinaryInput, ModelMessage, ModelRequest, ModelResponse, TextInput
+from ag2.events import (
+    BinaryInput,
+    BinaryResult,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextInput,
+)
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
@@ -35,21 +42,31 @@ def _line(event):
     return json.loads(EventLogWriter(MemoryKnowledgeStore())._serialize_events([event])[0])
 
 
-async def _store_once(store, stream_id, events):
+def _attachments(event):
+    if isinstance(event, BinaryInput):
+        return [event.data]
+    if isinstance(event, ModelResponse):
+        return [file.data for file in event.files]
+    parts = event.parts if isinstance(event, ModelRequest) else []
+    return [part.data for part in parts if isinstance(part, BinaryInput)]
+
+
+async def _store_once(store, stream_id, events, *, ref=True):
     """Rewrite ``events`` as the log of ``stream_id``, each attachment stored beside it."""
     lines = []
     for event in events:
         text = json.dumps(_line(event))
         digests = []
-        parts = event.parts if isinstance(event, ModelRequest) else []
-        for data in [part.data for part in parts if isinstance(part, BinaryInput)]:
+        for data in _attachments(event):
             digest, encoded = hashlib.sha256(data).hexdigest(), base64.b64encode(data).decode()
             text = text.replace(f'{{"__bytes__": "{encoded}"}}', f'{{"__stored__": "{digest}"}}')
             await store.write(media_root(stream_id) + digest, encoded)
             digests.append(digest)
         record = json.loads(text)
         if digests:
-            record |= {"stored": digests, "ref": event_ref(event)}
+            record["stored"] = digests
+            if ref:
+                record["ref"] = event_ref(event)
         lines.append(json.dumps(record))
     await store.write(f"{LOG_PREFIX}{stream_id}.jsonl", "\n".join(lines))
 
@@ -253,3 +270,180 @@ async def test_a_turn_reads_the_stored_form_and_keeps_it(paths, tmp_path, missin
         assert base64.b64encode(CLIP).decode() not in raw
     finally:
         await gw.close()
+
+
+OTHER = b"\x01other\xfe" * 10_000
+NOTE = "[Attachment not available: video/mp4]"
+
+
+def _noted_bytes(data):
+    return f"[Attachment not available: stored as {hashlib.sha256(data).hexdigest()}]".encode()
+
+
+def _response(data=CLIP):
+    return ModelResponse(ModelMessage("made"), files=[BinaryResult(data, {"filename": "a.mp4"})])
+
+
+def _bare(data=CLIP):
+    return BinaryInput(data, media_type="video/mp4", kind="video")
+
+
+def _round_trip(event):
+    return type(event).from_dict(json.loads(json.dumps(event.to_dict())))
+
+
+async def _records(store, stream_id):
+    raw = await store.read(f"{LOG_PREFIX}{stream_id}.jsonl")
+    return [json.loads(line) for line in raw.split("\n")]
+
+
+@pytest.mark.parametrize("value", [["a"], {"a": 1}])
+async def test_an_unhashable_value_under_the_marker_key_is_ordinary_data(value):
+    store = MemoryKnowledgeStore()
+    lookalike = {"__event__": "ag2.events.input_events.BinaryInput", "data": {"__stored__": value}}
+    original = _request()
+    original.parts += ModelRequest.ensure_request([{"__stored__": value}, lookalike]).parts
+    await _store_once(store, "c1", [original])
+
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+
+    assert _line(loaded) == _line(original)
+
+
+async def test_a_missing_model_file_keeps_its_digest():
+    store = FlakyStore()
+    await _store_once(store, "c1", [_response()])
+    store.failing = True
+
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+
+    assert loaded.files[0].data == _noted_bytes(CLIP)
+    assert loaded.files[0].metadata == {"filename": "a.mp4"}
+
+
+async def test_a_missing_top_level_attachment_becomes_a_note():
+    store = FlakyStore()
+    await _store_once(store, "c1", [_bare()])
+    store.failing = True
+
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+
+    assert isinstance(loaded, TextInput)
+    assert loaded.content == NOTE
+
+
+@pytest.mark.parametrize("duplicate", [copy.copy, _round_trip])
+@pytest.mark.parametrize("build", [_request, _response, _bare])
+async def test_a_copy_made_while_an_attachment_was_missing_regains_it(build, duplicate):
+    store, original = FlakyStore(), build()
+    await _store_once(store, "c1", [original])
+    log = ChatEventLog(store)
+
+    store.failing = True
+    (during,) = await log.load_current("c1")
+    await log.persist("c1", [duplicate(during)])
+    (record,) = await _records(store, "c1")
+    store.failing = False
+
+    assert record["stored"] == [hashlib.sha256(CLIP).hexdigest()]
+    assert "ref" not in record
+    (shown,) = await log.load_for_display("c1")
+    assert event_ref(shown) == event_ref(original)
+    (loaded,) = await log.load_current("c1")
+    assert _line(loaded) == _line(original)
+    assert event_ref(loaded) == event_ref(original)
+
+    await log.persist("c1", [loaded])
+    (saved,) = await _records(store, "c1")
+    assert saved["ref"] == event_ref(original)
+
+
+@pytest.mark.parametrize("display", [False, True])
+async def test_a_reference_is_not_fixed_while_an_attachment_is_missing(display):
+    store, original = FlakyStore(), _request()
+    await _store_once(store, "c1", [original], ref=False)
+    log = ChatEventLog(store)
+
+    store.failing = True
+    load = log.load_for_display if display else log.load_current
+    await log.persist("c1", await load("c1"))
+    (record,) = await _records(store, "c1")
+    store.failing = False
+
+    assert "ref" not in record
+    assert event_ref((await log.load_current("c1"))[0]) == event_ref(original)
+
+
+async def test_display_of_a_record_without_a_reference_has_the_full_reference():
+    store, original = MemoryKnowledgeStore(), _request()
+    await _store_once(store, "c1", [original], ref=False)
+
+    (shown,) = await ChatEventLog(store).load_for_display("c1")
+
+    assert shown.parts[1].data == b""
+    assert event_ref(shown) == event_ref(original)
+
+
+async def test_a_copy_with_one_of_two_attachments_missing_loses_neither():
+    store = MemoryKnowledgeStore()
+    original = _request()
+    original.parts.append(_bare(OTHER))
+    await _store_once(store, "c1", [original])
+    path = media_root("c1") + hashlib.sha256(OTHER).hexdigest()
+    encoded = await store.read(path)
+    await store.delete(path)
+    log = ChatEventLog(store)
+
+    (during,) = await log.load_current("c1")
+    await log.persist("c1", [copy.copy(during)])
+    (record,) = await _records(store, "c1")
+    await store.write(path, encoded)
+
+    assert record["stored"] == [hashlib.sha256(OTHER).hexdigest()]
+    (loaded,) = await log.load_current("c1")
+    assert _line(loaded) == _line(original)
+
+
+async def test_an_edited_copy_keeps_its_edit_and_regains_the_attachment():
+    store, original = FlakyStore(), _request()
+    await _store_once(store, "c1", [original])
+    log = ChatEventLog(store)
+
+    store.failing = True
+    (during,) = await log.load_current("c1")
+    edited = _round_trip(during)
+    edited.parts[0] = TextInput("changed")
+    await log.persist("c1", [edited])
+    store.failing = False
+
+    (loaded,) = await log.load_current("c1")
+    assert loaded.parts[0].content == "changed"
+    assert loaded.parts[1].data == CLIP
+
+
+BAD_HASH = json.dumps(
+    {
+        "__event__": "ag2.events.input_events.BinaryInput",
+        "media_type": "video/mp4",
+        "data": {"__stored__": "../x"},
+    }
+)
+
+
+@pytest.mark.parametrize("replaced", ["{not json", "[1]", '{"data": {}}', BAD_HASH])
+async def test_a_malformed_note_is_left_as_it_is(replaced):
+    store = MemoryKnowledgeStore()
+    note = TextInput(NOTE, metadata={"assistant.replaced_part": replaced})
+    event = ModelRequest([note])
+    await ChatEventLog(store).persist("c1", [event])
+    assert await _records(store, "c1") == [_line(event)]
+
+
+async def test_an_event_without_notes_is_saved_as_the_plain_log_writes_it():
+    store, plain = MemoryKnowledgeStore(), MemoryKnowledgeStore()
+    lookalike = {"__bytes__": base64.b64encode(_noted_bytes(CLIP)).decode()}
+    events = [_request(), _response(), _bare(), ModelRequest.ensure_request([lookalike])]
+    await ChatEventLog(store).persist("c1", events)
+    await EventLogWriter(plain).persist("c1", events)
+    path = f"{LOG_PREFIX}c1.jsonl"
+    assert await store.read(path) == await plain.read(path)

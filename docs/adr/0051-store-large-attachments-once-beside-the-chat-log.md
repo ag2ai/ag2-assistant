@@ -32,6 +32,10 @@ a short text note for the model and a logged warning. The event is still saved a
 original record, so a passing read error loses nothing. The attachment returns when the chat
 is next loaded from storage.
 
+The note carries the hash of what it replaced, so a copy of the event saved in the meantime
+gets its marker back. Such a record has no `ref`; it is computed, and saved, once every
+attachment it lists can be read again.
+
 An attachment is written before the record that names it, so a crash in between can leave an
 unused file but never a reference to nothing. Stored files are removed only with their whole
 chat: a shortened chat may still have an archived segment that needs them.

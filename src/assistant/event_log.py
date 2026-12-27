@@ -3,6 +3,7 @@
 A record with stored attachments has two extra keys: ``stored`` lists the content hashes,
 each held at ``/media/<chat>/<hash>`` as base64 text, and ``ref`` is the event's reference.
 Inside ``data``, ``{"__stored__": <hash>}`` stands where ``{"__bytes__": <base64>}`` would.
+A missing attachment loads as a note that carries its hash, and is saved as the marker again.
 """
 
 import asyncio
@@ -18,7 +19,12 @@ from typing import Any
 
 from ag2.context import StreamId
 from ag2.events import BaseEvent, BinaryInput, TextInput, UnknownEvent
-from ag2.events._serialization import import_event_class, qualified_name, qualified_name_from_class
+from ag2.events._serialization import (
+    _DICT_MARKER,
+    import_event_class,
+    qualified_name,
+    qualified_name_from_class,
+)
 from ag2.knowledge import KnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
@@ -30,6 +36,12 @@ DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 STORED = "__stored__"
 MISSING_MEDIA = "[Attachment not available: {media_type}]"
+# The ``TextInput`` metadata key holding, as JSON text, the part a note stands for.
+REPLACED_PART = "assistant.replaced_part"
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_MISSING_BYTES = "[Attachment not available: stored as {digest}]"
+_MISSING_BYTES_RE = re.compile(rb"\[Attachment not available: stored as ([0-9a-f]{64})\]")
+_MISSING_BYTES_LENGTH = len(base64.b64encode(_MISSING_BYTES.format(digest="0" * 64).encode()))
 _BINARY_INPUT = qualified_name_from_class(BinaryInput)
 _TEXT_INPUT = qualified_name_from_class(TextInput)
 
@@ -61,24 +73,109 @@ def _intact(encoded: str, digest: str) -> bool:
         return False
 
 
+def _marked(value: Any, stored: dict[str, str | None]) -> str | None:
+    """The listed hash a marker names, or None if ``value`` is not a marker."""
+    if not isinstance(value, dict) or len(value) != 1:
+        return None
+    digest = value.get(STORED)
+    return digest if isinstance(digest, str) and digest in stored else None
+
+
 def _restored(value: Any, stored: dict[str, str | None]) -> Any:
     """The record data with each stored marker replaced by its bytes, or a note if missing."""
     if isinstance(value, list):
         return [_restored(item, stored) for item in value]
     if not isinstance(value, dict):
         return value
-    if value.get(STORED) in stored and len(value) == 1:
-        return {"__bytes__": stored[value[STORED]] or ""}
-    held = value.get("data")
-    if (
-        value.get("__event__") == _BINARY_INPUT
-        and isinstance(held, dict)
-        and held.get(STORED) in stored
-        and stored[held[STORED]] is None
-    ):
-        note = MISSING_MEDIA.format(media_type=value.get("media_type", "unknown type"))
-        return {"__event__": _TEXT_INPUT, "created_at": value.get("created_at"), "content": note}
+    if (digest := _marked(value, stored)) is not None:
+        encoded = stored[digest]
+        if encoded is None:
+            note = _MISSING_BYTES.format(digest=digest).encode()
+            encoded = base64.b64encode(note).decode()
+        return {"__bytes__": encoded}
+    if value.get("__event__") == _BINARY_INPUT:
+        digest = _marked(value.get("data"), stored)
+        if digest is not None and stored[digest] is None:
+            return {
+                "__event__": _TEXT_INPUT,
+                "created_at": value.get("created_at"),
+                "content": MISSING_MEDIA.format(media_type=value.get("media_type", "unknown type")),
+                "metadata": {REPLACED_PART: json.dumps(value)},
+            }
     return {key: _restored(item, stored) for key, item in value.items()}
+
+
+def _noted_digest(encoded: Any) -> str | None:
+    """The hash named by base64 note bytes, or None for any other value."""
+    if not isinstance(encoded, str) or len(encoded) != _MISSING_BYTES_LENGTH:
+        return None
+    try:
+        match = _MISSING_BYTES_RE.fullmatch(base64.b64decode(encoded, validate=True))
+    except ValueError:
+        return None
+    return match[1].decode() if match else None
+
+
+def _replaced_part(note: dict[str, Any]) -> dict[str, Any] | None:
+    """The attachment part a serialized ``TextInput`` note stands for, if it is one."""
+    metadata = note.get("metadata")
+    replaced = metadata.get(REPLACED_PART) if isinstance(metadata, dict) else None
+    if not isinstance(replaced, str):
+        return None
+    try:
+        part = json.loads(replaced)
+    except ValueError:
+        return None
+    match part:
+        case {"__event__": name, "data": {"__stored__": str(digest), **rest}} if not rest:
+            if not _DIGEST_RE.fullmatch(digest):
+                return None
+            media_type = part.get("media_type", "unknown type")
+            text = MISSING_MEDIA.format(media_type=media_type)
+            if name == _BINARY_INPUT and note.get("content") == text:
+                return part
+    return None
+
+
+def _turned_back(value: Any, digests: set[str]) -> Any:
+    """Serialized data with each note replaced by what it stands for, collecting the hashes."""
+    if isinstance(value, list):
+        return [_turned_back(item, digests) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if len(value) == 1:
+        if (digest := _noted_digest(value.get("__bytes__"))) is not None:
+            digests.add(digest)
+            return {STORED: digest}
+        if isinstance(escaped := value.get(_DICT_MARKER), dict):
+            # The keys of an escaped dict are data, so only its values are read.
+            return {_DICT_MARKER: {k: _turned_back(v, digests) for k, v in escaped.items()}}
+    if value.get("__event__") == _TEXT_INPUT and (part := _replaced_part(value)) is not None:
+        digests.add(part["data"][STORED])
+        return part
+    return {key: _turned_back(item, digests) for key, item in value.items()}
+
+
+def _record(event: BaseEvent) -> dict[str, Any]:
+    """A new record of the event; ``stored`` lists the attachments its notes stood for."""
+    digests: set[str] = set()
+    data = _turned_back({"__event__": qualified_name(event), **event.to_dict()}, digests)
+    record = {"type": data.pop("__event__"), "data": data}
+    if digests:
+        record["stored"] = sorted(digests)
+    return record
+
+
+def _build(name: str, data: Any, stored: dict[str, str | None]) -> BaseEvent:
+    """The event a record describes, with ``stored`` filling its markers."""
+    if stored:
+        data = _restored({"__event__": name, **data}, stored)
+        name = data.pop("__event__")
+    cls = import_event_class(name)
+    try:
+        return cls.from_dict(data) if cls else UnknownEvent(type_name=name, data=data)
+    except Exception:
+        return UnknownEvent(type_name=name, data=data)
 
 
 @dataclass
@@ -109,7 +206,7 @@ class StoredMediaLog(EventLogWriter):
 
     async def _line(self, event: BaseEvent, root: str) -> str:
         record = self._held_record(event, root)
-        return json.dumps(record) if record is not None else self._serialize_events([event])[0]
+        return json.dumps(record if record is not None else _record(event), default=str)
 
     def _held_record(self, event: BaseEvent, root: str) -> dict[str, Any] | None:
         """The event's stored record, if it is valid here or all that is left of the event."""
@@ -133,28 +230,23 @@ class StoredMediaLog(EventLogWriter):
     async def _event(self, record: dict[str, Any], root: str) -> BaseEvent:
         name, data = record["type"], record["data"]
         digests = record.get("stored")
-        stored: dict[str, str | None] = {}
-        if digests:
-            stored = {digest: await self._fetch(root, digest) for digest in digests}
-            data = _restored(data, stored)
-        cls = import_event_class(name)
-        event: BaseEvent
-        try:
-            event = cls.from_dict(data) if cls else UnknownEvent(type_name=name, data=data)
-        except Exception:
-            event = UnknownEvent(type_name=name, data=data)
-        if digests:
-            event.__dict__["_held"] = _Held(
-                weakref.ref(event), record, self._store, root, all(stored.values())
-            )
-        if digests and record.get("ref"):
+        if not digests:
+            return _build(name, data, {})
+        fetched: dict[str, str | None] = {}
+        if self._media or not record.get("ref"):
+            fetched = {digest: await self._fetch(root, digest) for digest in digests}
+        stored: dict[str, str | None] = fetched if self._media else {d: "" for d in digests}
+        event = _build(name, data, stored)
+        if not record.get("ref") and None not in fetched.values():
+            record["ref"] = event_ref(event if self._media else _build(name, data, fetched))
+        complete = self._media and None not in fetched.values()
+        event.__dict__["_held"] = _Held(weakref.ref(event), record, self._store, root, complete)
+        if record.get("ref"):
             pin_ref(event, record["ref"])
         return event
 
     async def _fetch(self, root: str, digest: str) -> str | None:
-        """One stored attachment as base64, "" when not wanted, None when missing or damaged."""
-        if not self._media:
-            return ""
+        """One stored attachment as base64, or None when missing or damaged."""
         try:
             encoded = await self._store.read(root + digest)
         except Exception as exc:
