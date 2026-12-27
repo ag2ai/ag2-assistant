@@ -29,6 +29,7 @@ class SourceApproval(SourceTarget):
 
 
 class SourceRefresh(SourceTarget):
+    preview_revision: str | None = Field(default=None, min_length=1, max_length=64)
     trigger: Literal["manual", "shown", "interval"] = "manual"
 
 

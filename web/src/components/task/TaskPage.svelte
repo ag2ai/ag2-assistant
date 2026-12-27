@@ -348,28 +348,29 @@
     const epoch = $profileEpoch
     const seq = _loadSeq
     const profileId = pid
+    const isCurrent = () => seq === _loadSeq && epoch === $profileEpoch
     const grants = watching ? [] : folderGrantDiff(isNew ? [] : currentFolderState(), $state.snapshot(efolders))
     try {
       if (newDraft) {
         const created = await api.createTask($state.snapshot(newDraft))
-        if (epoch !== $profileEpoch) return
-        if (created.price_watch) {
-          tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
-        } else patchTaskInStore(created)
+        if (epoch === $profileEpoch) {
+          if (created.price_watch) {
+            tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
+          } else patchTaskInStore(created)
+        }
         try { await saveFolders(created.id, profileId, grants) } catch { /* task saved */ }
-        if (seq === _loadSeq && epoch === $profileEpoch) go('/t/' + created.id)
+        if (isCurrent()) go('/t/' + created.id)
       } else if (cur) {
         // Edit: build a minimal PATCH of changed task fields, then reconcile folders.
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
         const updated = Object.keys(patch).length ? await api.updateTask(cur.id, patch) : cur
-        if (epoch !== $profileEpoch) return
-        if (seq === _loadSeq) task = updated
-        patchTaskInStore(updated)
+        if (isCurrent()) task = updated
+        if (epoch === $profileEpoch) patchTaskInStore(updated)
         await saveFolders(updated.id, profileId, grants)
-        if (seq === _loadSeq && epoch === $profileEpoch) editing = false
+        if (isCurrent()) editing = false
       }
     } catch (e) {
-      if (seq === _loadSeq && epoch === $profileEpoch) error = errText(e, 'save failed')
+      if (isCurrent()) error = errText(e, 'save failed')
     } finally { saving = false }
   }
 

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from assistant.card_sources.watch import PriceWatch
 from assistant.gateway.profile_manager import ProfileRuntime
+from assistant.gateway.routes.common import price_watch_sources
 from assistant.gateway.routes.deps import GatewayDeps
 from assistant.gateway.schemas import (
     HitlPendingResponse,
@@ -83,7 +84,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
             selection = runtime.require_gateway().card_sources.watch_selection(path)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
-        return PriceWatchSources(revision=selection.revision, sources=selection.sources)
+        return price_watch_sources(selection)
 
     @r.post("/tasks", response_model=NewTaskEnvelopeResponse)
     async def create_task(

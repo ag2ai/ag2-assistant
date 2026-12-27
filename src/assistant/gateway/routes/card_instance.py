@@ -9,13 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from assistant.card_instances import InstanceError
 from assistant.gateway.profile_manager import ProfileRuntime
+from assistant.gateway.routes.common import price_watch_sources
 from assistant.gateway.routes.deps import GatewayDeps
 from assistant.gateway.schemas.card_instance import (
     CardInstancePreview,
     CardInstanceResponse,
     CardInstanceSaveResponse,
 )
-from assistant.gateway.schemas.task import PriceWatchSources
 from assistant.workspace import _MAX_WRITE_BYTES
 
 
@@ -84,7 +84,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
             message=selection.instance.message,
             revision=selection.revision,
             snapshot_at=time.time(),
-            watch=PriceWatchSources(revision=selection.revision, sources=selection.sources),
+            watch=price_watch_sources(selection),
         )
 
     return r

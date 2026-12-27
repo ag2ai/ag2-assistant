@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from jsonschema import Draft202012Validator, validators
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, StrictInt
 
-from assistant.card_sources.schema import CardSource, bind_arguments, sources_from
+from assistant.card_sources.schema import CardSource, bind_arguments
 from assistant.cards.bundled.marketboard import (
     ResultArray,
     RoundedQuoteValue,
@@ -125,7 +125,7 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
                 if validator.is_valid(shape):
                     return True
             except Exception as exc:
-                # Local references into annotation data can raise non-schema errors in jsonschema.
+                # Reject only the contract that failed during validation.
                 raise ValueError("Unusable quote contract") from exc
         return False
 
@@ -144,10 +144,10 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
     return [symbol for symbol in symbols if symbol in accepted]
 
 
-def watchable_sources(data: dict) -> dict[str, list[str]]:
+def watchable_sources(data: dict, sources: dict[str, CardSource]) -> dict[str, list[str]]:
     """Use retained arguments and contracts from the authored instance, not live overlays."""
     options = {}
-    for name, source in sources_from(data).items():
+    for name, source in sources.items():
         if source.tool != "get_quotes":
             continue
         args = bind_arguments(source.args, source.parameters)

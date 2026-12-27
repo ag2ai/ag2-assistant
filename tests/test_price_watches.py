@@ -1625,6 +1625,8 @@ def test_substituted_custom_source_cannot_supply_a_watch_even_with_approval(path
         tid = client.post(tasks, json={"price_watch": RULE}).json()["task"]["id"]
         raw = api(pid, "/files/raw")
         params = {"path": PATH}
+        preview_url = api(pid, "/card-instances/preview")
+        opened = client.get(preview_url, params=params).json()
         replacement = price_board(_sources={"root": source}, quotes=[quote(151)])
         assert client.put(raw, params=params, content=replacement).is_success
         refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
@@ -1643,7 +1645,21 @@ def test_substituted_custom_source_cannot_supply_a_watch_even_with_approval(path
             assert preview["watch"]["sources"] == {}
             assert preview["message"]["data"]["quotes"] == [quote(151)]
         assert not marker.exists()
-        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        refresh_url = api(pid, "/card-sources/refresh")
+        for trigger in ("shown", "interval", "manual"):
+            stale = {**target, "trigger": trigger, "preview_revision": opened["revision"]}
+            response = client.post(refresh_url, json=stale)
+            assert response.is_success, response.text
+            assert response.json()["status"] == "discarded"
+            assert not marker.exists()
+        unpinned = client.post(refresh_url, json={**target, "trigger": "interval"})
+        assert not marker.exists()
+        assert unpinned.status_code == 409
+        current = client.get(preview_url, params=params).json()
+        refresh = client.post(
+            refresh_url,
+            json={**target, "preview_revision": current["revision"], "trigger": "shown"},
+        ).json()
         assert refresh["status"] == "updated", refresh
         assert marker.exists()
 
@@ -1754,6 +1770,47 @@ def test_sources_with_the_same_decoded_target_cannot_bind_or_refresh(paths, pid)
         assert client.post(tasks, json={"price_watch": {**RULE, **target}}).status_code == 422
         assert client.get(tasks).json()["tasks"] == []
         assert client.post(api(pid, "/card-sources/refresh"), json=target).status_code == 400
+        assert client.get(raw, params=params).content == original
+
+
+def test_overlapping_sources_leave_an_independent_sibling_usable(paths, pid):
+    with watch_gateway(paths, [quote(123)], [quote(149)]) as client:
+        sibling = {**SOURCE, "path": "/_cards/prices"}
+        upload_board(
+            client,
+            pid,
+            _sources={
+                "left": {**SOURCE, "path": "/_cards/a~b"},
+                "prices": sibling,
+                "right": {**SOURCE, "path": "/_cards/a~0b"},
+            },
+            _cards={"a~b": {"quotes": [quote(999)]}},
+        )
+        params = {"path": PATH}
+        raw = api(pid, "/files/raw")
+        original = client.get(raw, params=params).content
+        preview = api(pid, "/card-instances/preview")
+        opened = client.get(preview, params=params).json()
+        assert opened["message"]["data"]["_sources"] == {"prices": sibling}
+        tasks = api(pid, "/tasks")
+        picker = client.get(tasks + "/price-watch/sources", params=params).json()
+        assert picker == opened["watch"]
+        assert picker["sources"] == {"prices": ["AAPL", "NVDA"]}
+        refresh = api(pid, "/card-sources/refresh")
+        for name in ("left", "right"):
+            draft = watch_draft({**RULE, "source_id": name}, picker)
+            assert client.post(tasks, json=draft).status_code == 422
+            assert client.post(refresh, json={**params, "source_id": name}).status_code == 400
+        target = {**params, "source_id": "prices", "preview_revision": opened["revision"]}
+        event = client.post(refresh, json=target).json()["events"][0]["data"]
+        assert event["data"]["_cards"]["prices"]["quotes"] == [quote(123)]
+        assert event["data"]["_sources"] == {"prices": sibling}
+        draft = watch_draft({**RULE, "source_id": "prices"}, picker)
+        tid = client.post(tasks, json=draft).json()["task"]["id"]
+        assert check_now(client, pid, tid)["summary"] == "Baseline: NVDA: 149 USD"
+        data = client.get(preview, params=params).json()["message"]["data"]
+        assert data["_cards"]["a~b"] == {"quotes": [quote(999)]}
+        assert data["_sources"] == {"prices": sibling}
         assert client.get(raw, params=params).content == original
 
 

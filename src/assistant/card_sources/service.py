@@ -28,6 +28,7 @@ from assistant.card_sources.schema import (
     TIMEOUT,
     CardSource,
     bind_arguments,
+    source_view,
     sources_from,
 )
 from assistant.card_sources.watch import watchable_sources
@@ -95,7 +96,9 @@ class CardSources:
     def with_approval(self, event: CardSourceUpdated) -> CardSourceUpdated:
         """Project current consent onto a live or retained source event."""
         projected = copy.copy(event)
-        source = sources_from(event.data).get(event.source_id)
+        sources = sources_from(event.data)
+        projected.data = source_view(event.data, sources)
+        source = sources.get(event.source_id)
         projected.approval_required = self.requires_approval(source) if source else True
         return projected
 
@@ -110,9 +113,14 @@ class CardSources:
             envelope, revision = self.watch_target(path)
         except OSError as exc:
             raise ValueError("Cannot open the saved Card instance in this Profile's Files") from exc
-        options = watchable_sources(envelope.message.data)
+        data = envelope.message.data
+        sources = sources_from(data)
+        if not sources and data.get(SOURCE_KEY):
+            raise ValueError("Sources must own independent data targets")
+        options = watchable_sources(data, sources)
         if preview:
             envelope = self._with_overlay(path, envelope, revision)
+            envelope.message.data = source_view(envelope.message.data, sources)
         return WatchSelection(instance=envelope, revision=revision, sources=options)
 
     def saved_target(self, path: str, *, for_watch: bool = False):
@@ -129,10 +137,10 @@ class CardSources:
         return envelope
 
     def file_preview(self, path: str):
-        envelope, revision = read_versioned_instance(
-            self.config().workspace_dir, path, preview=True
-        )
-        return self._with_overlay(path, envelope, revision), revision
+        envelope, revision = self.saved_target(path)
+        data = envelope.message.data
+        envelope.message.data = source_view(data, sources_from(data))
+        return envelope, revision
 
     def file_instance(self, path: str):
         return self.file_preview(path)[0]
@@ -205,6 +213,7 @@ class CardSources:
         source_id: str,
         *,
         trigger: str = "manual",
+        preview_revision: str | None = None,
         expected_revision: str | None = None,
         **target,
     ) -> CardSourceUpdated:
@@ -213,9 +222,22 @@ class CardSources:
         data, revision, surface = await self._target(**target)
         if expected_revision is not None and revision != expected_revision:
             raise InstanceError("Saved Card instance changed", 409)
+        if preview_revision is not None and revision != preview_revision:
+            return CardSourceUpdated(
+                surface,
+                source_id=source_id,
+                path=target.get("path", ""),
+                revision=preview_revision,
+                status="discarded",
+                error="Saved Card instance changed",
+            )
         source = sources_from(data).get(source_id)
         if source is None:
+            if source_id in data.get(SOURCE_KEY, {}):
+                raise InstanceError("Sources must own independent data targets")
             raise InstanceError("Source not found on this instance", 404)
+        if target.get("path") and source.code and trigger != "manual" and not preview_revision:
+            raise InstanceError("Reload the saved Card instance before automatic refresh", 409)
         if expected_revision is not None and source.tool != "get_quotes":
             raise InstanceError("Source is not a quotes provider", 409)
         key = (target.get("path", ""), target.get("chat_id", ""), surface, source_id, revision)
@@ -228,8 +250,7 @@ class CardSources:
         ):
             event = copy.copy(cached[1])
             event.data = data
-            event.approval_required = self.requires_approval(source)
-            return event
+            return self.with_approval(event)
         joined = key in self.pending
         if not joined:
             self.pending[key] = asyncio.create_task(

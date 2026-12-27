@@ -3,7 +3,7 @@ import { CardSourceEvent } from '../schemas/card_source.ts'
 import type { WireEvent } from '../schemas/events.ts'
 import { parse } from '../transport/validate.ts'
 
-type PendingPreview = { update?: CardSourceEvent }
+type PendingPreview = { update?: CardSourceEvent; changed?: CardSourceEvent }
 
 // One Files preview per Profile, path and editor revision.
 export function filePreview(
@@ -39,6 +39,8 @@ export function filePreview(
     if (pending !== request) return
     pending = undefined
     lastUpdate = Math.max(lastUpdate, result.snapshot_at)
+    const changed = request.changed
+    if (changed && !matches(result, changed) && (changed.created_at ?? Infinity) > result.snapshot_at) return load()
     const update = request.update
     if (update && (update.created_at === undefined || update.created_at > result.snapshot_at)) {
       if (!matches(result, update)) return load()
@@ -57,8 +59,10 @@ export function filePreview(
     const applies = current && matches(current, event)
     // Status belongs to one source; each data snapshot covers the whole message.
     if (created_at !== undefined && created_at <= (states[source_id]?.created_at ?? 0)) return
-    if (applies || pending) states = { ...states, [source_id]: event }
-    if ((status !== 'updated' && status !== 'configured') || (created_at !== undefined && created_at < lastUpdate)) {
+    const stale = created_at !== undefined && created_at < lastUpdate
+    const replaced = status === 'discarded' || (!applies && !!event.revision)
+    if (applies || pending || (replaced && !stale)) states = { ...states, [source_id]: event }
+    if (stale || (!replaced && status !== 'updated' && status !== 'configured')) {
       if (current && applies) show(current, states)
       return
     }
@@ -75,7 +79,8 @@ export function filePreview(
       current = { ...current, watch: null }
       show(current, states)
     }
-    if (!pending || status === 'configured') return load()
+    if (!pending || status === 'configured' || status === 'discarded') return load()
+    if (replaced) pending.changed = event
   }
 
   function close() {

@@ -41,9 +41,16 @@ export const Schedule = z.looseObject({
 })
 export type Schedule = z.infer<typeof Schedule>
 
+// Validate source IDs (including __proto__) under prefixed keys, then restore own properties.
+const sourceSymbols = z.preprocess(value => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  return Object.fromEntries(Object.entries(value).map(([id, symbols]) => [':' + id, symbols]))
+}, z.record(z.string(), z.array(z.string()))).transform(record =>
+  Object.fromEntries(Object.entries(record).map(([key, symbols]) => [key.slice(1), symbols])))
+
 export const PriceWatchSources = z.object({
   revision: z.string(),
-  sources: z.record(z.string(), z.array(z.string())),
+  sources: sourceSymbols.nonoptional(),
 })
 
 export const PriceWatch = z.object({

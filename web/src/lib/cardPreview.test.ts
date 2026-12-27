@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { filePreview } from './cardPreview.ts'
-import type { CardInstancePreview } from '../schemas/card_instance.ts'
+import { CardInstancePreview } from '../schemas/card_instance.ts'
+import { PriceWatchSources } from '../schemas/task.ts'
 
 const path = 'prices.card-instance.yaml'
 function snapshot(revision: string, price: number): CardInstancePreview {
@@ -27,6 +28,14 @@ function files(...responses: CardInstancePreview[]) {
   }, value => shown.push(value), cause => { throw cause })
   return { preview, shown }
 }
+
+test('Files and the Tasks picker retain and validate every source ID as data', () => {
+  const sources = { ['__proto__']: ['NVDA'], ':__proto__': ['AAPL'], constructor: ['MSFT'] }
+  const watch = { revision: 'one', sources }
+  assert.deepEqual(PriceWatchSources.parse(watch), watch)
+  assert.deepEqual(CardInstancePreview.parse({ ...snapshot('one', 123), watch }).watch, watch)
+  assert.throws(() => PriceWatchSources.parse({ ...watch, sources: { ['__proto__']: [42] } }))
+})
 
 test('Files keeps the latest streamed quote when the opening snapshot arrives late', async () => {
   const { preview, shown } = files(snapshot('one', 123))
@@ -113,6 +122,29 @@ test('A late recovery clears its own error without replacing fresher sibling dat
   assert.deepEqual(shown.at(-1), [151, 'Unavailable'])
   emit('right', 3, 149)
   assert.deepEqual(shown.at(-1), [151, ''])
+})
+
+for (const status of ['discarded', 'approval_required', 'error']) {
+  test(`Files drops the stale watch and reloads the replacement on ${status}`, async () => {
+    const replacement = { ...snapshot('two', 151), watch: null }
+    const { preview, shown } = files(snapshot('one', 123), replacement)
+    await preview.load()
+    const event = update(status === 'discarded' ? 'one' : 'two', 999, status)
+    const loading = preview.onEvent(event)
+    assert.equal(shown.at(-1)?.watch, null)
+    await loading
+    assert.deepEqual(shown.at(-1), replacement)
+  })
+}
+
+test('A replacement needing approval invalidates an opening snapshot before it is shown', async () => {
+  const replacement = { ...snapshot('two', 151), watch: null }
+  const { preview, shown } = files(snapshot('one', 123), replacement)
+  const opening = preview.load()
+  const event = update('two', 151, 'approval_required')
+  preview.onEvent({ ...event, data: { ...event.data, created_at: 2, approval_required: true } })
+  await opening
+  assert.deepEqual(shown, [replacement])
 })
 
 test('Leaving a Profile discards its pending preview and subsequent events', async () => {

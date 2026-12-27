@@ -2,9 +2,10 @@
   import { SvelteMap } from 'svelte/reactivity'
   import { api } from '../transport/api/index.ts'
   import { go } from '../router.ts'
-  import { pendingPriceWatch, previewExpanded, profileEpoch, type WatchSelection } from '../store.ts'
+  import { pendingPriceWatch, profileEpoch, resetPreviewView, type WatchSelection } from '../store.ts'
   import { CardSourceSocket } from '../transport/cardSourceSocket.ts'
   import { filePreview } from '../lib/cardPreview.ts'
+  import { cardSources } from '../lib/cardSources.ts'
   import type { CardSourceEvent } from '../schemas/card_source.ts'
   import { asComponent, asComponents } from '../lib/a2ui.ts'
   import { errText } from '../lib/errors.ts'
@@ -14,6 +15,7 @@
 
   let { path, revision }: { path: string; revision: string } = $props()
   let instance: CardInstancePreview | null = $state(null)
+  let openedSources = $state.raw<ReturnType<typeof cardSources>>()
   let onFileSource = $state<ReturnType<typeof filePreview>['onEvent']>()
   let error = $state('')
   let sourceStates: Record<string, CardSourceEvent> = $state({})
@@ -44,7 +46,7 @@
   }
 
   function startWatch(selected: WatchSelection) {
-    previewExpanded.set(false)
+    resetPreviewView()
     pendingPriceWatch.set(selected)
     go('/tasks/t/new')
   }
@@ -53,8 +55,9 @@
     const p = path
     void $profileEpoch
     void revision
-    instance = null; error = ''; sourceStates = {}
+    instance = null; openedSources = undefined; error = ''; sourceStates = {}
     const preview = filePreview(p, api.previewCardInstance, (result, states) => {
+      openedSources ??= cardSources(result.message.data)
       instance = result; sourceStates = states; error = ''
     }, cause => { error = errText(cause) })
     onFileSource = preview.onEvent
@@ -75,7 +78,7 @@
       <button class="open" {@attach inline ? registerInlineSource(id) : undefined} onclick={() => startWatch(selected)}>Watch price</button>
     {/if}
   {/snippet}
-  <A2UISurface {item} passive filePath={path} {onFileSource} {sourceAction} />
+  <A2UISurface {item} passive filePath={path} previewRevision={instance?.revision} {openedSources} {onFileSource} {sourceAction} />
   {#each unplaced as id}
     <div class="quote-source"><span class="muted">Quotes · {id}</span> {@render sourceAction(id, false)}</div>
   {/each}

@@ -11,6 +11,10 @@ export function cardSources(data: Record<string, unknown>): Record<string, CardS
   }))
 }
 
+export function sameSourceCode(before: CardSource | undefined, after: CardSource | undefined): boolean {
+  return !!before?.code && before.code === after?.code && JSON.stringify(before.files ?? {}) === JSON.stringify(after.files ?? {})
+}
+
 export function projectSourceEvent(item: Surface, wire: WireEvent, path = ''): boolean {
   if (!wire.type.endsWith('.CardSourceUpdated')) return false
   const event = CardSourceEvent.parse(wire.data)

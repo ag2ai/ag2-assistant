@@ -3,11 +3,24 @@
   import { api } from '../../transport/api/index.ts'
   import { profileEpoch } from '../../store.ts'
   import { errText } from '../../lib/errors.ts'
+  import { cardSources, sameSourceCode } from '../../lib/cardSources.ts'
   import type { CardSource, CardSourceEvent, SourceTarget } from '../../schemas/card_source.ts'
   import type { WireEvent } from '../../schemas/events.ts'
   import type { Secret } from '../../schemas/secret.ts'
 
-  let { source, refreshState, target, onEvent, children, showControls = true, refreshOnLoad = false }: { children?: Snippet; source: CardSource; refreshState?: CardSourceEvent; target: SourceTarget; onEvent: (event: WireEvent) => void; showControls?: boolean; refreshOnLoad?: boolean } = $props()
+  type Props = {
+    children?: Snippet
+    source: CardSource
+    refreshState?: CardSourceEvent
+    target: SourceTarget
+    onEvent: (event: WireEvent) => void
+    showControls?: boolean
+    refreshOnLoad?: boolean
+    previewRevision?: string
+    autoRefresh?: boolean
+  }
+  let { source, refreshState, target, onEvent, children, showControls = true, refreshOnLoad = false,
+    previewRevision, autoRefresh = true }: Props = $props()
   let element: HTMLDivElement
   let dialog: HTMLDialogElement
   let visible = $state(false)
@@ -19,8 +32,8 @@
   let selected: Record<string, string> = $state({})
   const needsApproval = $derived(!!source.code && !!refreshState?.approval_required)
   const controlsVisible = $derived(showControls || needsApproval || !!error || !!refreshState?.error)
-  const scheduleKey = $derived(JSON.stringify([target, source]))
-  const canPoll = $derived(!refreshState?.approval_required)
+  const scheduleKey = $derived(JSON.stringify([target, source, previewRevision]))
+  const canPoll = $derived(autoRefresh && !refreshState?.approval_required)
   let disposed = false
 
   async function refresh(trigger: 'manual' | 'shown' | 'interval' = 'manual') {
@@ -28,7 +41,19 @@
     const epoch = $profileEpoch
     busy = true; error = ''
     try {
-      const response = await api.refreshCardSource(target, trigger)
+      let revision = previewRevision
+      const request = target
+      if (!revision && request.path && source.code && trigger !== 'manual') {
+        // Screens and Chat references carry the displayed code but not the Files revision.
+        const displayed = source
+        const preview = await api.previewCardInstance(request.path)
+        if (disposed || epoch !== $profileEpoch) return
+        if (!sameSourceCode(displayed, cardSources(preview.message.data)[request.source_id])) {
+          throw new Error('Saved Card source changed. Reopen it to refresh.')
+        }
+        revision = preview.revision
+      }
+      const response = await api.refreshCardSource(request, trigger, revision)
       if (disposed || epoch !== $profileEpoch) return
       for (const event of response.events) onEvent(event)
     } catch (cause) { if (!disposed && epoch === $profileEpoch) error = errText(cause) }
@@ -77,7 +102,7 @@
       if (disposed || epoch !== $profileEpoch) return
       for (const event of response.events) onEvent(event)
       dialog.close()
-      if (approved) { busy = false; await refresh() }
+      if (approved && !previewRevision) { busy = false; await refresh() }
     } catch (cause) { error = errText(cause) }
     finally { busy = false }
   }
