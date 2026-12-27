@@ -514,7 +514,6 @@ async def test_compaction_timeout_is_explicit_and_not_retried_as_a_provider_time
     "checkpoint",
     [
         "not JSON",
-        checkpoint_json(needed_skills=["invented"]),
         RuntimeError("summarizer failed"),
     ],
 )
@@ -664,18 +663,97 @@ async def test_summarizer_call_limit_preserves_history():
     assert len(usage) == 1 and usage[0].kind == "compaction"
 
 
-async def test_summary_validation_rejects_invented_evidence():
-    data = json.loads(checkpoint_json())
-    data["completed"] = [{"description": "Published", "refs": ["invented-source"]}]
-    config = CheckpointTestConfig("unreachable", checkpoint=json.dumps(data))
-    stream = MemoryStream()
+async def test_unknown_evidence_is_dropped_and_the_chat_keeps_answering(caplog):
     original = ModelRequest.ensure_request(["old " + "x" * 20_000])
+    known = event_ref(original)
+    data = json.loads(checkpoint_json())
+    data["completed"] = [{"description": "Drafted", "refs": [known, "invented-too"]}]
+    data["unknown_outcomes"] = [{"description": "Send unconfirmed", "refs": ["invented"]}]
+    model = partial(CheckpointTestConfig, checkpoint=json.dumps(data))
+    stream = MemoryStream()
     await stream.history.replace([original])
     knowledge = build_compaction_config(max_tokens=3_000)
-    with pytest.raises(ValueError, match="unknown evidence"):
-        await compacting_agent(config, knowledge).ask("continue", stream=stream)
-    assert await load_checkpoint(knowledge.store, stream.id) is None
-    assert original in await stream.history.get_events()
+
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        first = await compacting_agent(model("first answer"), knowledge).ask(
+            "continue", stream=stream
+        )
+    second = await compacting_agent(model("second answer"), knowledge).ask(
+        "and now?", stream=stream
+    )
+
+    assert (first.body, second.body) == ("first answer", "second answer")
+    record = await load_checkpoint(knowledge.store, stream.id)
+    assert [item.refs for item in record.data.completed] == [[known]]
+    assert [(i.description, i.refs) for i in record.data.unknown_outcomes] == [
+        ("Send unconfirmed", [])
+    ]
+    dropped = [r.getMessage() for r in caplog.records if "unknown" in r.getMessage()]
+    assert dropped and all("references=2 skills=0 resources=0" in line for line in dropped)
+    assert "invented" not in caplog.text
+
+
+async def test_unknown_skills_and_resources_are_dropped():
+    data = json.loads(checkpoint_json(needed_skills=["invented"]))
+    data["resource_refs"] = ["invented/notes.md"]
+    config = CheckpointTestConfig("answer", checkpoint=json.dumps(data))
+    stream = MemoryStream()
+    await stream.history.replace([ModelRequest.ensure_request(["old " + "x" * 20_000])])
+    knowledge = build_compaction_config(max_tokens=3_000)
+
+    reply = await compacting_agent(config, knowledge).ask("continue", stream=stream)
+
+    assert reply.body == "answer"
+    record = await load_checkpoint(knowledge.store, stream.id)
+    assert record.data.needed_skills == []
+    assert record.data.resource_refs == []
+
+
+async def test_a_summary_without_its_checkpoint_record_keeps_its_evidence():
+    original = ModelRequest.ensure_request(["old " + "x" * 20_000])
+    data = json.loads(checkpoint_json())
+    data["completed"] = [{"description": "Drafted", "refs": [event_ref(original)]}]
+    model = partial(CheckpointTestConfig, checkpoint=json.dumps(data))
+    stream = MemoryStream()
+    await stream.history.replace([original])
+    first = build_compaction_config(max_tokens=3_000)
+    await compacting_agent(model("one"), first).ask("continue", stream=stream)
+    assert any(isinstance(e, CompactionSummary) for e in await stream.history.get_events())
+    await ConversationContext(stream).send(ModelRequest.ensure_request(["more " + "x" * 20_000]))
+
+    unrecorded = build_compaction_config(max_tokens=3_000)
+    reply = await compacting_agent(model("two"), unrecorded).ask("go on", stream=stream)
+
+    assert reply.body == "two"
+    record = await load_checkpoint(unrecorded.store, stream.id)
+    assert [item.refs for item in record.data.completed] == [[event_ref(original)]]
+
+
+async def test_a_summary_whose_checkpoint_was_retired_keeps_its_evidence(caplog):
+    original = ModelRequest.ensure_request(["old " + "x" * 20_000])
+    data = json.loads(checkpoint_json())
+    data["completed"] = [{"description": "Drafted", "refs": [event_ref(original)]}]
+    model = partial(CheckpointTestConfig, checkpoint=json.dumps(data))
+    knowledge = build_compaction_config(max_tokens=3_000)
+    stream = MemoryStream()
+    await stream.history.replace([original])
+    await compacting_agent(model("one"), knowledge).ask("continue", stream=stream)
+    history = list(await stream.history.get_events())
+    stale = MemoryStream(id=stream.id)
+    await stale.history.replace([ModelRequest.ensure_request(["other " + "x" * 20_000])])
+    await compacting_agent(CheckpointTestConfig("other"), knowledge).ask("go", stream=stale)
+    unmatched = await load_checkpoint(knowledge.store, stream.id)
+    await stream.history.replace([*history, ModelRequest.ensure_request(["more " + "x" * 20_000])])
+
+    with caplog.at_level("WARNING", logger="assistant.compaction"):
+        reply = await compacting_agent(model("two"), knowledge).ask("go on", stream=stream)
+
+    assert reply.body == "two"
+    root = checkpoint_root(stream.id)
+    assert await knowledge.store.exists(root + f"retired-{unmatched.revision}.json")
+    assert "Dropped unknown" not in caplog.text
+    record = await load_checkpoint(knowledge.store, stream.id)
+    assert [item.refs for item in record.data.completed] == [[event_ref(original)]]
 
 
 async def test_failed_source_write_does_not_activate_checkpoint(tmp_path):

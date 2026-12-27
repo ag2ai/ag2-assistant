@@ -60,7 +60,8 @@ protocol event once, with references to its contained calls/results. Source medi
 and current-request attachments use native AG2 inputs, counted in the same budget;
 their base64 and opaque encrypted provider reasoning are excluded from source text.
 Schema, size, Skill identifiers, resource references and
-evidence references are checked locally. Limits can be configured under memory
+evidence references are checked locally. Unknown Skills, resources and references
+are dropped from the checkpoint with a counted warning; the items citing them stay. Limits can be configured under memory
 in the profile's config.yaml:
 
 ~~~yaml
