@@ -37,11 +37,13 @@ export function filePreview(
     }
     if (pending !== request) return
     pending = undefined
-    if (request.update) {
-      if (!matches(result, request.update)) return load()
-      result.message.data = request.update.data
+    lastUpdate = Math.max(lastUpdate, result.snapshot_at)
+    const update = request.update
+    if (update && (update.created_at === undefined || update.created_at > result.snapshot_at)) {
+      if (!matches(result, update)) return load()
+      result.message.data = update.data
     }
-    if (current?.message.surface_id !== result.message.surface_id) states = {}
+    states = Object.fromEntries(Object.entries(states).filter(([, event]) => matches(result, event)))
     current = result
     show(current, states)
   }
@@ -58,9 +60,8 @@ export function filePreview(
         lastUpdate = event.created_at
       }
     }
-    if (current?.message.surface_id === event.surface_id) {
-      states = { ...states, [event.source_id]: event }
-    }
+    if (!pending && current && !matches(current, event) && event.status !== 'updated' && event.status !== 'configured') return
+    states = { ...states, [event.source_id]: event }
     // Updates contain all sibling values. Only the latest one needs to survive a late snapshot.
     if (pending && event.status === 'updated') pending.update = event
     if (event.status === 'configured' || (event.status === 'updated' && (!current || !matches(current, event)))) {
@@ -74,7 +75,7 @@ export function filePreview(
     if (current && event.status === 'updated') {
       current = { ...current, message: { ...current.message, data: event.data } }
     }
-    if (current) show(current, states)
+    if (current && matches(current, event)) show(current, states)
   }
 
   function close() {

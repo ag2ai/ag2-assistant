@@ -347,16 +347,18 @@
     if (!isNew && !cur) return    // nothing loaded yet, so nothing to PATCH
     saving = true
     error = ''
+    const epoch = $profileEpoch
+    const seq = _loadSeq
     try {
       if (newDraft) {
-        const epoch = $profileEpoch
         const created = await api.createTask($state.snapshot(newDraft))
+        if (epoch !== $profileEpoch) return
         if (created.price_watch) {
-          if (epoch !== $profileEpoch) return
           tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
         } else patchTaskInStore(created)
+        if (seq !== _loadSeq) return
         try { await saveFolders(created, []) } catch { /* task saved */ }
-        go('/t/' + created.id)
+        if (seq === _loadSeq && epoch === $profileEpoch) go('/t/' + created.id)
       } else if (cur) {
         // Edit: build a minimal PATCH of changed task fields, then reconcile folders.
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
@@ -368,8 +370,9 @@
         await saveFolders(updated, currentFolderState())
         editing = false
       }
-    } catch (e) { error = errText(e, 'save failed') }
-    finally { saving = false }
+    } catch (e) {
+      if (seq === _loadSeq && epoch === $profileEpoch) error = errText(e, 'save failed')
+    } finally { saving = false }
   }
 
   async function runNow() {

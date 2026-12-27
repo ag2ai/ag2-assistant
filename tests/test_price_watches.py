@@ -1538,12 +1538,18 @@ def test_watch_accepts_long_saved_instance_paths(paths, pid):
 
 
 @pytest.mark.parametrize(
-    "ref", ["#/properties/quotes", "#/properties/title/type", "#/properties/title/minLength"]
+    "ref",
+    [
+        "#/properties/quotes",
+        "#/properties/title/type",
+        "#/properties/title/minLength",
+        "#/properties/title/default",
+    ],
 )
 def test_unusable_quote_contract_does_not_hide_a_watchable_sibling(paths, pid, ref):
     fields = {
         **SOURCE["fields"],
-        "title": {"type": "string", "minLength": 1},
+        "title": {"type": "string", "minLength": 1, "default": {"type": "bogus"}},
         "quotes": {"$ref": ref},
     }
     valid = {
@@ -1712,6 +1718,7 @@ def test_streamed_quotes_identify_the_preview_revision_even_after_a_layout_edit(
                 current = client.get(preview, params=params).json()
                 assert event["data"]["quotes"] == [quote(price)]
                 assert event["revision"] == current["watch"]["revision"]
+                assert before["snapshot_at"] <= event["created_at"] <= current["snapshot_at"]
                 if price == 149:
                     assert current["watch"] == before["watch"]
                     doc = client.get(raw, params=params).json()
@@ -1736,7 +1743,11 @@ def test_sources_with_the_same_decoded_target_cannot_bind_or_refresh(paths, pid)
         raw = api(pid, "/files/raw")
         original = client.get(raw, params=params).content
         preview = client.get(api(pid, "/card-instances/preview"), params=params)
-        assert preview.status_code == 400 and "independent data targets" in preview.text
+        assert preview.is_success, preview.text
+        assert preview.json()["watch"] is None
+        data = preview.json()["message"]["data"]
+        assert "_sources" not in data
+        assert data["_cards"] == {"a~b": {"quotes": [quote(999)]}}
         tasks = api(pid, "/tasks")
         assert client.get(tasks + "/price-watch/sources", params=params).status_code == 422
         target = {**params, "source_id": "right"}
@@ -1816,6 +1827,7 @@ def test_check_from_saved_composite_changes_only_the_selected_file_source(paths,
             "source": "Yahoo Finance",
             "quotes": [quote(149)],
         }
+        assert after.pop("snapshot_at") >= before.pop("snapshot_at")
         assert after == before
         assert client.get(raw, params={"path": PATH}).content == original
         assert replay(client, pid) == chat

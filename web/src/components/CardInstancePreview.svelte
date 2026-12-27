@@ -1,7 +1,7 @@
 <script lang="ts">
   import { SvelteMap } from 'svelte/reactivity'
   import { api } from '../transport/api/index.ts'
-  import { closeAside, go } from '../router.ts'
+  import { go } from '../router.ts'
   import { pendingPriceWatch, profileEpoch, type WatchSelection } from '../store.ts'
   import { CardSourceSocket } from '../transport/cardSourceSocket.ts'
   import { filePreview } from '../lib/cardPreview.ts'
@@ -46,7 +46,6 @@
   function startWatch(selected: WatchSelection) {
     pendingPriceWatch.set(selected)
     go('/tasks/t/new')
-    closeAside()
   }
 
   $effect(() => {

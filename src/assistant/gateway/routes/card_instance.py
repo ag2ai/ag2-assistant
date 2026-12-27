@@ -1,6 +1,7 @@
 """Profile-scoped instance Save and validated Files previews."""
 
 import json
+import time
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -54,7 +55,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
 
     def saved_target(path: str, runtime: ProfileRuntime):
         try:
-            return runtime.require_gateway().card_sources.saved_target(path)
+            return runtime.require_gateway().card_sources.file_preview(path)
         except InstanceError as exc:
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
         except OSError as exc:
@@ -76,10 +77,13 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
             if isinstance(result, JSONResponse):
                 return result
             instance, revision = result
-            return CardInstancePreview(message=instance.message, revision=revision, watch=None)
+            return CardInstancePreview(
+                message=instance.message, revision=revision, snapshot_at=time.time(), watch=None
+            )
         return CardInstancePreview(
             message=selection.instance.message,
             revision=selection.revision,
+            snapshot_at=time.time(),
             watch=PriceWatchSources(revision=selection.revision, sources=selection.sources),
         )
 

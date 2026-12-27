@@ -128,8 +128,14 @@ class CardSources:
             envelope.message.data = copy.deepcopy(cached[1])
         return envelope
 
+    def file_preview(self, path: str):
+        envelope, revision = read_versioned_instance(
+            self.config().workspace_dir, path, preview=True
+        )
+        return self._with_overlay(path, envelope, revision), revision
+
     def file_instance(self, path: str):
-        return self.saved_target(path)[0]
+        return self.file_preview(path)[0]
 
     async def _target(
         self, *, path="", chat_id="", surface_id="", for_watch=False
@@ -327,7 +333,7 @@ class CardSources:
                 surface,
                 source_id=source_id,
                 path=target.get("path", ""),
-                revision=revision if target.get("path") and status == "updated" else "",
+                revision=revision if target.get("path") else "",
                 status=status,
                 error=error,
                 data=result_data,
@@ -383,6 +389,7 @@ class CardSources:
                     surface,
                     source_id=source_id,
                     path=target.get("path", ""),
+                    revision=revision if target.get("path") and not approved else "",
                     status="configured",
                     data=data,
                     code_version=code_version,

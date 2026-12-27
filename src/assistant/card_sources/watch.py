@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from jsonschema import Draft202012Validator, validators
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StrictFloat, StrictInt
-from referencing.exceptions import Unresolvable
 
 from assistant.card_sources.schema import CardSource, bind_arguments, sources_from
 from assistant.cards.bundled.marketboard import (
@@ -120,10 +119,15 @@ def _compatible_tickers(source: CardSource, symbols: list[str], title: str) -> l
         required.add("state")
 
     def compatible(tickers):
-        return any(
-            validator.is_valid(quote_result_shape(tickers, title, required=fields))
-            for fields in (None, required)
-        )
+        for fields in (None, required):
+            shape = quote_result_shape(tickers, title, required=fields)
+            try:
+                if validator.is_valid(shape):
+                    return True
+            except Exception as exc:
+                # Local references into annotation data can raise non-schema errors in jsonschema.
+                raise ValueError("Unusable quote contract") from exc
+        return False
 
     if compatible(symbols):
         return symbols
@@ -162,12 +166,8 @@ def watchable_sources(data: dict) -> dict[str, list[str]]:
             tickers = _exact_tickers(configured, saved.get("quotes", []))
             if not tickers:
                 continue
-        except ValueError:
-            continue
-        try:
             supported = _compatible_tickers(source, configured, args.get("title", ""))
-        except ValueError, Unresolvable, RecursionError, AttributeError, TypeError:
-            # Local references can be missing, recursive or resolve to a non-schema value.
+        except ValueError:
             continue
         compatible = [ticker for ticker in supported if ticker in tickers]
         if compatible:

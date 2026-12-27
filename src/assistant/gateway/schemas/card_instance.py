@@ -38,6 +38,7 @@ class CardInstanceResponse(BaseModel):
 class CardInstancePreview(BaseModel):
     message: CardInstanceMessage
     revision: str
+    snapshot_at: float
     watch: PriceWatchSources | None
 
 

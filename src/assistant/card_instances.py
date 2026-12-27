@@ -16,7 +16,7 @@ import yaml
 from pydantic import ValidationError
 
 from assistant.a2ui import CARD_VOCABULARY
-from assistant.card_sources.schema import sources_from
+from assistant.card_sources.schema import SOURCE_KEY, OverlappingTargets, sources_from
 from assistant.cards import CardError, validate_layout
 from assistant.events import A2UISurface, CardInstanceSaved
 from assistant.gateway.schemas.card_instance import CardInstanceMessage, CardInstanceResponse
@@ -62,13 +62,16 @@ def check_json(value) -> None:
             raise InstanceError("File too large", 413)
 
 
-def validate_message(raw: dict, instance_id: str) -> CardInstanceMessage:
+def validate_message(raw: dict, instance_id: str, *, preview: bool = False) -> CardInstanceMessage:
     """Normalize one expanded primitive tree, without a Card catalog lookup."""
     check_json(raw)
     try:
         sources_from(raw.get("data", {}))
     except (ValueError, AttributeError) as exc:
-        raise InstanceError(f"Invalid source metadata: {exc}") from exc
+        if not preview or not isinstance(exc, OverlappingTargets):
+            raise InstanceError(f"Invalid source metadata: {exc}") from exc
+        # Show the saved values without exposing ambiguous source controls.
+        raw["data"].pop(SOURCE_KEY)
     allowed = {
         "surface_id",
         "version",
@@ -110,7 +113,7 @@ def validate_message(raw: dict, instance_id: str) -> CardInstanceMessage:
         raise InstanceError(str(exc)) from exc
 
 
-def decode_instance(data: bytes) -> CardInstanceResponse:
+def decode_instance(data: bytes, *, preview: bool = False) -> CardInstanceResponse:
     """Safely decode and validate a bounded UTF-8 instance document."""
     if len(data) > _MAX_WRITE_BYTES:
         raise InstanceError("File too large", 413)
@@ -135,7 +138,9 @@ def decode_instance(data: bytes) -> CardInstanceResponse:
             raise InstanceError("Invalid request_hash")
         if envelope.message.surface_id != envelope.instance_id:
             raise InstanceError("Message identity does not match instance_id")
-        envelope.message = validate_message(envelope.message.model_dump(), envelope.instance_id)
+        envelope.message = validate_message(
+            envelope.message.model_dump(), envelope.instance_id, preview=preview
+        )
         return envelope
     except (UnicodeError, yaml.YAMLError, ValidationError, ValueError, RecursionError) as exc:
         if isinstance(exc, InstanceError):
@@ -199,7 +204,11 @@ def _read_at(directory: int, filename: str) -> tuple[bytes, os.stat_result]:
 
 
 def read_versioned_instance(
-    root: str | os.PathLike[str], rel: str, *, unlinked_from: Path | None = None
+    root: str | os.PathLike[str],
+    rel: str,
+    *,
+    unlinked_from: Path | None = None,
+    preview: bool = False,
 ) -> tuple[CardInstanceResponse, str]:
     """Read one revision, optionally walking every directory from the install root without links."""
     if unlinked_from is not None:
@@ -214,7 +223,7 @@ def read_versioned_instance(
     identity = f"{info.st_dev}:{info.st_ino}:{info.st_nlink}:{info.st_mtime_ns}:"
     revision = hashlib.sha256(identity.encode())
     revision.update(data)
-    return decode_instance(data), revision.hexdigest()
+    return decode_instance(data, preview=preview), revision.hexdigest()
 
 
 def read_instance(root: str | os.PathLike[str], rel: str) -> CardInstanceResponse:

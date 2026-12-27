@@ -6,7 +6,7 @@ import type { CardInstancePreview } from '../schemas/card_instance.ts'
 const path = 'prices.card-instance.yaml'
 function snapshot(revision: string, price: number): CardInstancePreview {
   return {
-    revision, watch: { revision, sources: { right: ['NVDA'] } },
+    revision, snapshot_at: 1, watch: { revision, sources: { right: ['NVDA'] } },
     message: { surface_id: 'pair', version: '1.0', catalog_id: 'cards', title: revision,
       intent: '', component: {}, data: { price } },
   }
@@ -71,6 +71,31 @@ test('A late Refresh response cannot undo a newer streamed update from another s
   preview.onEvent({ ...next, data: { ...next.data, source_id: 'left', created_at: 11 } })
   preview.onEvent(ack)
   assert.deepEqual(shown.at(-1), snapshot('one', 151))
+})
+
+test('A reconnect snapshot supersedes an older Refresh response missed by the socket', async () => {
+  const { preview, shown } = files(snapshot('one', 123), { ...snapshot('one', 151), snapshot_at: 11 })
+  await preview.load()
+  const old = update('one', 149)
+  await preview.load()
+  preview.onEvent({ ...old, data: { ...old.data, created_at: 10 } })
+  assert.equal(shown.at(-1)?.message.data.price, 151)
+})
+
+test('Files retains an early source error only for the affected revision', async () => {
+  const errors: string[] = []
+  let revision = 'one'
+  const preview = filePreview(path, async () => snapshot(revision, 123),
+    (_, states) => errors.push(states.right?.error ?? ''), cause => { throw cause })
+  const opening = preview.load()
+  const failed = update('one', 123, 'error')
+  failed.data.error = 'Unavailable'
+  preview.onEvent(failed)
+  await opening
+  assert.equal(errors.at(-1), 'Unavailable')
+  revision = 'two'
+  await preview.load()
+  assert.equal(errors.at(-1), '')
 })
 
 test('Leaving a Profile discards its pending preview and subsequent events', async () => {

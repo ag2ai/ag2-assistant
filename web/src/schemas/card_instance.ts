@@ -14,7 +14,7 @@ export const CardInstance = z.object({
 })
 export type CardInstance = z.infer<typeof CardInstance>
 export const CardInstancePreview = z.object({
-  message: CardInstanceMessage, revision: z.string(), watch: PriceWatchSources.nullable(),
+  message: CardInstanceMessage, revision: z.string(), snapshot_at: z.number(), watch: PriceWatchSources.nullable(),
 })
 export type CardInstancePreview = z.infer<typeof CardInstancePreview>
 export const CardInstanceSave = z.object({

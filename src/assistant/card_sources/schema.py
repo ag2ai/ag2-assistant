@@ -131,6 +131,10 @@ def bind_arguments(value: Any, parameters: dict) -> Any:
     return value
 
 
+class OverlappingTargets(ValueError):
+    """Two sources claim the same Card data."""
+
+
 def sources_from(data: dict) -> dict[str, CardSource]:
     """Strictly decode retained metadata without inferring an executable source."""
     raw = data.get(SOURCE_KEY, {})
@@ -141,5 +145,5 @@ def sources_from(data: dict) -> dict[str, CardSource]:
     sources = {name: CardSource.model_validate(item) for name, item in raw.items()}
     paths = [source.target_path for source in sources.values()]
     if len(paths) != len(set(paths)) or (() in paths and len(paths) > 1):
-        raise ValueError("Sources must own independent data targets")
+        raise OverlappingTargets("Sources must own independent data targets")
     return sources
