@@ -5,7 +5,7 @@ import { parse } from '../transport/validate.ts'
 
 type PendingPreview = { update?: CardSourceEvent; changed?: CardSourceEvent }
 
-// One Files preview per Profile, path and editor revision.
+// One Files preview per Profile and path, shared across editor revisions.
 export function filePreview(
   path: string,
   fetchPreview: (path: string) => Promise<CardInstancePreview>,

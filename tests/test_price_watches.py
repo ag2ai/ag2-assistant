@@ -1773,6 +1773,39 @@ def test_sources_with_the_same_decoded_target_cannot_bind_or_refresh(paths, pid)
         assert client.get(raw, params=params).content == original
 
 
+def test_chat_refresh_and_save_retain_conflicting_metadata_without_enabling_it(paths, pid):
+    sources = {
+        "left": {**SOURCE, "path": "/_cards/a~b"},
+        "prices": {**SOURCE, "path": "/_cards/prices"},
+        "right": {**SOURCE, "path": "/_cards/a~0b"},
+    }
+    surface = A2UISurface(
+        "legacy",
+        component={"id": "root", "component": "Text", "text": "Prices"},
+        data={"_sources": sources},
+    )
+    with watch_gateway(paths, [quote(149)]) as client:
+        send(client, pid)
+        replay(client, pid)
+        client.portal.call(gateway_of(client.app, pid).emit_event, "drafts", surface)
+        target = {"chat_id": "drafts", "surface_id": "legacy", "source_id": "prices"}
+        refresh = client.post(api(pid, "/card-sources/refresh"), json=target).json()
+        assert refresh["status"] == "updated"
+        updates = [e for e in replay(client, pid) if e["type"].endswith("CardSourceUpdated")]
+        message = snapshot_message(surface.to_dict())
+        message["data"] = updates[-1]["data"]["data"]
+        assert message["data"]["_sources"] == sources
+        saved = client.post(
+            api(pid, "/chats/drafts/card-instances/save"),
+            json={"surface_id": "legacy", "message": message, "path": PATH, "request_id": "copy"},
+        )
+        assert saved.is_success, saved.text
+        raw = client.get(api(pid, "/files/raw"), params={"path": PATH}).content
+        assert yaml.safe_load(raw)["message"]["data"]["_sources"] == sources
+        preview = client.get(api(pid, "/card-instances/preview"), params={"path": PATH}).json()
+        assert preview["watch"]["sources"] == {"prices": ["AAPL", "NVDA"]}
+
+
 def test_overlapping_sources_leave_an_independent_sibling_usable(paths, pid):
     with watch_gateway(paths, [quote(123)], [quote(149)]) as client:
         sibling = {**SOURCE, "path": "/_cards/prices"}

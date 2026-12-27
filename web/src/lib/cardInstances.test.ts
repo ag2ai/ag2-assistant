@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { captureInstance, instanceFilename } from './cardInstances.ts'
+import { cardSources } from './cardSources.ts'
 import { viewerKind } from './preview.ts'
 import { foldEvent } from '../project.ts'
 import type { ThreadItem } from '../schemas/events.ts'
@@ -25,6 +26,19 @@ test('Save captures the complete local model and expanded tree independently of 
   assert.deepEqual(copy.message.component, { id: 'root', component: 'Text', text: { path: '/note' }, _components: [{ id: 'root', component: 'Text', text: { path: '/note' } }] })
   assert.equal('draft' in copy.message, false)
   assert.equal(copy.request_id, 'request')
+})
+
+test('Chat hides ambiguous source controls but Save keeps their metadata', () => {
+  const source = { tool: 'get_quotes', fields: {} }
+  const data = { _sources: {
+    left: { ...source, path: '/_cards/a~b' },
+    right: { ...source, path: '/_cards/a~0b' },
+    prices: { ...source, path: '/_cards/prices' },
+  } }
+  assert.deepEqual(Object.keys(cardSources(data)), ['prices'])
+  const saved = captureInstance(item, data, 'copy.card-instance.yaml', 'request')
+  assert.deepEqual(saved.message.data, data)
+  assert.deepEqual(Object.keys(data._sources), ['left', 'right', 'prices'])
 })
 
 test('Only the dedicated instance suffix selects the Card preview', () => {

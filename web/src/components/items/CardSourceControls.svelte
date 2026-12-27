@@ -32,7 +32,7 @@
   let selected: Record<string, string> = $state({})
   const needsApproval = $derived(!!source.code && !!refreshState?.approval_required)
   const controlsVisible = $derived(showControls || needsApproval || !!error || !!refreshState?.error)
-  const scheduleKey = $derived(JSON.stringify([target, source, previewRevision]))
+  const scheduleKey = $derived(JSON.stringify([target, source]))
   const canPoll = $derived(autoRefresh && !refreshState?.approval_required)
   let disposed = false
 

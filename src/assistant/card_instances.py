@@ -67,9 +67,12 @@ def validate_message(raw: dict, instance_id: str, *, saved: bool = False) -> Car
     check_json(raw)
     try:
         data = raw.get("data", {})
-        sources = sources_from(data)
-        if not saved and len(sources) != len(data.get(SOURCE_KEY, {})):
-            raise ValueError("Sources must own independent data targets")
+        sources_from(data)
+        if not saved:
+            # Preserve the original Save contract for historical Chat snapshots.
+            paths = [source.get("path", "") for source in data.get(SOURCE_KEY, {}).values()]
+            if len(paths) != len(set(paths)) or ("" in paths and len(paths) > 1):
+                raise ValueError("Sources must own independent data targets")
     except (ValueError, AttributeError) as exc:
         raise InstanceError(f"Invalid source metadata: {exc}") from exc
     allowed = {

@@ -97,7 +97,8 @@ class CardSources:
         """Project current consent onto a live or retained source event."""
         projected = copy.copy(event)
         sources = sources_from(event.data)
-        projected.data = source_view(event.data, sources)
+        if event.path:
+            projected.data = source_view(event.data, sources)
         source = sources.get(event.source_id)
         projected.approval_required = self.requires_approval(source) if source else True
         return projected

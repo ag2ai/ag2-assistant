@@ -54,7 +54,6 @@
   $effect(() => {
     const p = path
     void $profileEpoch
-    void revision
     instance = null; openedSources = undefined; error = ''; sourceStates = {}
     const preview = filePreview(p, api.previewCardInstance, (result, states) => {
       openedSources ??= cardSources(result.message.data)
@@ -62,7 +61,11 @@
     }, cause => { error = errText(cause) })
     onFileSource = preview.onEvent
     const stream = new CardSourceSocket({ onReady: preview.load, onEvent: preview.onEvent }).connect()
-    void preview.load()
+    // Reload the snapshot without remounting source controls when the editor text arrives.
+    $effect(() => {
+      void revision
+      void preview.load()
+    })
     return () => { preview.close(); stream.close() }
   })
 </script>
@@ -80,7 +83,7 @@
   {/snippet}
   <A2UISurface {item} passive filePath={path} previewRevision={instance?.revision} {openedSources} {onFileSource} {sourceAction} />
   {#each unplaced as id}
-    <div class="quote-source"><span class="muted">Quotes · {id}</span> {@render sourceAction(id, false)}</div>
+    <div class="source-controls quote-source"><span class="muted">Quotes · {id}</span> {@render sourceAction(id, false)}</div>
   {/each}
 {:else}
   <p class="muted" role="status">Loading instance…</p>
