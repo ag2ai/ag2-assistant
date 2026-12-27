@@ -247,7 +247,8 @@
     if (!cur) return
     const row = $tasks.find((x) => x.id === cur.id)
     if (row && cur.price_watch && !inEdit && !checking && cur.id === $route.id &&
-      (row.unread !== cur.unread || row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
+      (row.updated_at !== cur.updated_at || row.unread !== cur.unread ||
+       row.last_run?.id !== cur.last_run?.id || row.last_run?.status !== cur.last_run?.status)) {
       void refreshWatch(cur.id)
     } else if (row && (row.name !== cur.name || row.paused !== cur.paused || row.next_run_at !== cur.next_run_at)) {
       task = { ...cur, name: row.name, paused: row.paused, next_run_at: row.next_run_at }

@@ -1,12 +1,13 @@
 """Standing task configuration and the durable outcome of each prompt or watch run."""
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from typing import Literal
 
 from assistant.card_sources.watch import BoundPriceWatch, PriceSample, PriceWatch
 from assistant.events import WatchTriggered
 from assistant.storage import now_iso
-from assistant.tasks.scheduling import parse_dt
+from assistant.tasks.scheduling import normalize_cron, parse_dt
 
 # What started a run: the scheduler's regular firing, an exhausted one-shot
 # slot, or an explicit "Run now" (UI button / agent tool).
@@ -46,8 +47,6 @@ def normalize_schedule(raw: dict | None) -> dict:
     Raises ``ValueError`` with a user/agent-correctable message on bad input —
     callers map it to HTTP 422 or a tool reply.
     """
-    from assistant.tasks.scheduling import normalize_cron, parse_dt
-
     if raw is None:
         return manual_schedule()
     kind = str(raw.get("kind") or "").strip().lower()
@@ -59,11 +58,15 @@ def normalize_schedule(raw: dict | None) -> dict:
         return manual_schedule()
     if kind == ScheduleKind.ONCE:
         at = str(raw.get("at") or "").strip()
-        if not at or parse_dt(at) is None:
+        try:
+            instant = datetime.fromisoformat(at)
+            if instant.tzinfo is None:
+                at = instant.astimezone().isoformat()
+        except ValueError as exc:
             raise ValueError(
                 "schedule.at must be an ISO 8601 datetime for kind='once', "
                 "e.g. 2026-08-01T09:00:00+03:00"
-            )
+            ) from exc
         return {"kind": ScheduleKind.ONCE, "at": at, "cron": None}
     cron = normalize_cron(str(raw.get("cron") or ""))
     if cron is None:
@@ -158,7 +161,8 @@ class Run:
     watch_event: WatchTriggered | None = None
     settlement_number: int = 0
     scheduled_for: str | None = None  # durable slot reservation for a scheduled Watch
-    routine_before: int | None = None  # consecutive disposable checks before this settlement
+    routine_before: int = 0  # consecutive disposable checks before this settlement
+    replaces_sample: bool = False  # the previous sample can be trimmed
     seen_at: str | None = None  # drives the unread highlight
     delivery_error: str | None = None  # why the outcome never reached its destination
 
@@ -227,7 +231,7 @@ class Run:
             number = prior.settlement_number
             if not number:
                 continue
-            if number <= last or number - 1 - (prior.routine_before or 0) != retained:
+            if number <= last or number - 1 - prior.routine_before != retained:
                 return
             last = number
             if not prior.routine_check:
@@ -248,8 +252,8 @@ class Run:
             previous = self.last_observation(history or [])
             rule, sample = result.rule, result.sample
             self.price_sample = sample
-            prefix = "Baseline: " if previous is None else ""
-            self.summary = f"{prefix}{rule.symbol}: {sample.price} {rule.currency}"
+            self.replaces_sample = previous is not None and previous.routine_check
+            self.summary = f"{rule.symbol}: {sample.price} {rule.currency}"
             self.watch_event = rule.crossing(
                 self.task_id, self.id, previous.price_sample if previous else None, sample
             )
@@ -269,8 +273,10 @@ class Run:
     def to_dict(self) -> dict:
         data = asdict(self)
         number = data.pop("settlement_number")
-        if self.routine_before is None:
+        if not self.routine_before:
             data.pop("routine_before")
+        if not self.replaces_sample:
+            data.pop("replaces_sample")
         if self.scheduled_for is None:
             data.pop("scheduled_for")
         data.pop("watch_event")
@@ -307,6 +313,8 @@ class Run:
             or parse_dt(data["scheduled_for"]) is None
         ):
             raise ValueError("Invalid scheduled check slot")
+        if type(data.get("replaces_sample", False)) is not bool:
+            raise ValueError("Invalid sample replacement flag")
         if "routine_before" in data:
             count = data["routine_before"]
             if type(count) is not int or not 0 <= count < number:

@@ -688,7 +688,6 @@ def test_unassignable_legacy_history_fails_closed_until_repaired(paths, pid):
     legacy = json.loads(asyncio.run(store.read(current)))
     legacy.pop("watch_event")
     legacy.pop("observation_number")
-    legacy.pop("routine_before")
     legacy["id"] = "run-legacy"
     original = json.dumps(legacy)
     asyncio.run(store.delete(current))

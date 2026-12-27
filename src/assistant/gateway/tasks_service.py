@@ -531,14 +531,17 @@ class TaskService:
         async with store.control_task(task_id) as current:
             if current is None:
                 return None
-            self._validate_patch(current, patch)
-            if current.price_watch and patch.get("paused"):
-                await store.cancel_scheduled_checks(task_id)
+            self._validate_and_normalize_patch(current, patch)
+            if current.price_watch:
+                if patch.get("paused"):
+                    await store.cancel_scheduled_checks(task_id)
+                elif "schedule" in patch and current.next_run_at:
+                    await store.cancel_scheduled_checks(task_id, slot=current.next_run_at)
             task = await store.update_task(task_id, **patch)
         await self.refresh_scheduled()
         return None if task is None else await self.get_task(task_id)
 
-    def _validate_patch(self, current: Task, patch: dict) -> None:
+    def _validate_and_normalize_patch(self, current: Task, patch: dict) -> None:
         schedule = patch.get("schedule", current.schedule)
         if current.price_watch and patch.keys() - {
             "name",
@@ -598,17 +601,18 @@ class TaskService:
         return True
 
     async def _run_history(self, task_id: str | None = None) -> list[Run]:
-        """Label the first observation of Watches recorded before history compaction."""
+        """Label only the first observation, never its replacement after trimming."""
         runs = await self._require_store().list_runs(task_id)
         first: dict[str, Run] = {}
         for run in runs:
-            if run.price_sample is None or run.routine_before is not None:
+            if run.price_sample is None:
                 continue
             run.summary = run.summary.removeprefix("Baseline: ")
             if run.observation_order < first.setdefault(run.task_id, run).observation_order:
                 first[run.task_id] = run
         for run in first.values():
-            run.summary = "Baseline: " + run.summary
+            if not run.replaces_sample:
+                run.summary = "Baseline: " + run.summary
         # Order settlements by commit. Unsequenced checks use their original start order.
         newest: dict[str, str] = {}
         for run in runs:

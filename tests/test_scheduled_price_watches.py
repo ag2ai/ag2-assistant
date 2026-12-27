@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 
 import pytest
 from ag2.knowledge import SqliteKnowledgeStore
@@ -108,8 +109,19 @@ def test_inflight_schedule_cannot_consume_the_next_crossing(paths, pid, action):
         assert peer.get(url).json()["task"]["unread"] == 1
 
 
-@pytest.mark.parametrize("failure", ["/runs/%", "/tasks/%"])
-def test_failed_launch_leaves_one_off_armed_across_restart(paths, pid, failure):
+def test_timezone_less_once_is_reported_as_a_gateway_local_instant(paths, pid):
+    with watch_gateway(paths) as client:
+        time = "2099-01-03T09:00:00"
+        task = create_watch(client, pid, {"kind": "once", "at": time})
+        instant = datetime.fromisoformat(time).astimezone()
+        assert datetime.fromisoformat(task["next_run_at"]) == instant
+        assert datetime.fromisoformat(task["schedule"]["at"]) == instant
+
+
+@pytest.mark.parametrize(
+    "failure,replace", [("/runs/%", False), ("/tasks/%", False), ("/tasks/%", True)]
+)
+def test_failed_launch_leaves_one_off_armed_until_replaced(paths, pid, failure, replace):
     with (
         watch_gateway(paths) as client,
         closing(sqlite3.connect(paths.profile_dir(pid) / "tasks.db")) as writer,
@@ -123,8 +135,16 @@ def test_failed_launch_leaves_one_off_armed_across_restart(paths, pid, failure):
         with pytest.raises(sqlite3.Error, match="temporary failure"):
             tick(client, pid, ONCE["at"])
         writer.execute("DROP TRIGGER unavailable")
-        assert client.get(api(pid, f"/tasks/{tid}")).json()["task"]["next_run_at"] == ONCE["at"]
+        url = api(pid, f"/tasks/{tid}")
+        assert client.get(url).json()["task"]["next_run_at"] == ONCE["at"]
+        if replace:
+            assert client.patch(url, json={"schedule": {"kind": "manual"}}).is_success
     with watch_gateway(paths, [quote(149)]) as client:
+        if replace:
+            assert tick(client, pid, ONCE["at"]) == []
+            previous = client.get(url).json()["task"]["last_run"]
+            assert wait_for_run(client, pid, previous)["status"] == "cancelled"
+            return
         assert tick(client, pid, ONCE["at"]) == [tid]
         task = client.get(api(pid, f"/tasks/{tid}")).json()["task"]
         assert wait_for_run(client, pid, task["last_run"])["summary"] == "Baseline: NVDA: 149 USD"

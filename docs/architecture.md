@@ -227,8 +227,8 @@ A pending crossing resumes delivery instead of fetching another quote.
 After saving an outcome the store trims superseded automatic checks, retaining
 manual Runs, alerts and the last valid sample. `routine_before` counts consecutive
 non-alert automatic checks before each settlement. Only those checks may leave
-gaps in the sequence. New Runs record their baseline label at settlement; older
-manual histories still derive it from their first sample.
+gaps in the sequence. A sample that replaces a routine check records that fact
+so trimming the first sample never promotes a later one to the initial baseline.
 
 A false-to-true crossing saves the sample and non-conversational `WatchTriggered`
 together in the Run. This is the outbox: the Run stays `running` until its event

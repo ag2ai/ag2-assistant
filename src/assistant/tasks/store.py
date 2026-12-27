@@ -413,9 +413,11 @@ class TaskStore:
         else:
             yield task
 
-    async def cancel_scheduled_checks(self, task_id: str) -> None:
-        """Discard queued and in-flight automatic checks before releasing the pause lock."""
+    async def cancel_scheduled_checks(self, task_id: str, *, slot: str | None = None) -> None:
+        """Discard a replaced slot reservation, or all automatic checks on pause."""
         for run in await self.list_runs(task_id):
+            if slot is not None and run.scheduled_for != slot:
+                continue
             if run.trigger != "manual" and run.accepts_watch_result:
                 await self._settle_watch(run, "cancelled")
 
