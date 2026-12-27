@@ -98,6 +98,23 @@ test('Files retains an early source error only for the affected revision', async
   assert.equal(errors.at(-1), '')
 })
 
+test('A late recovery clears its own error without replacing fresher sibling data', async () => {
+  const shown: [unknown, string][] = []
+  const preview = filePreview(path, async () => snapshot('one', 123),
+    (value, states) => shown.push([value.message.data.price, states.right?.error ?? '']),
+    cause => { throw cause })
+  await preview.load()
+  const emit = (source_id: string, created_at: number, price: number, error = '') => {
+    const event = update('one', price, error ? 'error' : 'updated')
+    preview.onEvent({ ...event, data: { ...event.data, source_id, created_at, error } })
+  }
+  emit('right', 2, 123, 'Unavailable')
+  emit('left', 4, 151)
+  assert.deepEqual(shown.at(-1), [151, 'Unavailable'])
+  emit('right', 3, 149)
+  assert.deepEqual(shown.at(-1), [151, ''])
+})
+
 test('Leaving a Profile discards its pending preview and subsequent events', async () => {
   const { preview, shown } = files(snapshot('one', 123))
   const loaded = preview.load()

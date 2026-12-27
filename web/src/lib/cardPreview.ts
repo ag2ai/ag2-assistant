@@ -1,6 +1,7 @@
 import type { CardInstancePreview } from '../schemas/card_instance.ts'
 import { CardSourceEvent } from '../schemas/card_source.ts'
 import type { WireEvent } from '../schemas/events.ts'
+import { parse } from '../transport/validate.ts'
 
 type PendingPreview = { update?: CardSourceEvent }
 
@@ -50,32 +51,31 @@ export function filePreview(
 
   function onEvent(wire: WireEvent) {
     if (closed || !wire.type.endsWith('.CardSourceUpdated')) return
-    const event = CardSourceEvent.parse(wire.data)
+    const event = parse(CardSourceEvent, wire.data, 'CardSourceUpdated')
     if (event.path !== path) return
-    // Refresh acknowledgements and the socket carry the same timestamped events.
-    if (event.created_at !== undefined) {
-      if (event.created_at <= (states[event.source_id]?.created_at ?? 0)) return
-      if (event.status === 'updated' || event.status === 'configured') {
-        if (event.created_at < lastUpdate) return
-        lastUpdate = event.created_at
-      }
-    }
-    if (!pending && current && !matches(current, event) && event.status !== 'updated' && event.status !== 'configured') return
-    states = { ...states, [event.source_id]: event }
-    // Updates contain all sibling values. Only the latest one needs to survive a late snapshot.
-    if (pending && event.status === 'updated') pending.update = event
-    if (event.status === 'configured' || (event.status === 'updated' && (!current || !matches(current, event)))) {
-      if (current?.watch) {
-        current = { ...current, watch: null }
-        show(current, states)
-      }
-      if (!pending || event.status === 'configured') return load()
+    const { created_at, source_id, status } = event
+    const applies = current && matches(current, event)
+    // Status belongs to one source; each data snapshot covers the whole message.
+    if (created_at !== undefined && created_at <= (states[source_id]?.created_at ?? 0)) return
+    if (applies || pending) states = { ...states, [source_id]: event }
+    if ((status !== 'updated' && status !== 'configured') || (created_at !== undefined && created_at < lastUpdate)) {
+      if (current && applies) show(current, states)
       return
     }
-    if (current && event.status === 'updated') {
-      current = { ...current, message: { ...current.message, data: event.data } }
+    lastUpdate = created_at ?? lastUpdate
+    if (status === 'updated') {
+      if (pending) pending.update = event
+      if (current && applies) {
+        current = { ...current, message: { ...current.message, data: event.data } }
+        show(current, states)
+        return
+      }
     }
-    if (current && matches(current, event)) show(current, states)
+    if (current?.watch) {
+      current = { ...current, watch: null }
+      show(current, states)
+    }
+    if (!pending || status === 'configured') return load()
   }
 
   function close() {

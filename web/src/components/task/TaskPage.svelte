@@ -1,7 +1,7 @@
 <script lang="ts">
   // Inline Task editor (ADR 0014). Save creates a new task or patches the current one.
   // Only prompt runs open as chat threads; price checks stay in History.
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import { api } from '../../transport/api/index.ts'
   import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
@@ -11,7 +11,7 @@
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
   import { TYPE_LABEL } from '../../lib/providerLabels.ts'
   import { folderGrantDiff, scheduleValue, taskEditPatch } from '../../lib/taskEdit.ts'
-  import type { FolderGrantIntent, FolderGrantState, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
+  import type { FolderGrantIntent, FolderGrantState, GrantOp, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
   import { errText } from '../../lib/errors.ts'
   import { ApiError } from '../../transport/http.ts'
   import { FolderConflict, type Folder, type FsRoots, type GrantMode, type RunStatus, type Task, type TaskWithRuns } from '../../schemas/index.ts'
@@ -167,6 +167,7 @@
   // resolve after B's has started. Each call claims the next token and checks
   // it's still current before committing ANY state.
   let _loadSeq = 0
+  onDestroy(() => { _loadSeq++ })
   async function load(id: string | null, selection: WatchSelection | null = null) {
     const seq = ++_loadSeq
     error = ''
@@ -310,10 +311,7 @@
   // Apply the ordered op list from folderGrantDiff against `taskId`, resolving
   // freshly-created folders by path. 409 on create means the path is already a Folder —
   // fall back to the existing snapshot. Mirrors TaskFolders / the old modal's grant glue.
-  async function saveFolders(saved: Task, previous: FolderGrantState[]) {
-    if (saved.price_watch) return
-    const taskId = saved.id
-    const ops = folderGrantDiff(previous, $state.snapshot(efolders))
+  async function saveFolders(taskId: string, profileId: string, ops: GrantOp[]) {
     const byPath: Record<string, string> = {}
     for (const op of ops) {
       if (op.kind === 'create-folder') {
@@ -333,10 +331,10 @@
         if (folder) { byPath[op.path] = folder.id; applyFolders(snap) }
       } else if (op.kind === 'set-grant') {
         const id = op.id ?? byPath[op.path]
-        if (id) applyFolders(await api.setGrant(id, pid, op.mode, '', taskId))
+        if (id) applyFolders(await api.setGrant(id, profileId, op.mode, '', taskId))
       } else if (op.kind === 'revoke') {
         const id = op.id ?? byPath[op.path]
-        if (id) applyFolders(await api.revokeGrant(id, pid, '', taskId))
+        if (id) applyFolders(await api.revokeGrant(id, profileId, '', taskId))
       }
     }
   }
@@ -349,6 +347,8 @@
     error = ''
     const epoch = $profileEpoch
     const seq = _loadSeq
+    const profileId = pid
+    const grants = watching ? [] : folderGrantDiff(isNew ? [] : currentFolderState(), $state.snapshot(efolders))
     try {
       if (newDraft) {
         const created = await api.createTask($state.snapshot(newDraft))
@@ -356,19 +356,17 @@
         if (created.price_watch) {
           tasks.update(list => [created, ...list.filter(t => t.id !== created.id)])
         } else patchTaskInStore(created)
-        if (seq !== _loadSeq) return
-        try { await saveFolders(created, []) } catch { /* task saved */ }
+        try { await saveFolders(created.id, profileId, grants) } catch { /* task saved */ }
         if (seq === _loadSeq && epoch === $profileEpoch) go('/t/' + created.id)
       } else if (cur) {
         // Edit: build a minimal PATCH of changed task fields, then reconcile folders.
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
         const updated = Object.keys(patch).length ? await api.updateTask(cur.id, patch) : cur
-        task = updated
+        if (epoch !== $profileEpoch) return
+        if (seq === _loadSeq) task = updated
         patchTaskInStore(updated)
-        // Task is saved; apply the folder diff. A folder failure surfaces without
-        // corrupting the saved task (we stay in edit mode with the error shown).
-        await saveFolders(updated, currentFolderState())
-        editing = false
+        await saveFolders(updated.id, profileId, grants)
+        if (seq === _loadSeq && epoch === $profileEpoch) editing = false
       }
     } catch (e) {
       if (seq === _loadSeq && epoch === $profileEpoch) error = errText(e, 'save failed')
