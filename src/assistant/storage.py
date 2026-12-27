@@ -21,6 +21,22 @@ class CommittedSqliteStore(SqliteKnowledgeStore):
         with self._ensure_connected():
             super()._sync_write(normalized, payload, version)
 
+    async def write_many(self, documents: dict[str, str]) -> None:
+        """Commit a set of absolute document paths in one SQLite transaction."""
+
+        def commit() -> None:
+            with self._ensure_connected() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO entries (path, content, version) VALUES (?, ?, ?)",
+                    (
+                        (path, text.encode(), self._next_version())
+                        for path, text in documents.items()
+                    ),
+                )
+
+        async with self._lock:
+            await self._run(commit)
+
 
 class SerialStore:
     """Serialises all ops on an inner KnowledgeStore with one in-process lock.
@@ -35,6 +51,12 @@ class SerialStore:
     async def write(self, path: str, content: str) -> None:
         async with self._lock:
             return await self._inner.write(path, content)
+
+    async def write_many(self, documents: dict[str, str]) -> None:
+        async with self._lock:
+            if not isinstance(self._inner, CommittedSqliteStore):
+                raise TypeError("Atomic writes require a transactional store")
+            await self._inner.write_many(documents)
 
     async def read(self, path: str) -> str | None:
         async with self._lock:

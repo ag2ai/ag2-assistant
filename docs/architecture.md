@@ -220,8 +220,10 @@ unindexed Watches fail closed until it is repaired and adoption resumes on
 restart. Checks enumerate keys but only decode that Watch’s Run documents.
 
 The scheduler reserves a Watch Run with `scheduled_for` before advancing the
-slot. A retry of that slot reuses the reservation. After restart only the
-scheduler owner resumes unfinished checks whose slots were already consumed.
+slot. A retry of that slot reuses the reservation. Stopping a still-armed
+reservation consumes its slot. Stop, pause and schedule replacement commit
+any cancelled Runs and the Task update in one SQLite transaction. After restart
+only the scheduler owner resumes unfinished checks whose slots were already consumed.
 A pending crossing resumes delivery instead of fetching another quote.
 
 After saving an outcome the store trims superseded automatic checks, retaining

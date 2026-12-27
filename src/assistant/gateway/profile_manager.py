@@ -20,6 +20,7 @@ import contextlib
 import shutil
 import socket
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from functools import partial
 
 from ag2.plugin import Plugin
@@ -110,6 +111,12 @@ def resolve_active_profile(
         raise ArchivedProfile(meta.id)
     factory = config_factory(meta.id, paths, env)
     return meta.id, factory(), factory
+
+
+@dataclass(frozen=True)
+class CardSourceProviders:
+    tools: dict[str, Callable] | None = None
+    executor: Callable | None = None
 
 
 class ProfileRuntime:
@@ -250,12 +257,7 @@ class ProfileRuntime:
             text, chat_id=chat_id, asker=chat_asker(self, chat_id)
         )
 
-    async def start(
-        self,
-        *,
-        card_source_tools: dict[str, Callable] | None = None,
-        card_source_executor: Callable | None = None,
-    ) -> None:
+    async def start(self, *, providers: CardSourceProviders = CardSourceProviders()) -> None:
         """Build the derived config, construct + start gateway and task service the same
         way the base wiring does. Channels are not started here — they are install-level
         and owned by the ProfileManager (ADR 0022).
@@ -284,9 +286,9 @@ class ProfileRuntime:
             local_timed_tasks=self._local_timed_tasks,
         )
         sources = self.gateway.card_sources
-        if card_source_tools is not None:
-            sources.tools = {k: v for k, v in card_source_tools.items() if k in sources.tools}
-        sources.executor = card_source_executor
+        if providers.tools is not None:
+            sources.tools = {k: v for k, v in providers.tools.items() if k in sources.tools}
+        sources.executor = providers.executor
         await self.gateway.start()
         self.gateway.set_mirror(self._mirror)  # completed turns -> the Attached Peer
         self.gateway.set_question_mirror(self._questions)  # questions -> the same Peer
@@ -348,8 +350,7 @@ class ProfileManager:
         if config is None:
             config = resolve_config(env or {}, paths) if paths is not None else load_config()
         self.config = config
-        self.card_source_tools: dict[str, Callable] | None = None
-        self.card_source_executor: Callable | None = None
+        self.card_source_providers = CardSourceProviders()
         self._local_timed_tasks = local_timed_tasks
         self.paths = paths if paths is not None else config.paths
         # The environment a runtime's config is re-resolved against on reload. The entry
@@ -509,9 +510,7 @@ class ProfileManager:
             voice_factory=self._voice_factory,
             local_timed_tasks=self._local_timed_tasks,
         )
-        await runtime.start(
-            card_source_tools=self.card_source_tools, card_source_executor=self.card_source_executor
-        )
+        await runtime.start(providers=self.card_source_providers)
         self.boot_errors.pop(meta.id, None)
         self._runtimes[meta.id] = runtime
         return runtime

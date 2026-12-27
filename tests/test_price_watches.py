@@ -51,11 +51,6 @@ from tests.support.fakes import ScriptedModels
 from tests.support.http import client as http_client
 
 
-@pytest.fixture
-def pid(paths):
-    return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
-
-
 def test_mixed_currency_board_needs_no_shared_currency_for_a_watch(paths, pid):
     source = {
         **SOURCE,

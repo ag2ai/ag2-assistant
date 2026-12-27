@@ -118,6 +118,7 @@ from assistant.coding.model_catalog import ModelCatalog
 from assistant.connections import ConnectionStore
 from assistant.gateway.profile_manager import (
     ArchivedProfile,
+    CardSourceProviders,
     ProfileManager,
     ProfileRuntime,
     UnknownProfile,
@@ -262,8 +263,7 @@ def create_app(
     (omitted: ag2's own, going to the live registry).
     """
     manager = profiles
-    manager.card_source_tools = card_source_tools
-    manager.card_source_executor = card_source_executor
+    manager.card_source_providers = CardSourceProviders(card_source_tools, card_source_executor)
     # Install-level stores, all hanging off the manager's layout. Built once here;
     # each one re-reads its file per call, so a write is visible to the next request.
     paths = manager.paths

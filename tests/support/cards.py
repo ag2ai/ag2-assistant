@@ -6,8 +6,10 @@ plugin is built from, so what a test reads is what a turn would be handed.
 
 import asyncio
 import json
+import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -160,9 +162,21 @@ def task_service(client, pid):
 
 
 def tick(client, pid, slot):
-    scheduler = task_service(client, pid)._scheduler
-    assert scheduler is not None
-    return client.portal.call(scheduler.tick, datetime.fromisoformat(slot))
+    return client.portal.call(task_service(client, pid).tick, datetime.fromisoformat(slot))
+
+
+@contextmanager
+def block_watch_writes(paths, pid, pattern="/tasks/%"):
+    """Reject matching writes without rolling back earlier statements in the transaction."""
+    with closing(sqlite3.connect(paths.profile_dir(pid) / "tasks.db")) as writer:
+        writer.execute(f"""
+            CREATE TRIGGER unavailable BEFORE INSERT ON entries WHEN NEW.path LIKE '{pattern}'
+            BEGIN SELECT RAISE(ABORT, 'temporary failure'); END
+        """)
+        try:
+            yield
+        finally:
+            writer.execute("DROP TRIGGER unavailable")
 
 
 def scheduled_check(client, pid, tid):

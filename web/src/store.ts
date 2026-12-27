@@ -1,4 +1,4 @@
-import { derived, writable, type Readable, type Writable } from 'svelte/store'
+import { derived, get, writable, type Readable, type Writable } from 'svelte/store'
 import { DEFAULT_RAIL_WIDTH, DEFAULT_DRAWER_WIDTH } from './lib/railWidth.ts'
 import { NO_CHAT_MODEL, type ChatModelState } from './lib/chatModel.ts'
 import type { A2UIKnown } from './lib/a2ui.ts'
@@ -69,6 +69,13 @@ export const chatModel: Writable<ChatModelState> = writable(NO_CHAT_MODEL)
 export const chats: Writable<ChatRow[]> = writable([])
 export const screenRows: Writable<ScreenRow[]> = writable([])
 export const tasks: Writable<Task[]> = writable([])
+
+export function patchTaskInStore(task: Task, epoch = get(profileEpoch)): boolean {
+  if (epoch !== get(profileEpoch)) return false
+  tasks.update(list => list.map(row => row.id === task.id ? task : row))
+  return true
+}
+
 // False until the active profile's first chats/tasks poll lands. The drawer shows a
 // loader instead of its empty state; a Card link waits rather than reading `[]` as gone.
 export const listsLoaded: Writable<boolean> = writable(false)

@@ -316,7 +316,7 @@ def build_system_tools(
         context: Context,
     ) -> str:
         """Start a run of the task immediately (its schedule is unchanged)."""
-        run = await tasks.start_run(task_id, trigger="manual")
+        run = await tasks.start_run(task_id)
         if run is None:
             return "Task not found."
         await _emit_task_card(context, task_id, "", "task")

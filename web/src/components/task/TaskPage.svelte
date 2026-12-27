@@ -5,7 +5,7 @@
   import { api } from '../../transport/api/index.ts'
   import type { TaskDraft, WatchDraft } from '../../transport/api/tasks.ts'
   import { go, goTab, route, openOverlay } from '../../router.ts'
-  import { profiles, profileEpoch, tasks, pendingTaskEdit, pendingPriceWatch, type WatchSelection, SETTINGS_PAGE } from '../../store.ts'
+  import { profiles, profileEpoch, tasks, patchTaskInStore, pendingTaskEdit, pendingPriceWatch, type WatchSelection, SETTINGS_PAGE } from '../../store.ts'
   import { getActiveProfileId } from '../../lib/profile.ts'
   import { foldersStore, loadFolders, applyFolders } from '../../lib/folders.ts'
   import { llmConfigs, loadLlmConfigs, isUsable } from '../../lib/llm.ts'
@@ -14,7 +14,7 @@
   import type { FolderGrantIntent, FolderGrantState, GrantOp, ScheduleValue, TaskFolderMode } from '../../lib/taskEdit.ts'
   import { errText } from '../../lib/errors.ts'
   import { ApiError } from '../../transport/http.ts'
-  import { FolderConflict, type Folder, type FsRoots, type GrantMode, type RunStatus, type Task, type TaskWithRuns } from '../../schemas/index.ts'
+  import { FolderConflict, type Folder, type FsRoots, type GrantMode, type RunStatus, type TaskWithRuns } from '../../schemas/index.ts'
   import Icon from '../Icon.svelte'
   import BrandMark from '../BrandMark.svelte'
   import { MARK_SIZE } from '../ModelSwitcherView.svelte'
@@ -366,7 +366,7 @@
         const patch = taskEditPatch(cur, { name: ename, description: edesc, prompt: eprompt, model: emodel, schedule: $state.snapshot(eschedule), recall_depth: erecall })
         const updated = Object.keys(patch).length ? await api.updateTask(cur.id, patch) : cur
         if (isCurrent()) task = updated
-        if (epoch === $profileEpoch) patchTaskInStore(updated)
+        patchTaskInStore(updated, epoch)
         await saveFolders(updated.id, profileId, grants)
         if (isCurrent()) editing = false
       }
@@ -390,12 +390,6 @@
     catch (e) { error = errText(e, 'run failed') } finally { running = false }
   }
 
-  // Patch the shared task-list store so the drawer's paused glyph (and any other
-  // $tasks reader) reflects the toggle immediately. The server copy is authoritative.
-  function patchTaskInStore(t: Task) {
-    tasks.update((list) => list.map((x) => (x.id === t.id ? t : x)))
-  }
-
   async function togglePause() {
     const cur = task
     if (!cur || pausing) return
@@ -403,10 +397,8 @@
     const epoch = $profileEpoch
     try {
       const updated = await api.updateTask(cur.id, { paused: !cur.paused })
-      if (epoch !== $profileEpoch) return
-      if ($route.id === cur.id && !inEdit) task = updated
-      patchTaskInStore(updated)
-    } catch (e) { if ($route.id === cur.id) error = errText(e, 'pause failed') }
+      if (patchTaskInStore(updated, epoch) && $route.id === cur.id && !inEdit) task = updated
+    } catch (e) { if (epoch === $profileEpoch && $route.id === cur.id) error = errText(e, 'pause failed') }
     finally { pausing = false }
   }
 

@@ -7,7 +7,7 @@ from typing import Literal
 from assistant.card_sources.watch import BoundPriceWatch, PriceSample, PriceWatch
 from assistant.events import WatchTriggered
 from assistant.storage import now_iso
-from assistant.tasks.scheduling import normalize_cron, parse_dt
+from assistant.tasks.scheduling import compute_next_run, normalize_cron, parse_dt, schedule_instant
 
 # What started a run: the scheduler's regular firing, an exhausted one-shot
 # slot, or an explicit "Run now" (UI button / agent tool).
@@ -41,12 +41,8 @@ def manual_schedule() -> dict:
     return {"kind": ScheduleKind.MANUAL, "at": None, "cron": None}
 
 
-def normalize_schedule(raw: dict | None) -> dict:
-    """Canonical ``{kind, at, cron}`` for a schedule union.
-
-    Raises ``ValueError`` with a user/agent-correctable message on bad input —
-    callers map it to HTTP 422 or a tool reply.
-    """
+def normalize_schedule(raw: dict | None, *, pin_once: bool = False) -> dict:
+    """Validate the schedule. Watches pin one-offs; prompt Tasks keep the authored time."""
     if raw is None:
         return manual_schedule()
     kind = str(raw.get("kind") or "").strip().lower()
@@ -58,16 +54,13 @@ def normalize_schedule(raw: dict | None) -> dict:
         return manual_schedule()
     if kind == ScheduleKind.ONCE:
         at = str(raw.get("at") or "").strip()
-        try:
-            instant = datetime.fromisoformat(at)
-            if instant.tzinfo is None:
-                at = instant.astimezone().isoformat()
-        except ValueError as exc:
+        instant = schedule_instant(at)
+        if instant is None:
             raise ValueError(
                 "schedule.at must be an ISO 8601 datetime for kind='once', "
                 "e.g. 2026-08-01T09:00:00+03:00"
-            ) from exc
-        return {"kind": ScheduleKind.ONCE, "at": at, "cron": None}
+            )
+        return {"kind": ScheduleKind.ONCE, "at": instant if pin_once else at, "cron": None}
     cron = normalize_cron(str(raw.get("cron") or ""))
     if cron is None:
         raise ValueError(
@@ -107,6 +100,14 @@ class Task:
     next_run_at: str | None = None  # ISO; derived from schedule (None: manual/paused)
     created_at: str = ""
     updated_at: str = ""
+
+    def after_fire(self) -> dict:
+        """Consume a one-off or re-arm beyond both the slot and any missed occurrences."""
+        if self.schedule["kind"] == ScheduleKind.ONCE:
+            return {"schedule": manual_schedule(), "next_run_at": None}
+        now = datetime.now().astimezone()
+        base = max(now, parse_dt(self.next_run_at) or now)
+        return {"next_run_at": compute_next_run(self.schedule, base, after_fire=True)}
 
     def watch_rule(self) -> dict | None:
         return self.price_watch.rule.model_dump() if self.price_watch else None
@@ -223,6 +224,17 @@ class Run:
     @property
     def routine_check(self) -> bool:
         return self.trigger in {"once", "schedule"} and self.watch_event is None
+
+    def superseded_by(self, latest: "Run", last_valid: "Run | None") -> bool:
+        """Trim only settled routine checks outside the retained comparison history."""
+        if not latest.settlement_number and (self.settlement_number or self.price_sample):
+            return False
+        return (
+            self.id != latest.id
+            and self is not last_valid
+            and self.routine_check
+            and self.status in RunStatus.TERMINAL
+        )
 
     def _sequence_watch(self, history: list["Run"]) -> None:
         """Accept gaps only within recorded stretches of routine scheduled checks."""

@@ -151,7 +151,7 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
     @r.post("/tasks/{task_id}/run", response_model=RunDetailEnvelopeResponse)
     async def run_task(task_id: str, runtime: ProfileRuntime = Depends(get_runtime)):
         """Run now — start a run immediately; the schedule is unchanged."""
-        run = await runtime.require_tasks().start_run(task_id, trigger="manual")
+        run = await runtime.require_tasks().start_run(task_id)
         if run is None:
             return Response(status_code=404)
         return {"run": await runtime.require_tasks().get_run(run.id)}

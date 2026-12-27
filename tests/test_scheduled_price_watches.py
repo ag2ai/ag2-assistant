@@ -3,13 +3,11 @@
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
 from datetime import datetime
 
 import pytest
 from ag2.knowledge import SqliteKnowledgeStore
 
-from assistant.profiles import ProfileRegistry
 from tests.support.apps import api
 from tests.support.cards import (
     HOURLY,
@@ -17,6 +15,7 @@ from tests.support.cards import (
     PRICE_RULE,
     DeferredQuote,
     WatchEvents,
+    block_watch_writes,
     check_now,
     create_watch,
     quote,
@@ -30,11 +29,6 @@ from tests.support.chat import wait_for
 from tests.support.fakes import ScriptedModels
 
 ONCE = {"kind": "once", "at": "2099-01-01T10:00:00+00:00"}
-
-
-@pytest.fixture
-def pid(paths):
-    return ProfileRegistry(paths).create_profile("Prices", "#109e91").id
 
 
 def test_one_off_sets_a_silent_baseline_then_cron_alerts_after_restart(paths, pid):
@@ -84,6 +78,8 @@ def test_inflight_schedule_cannot_consume_the_next_crossing(paths, pid, action):
         task = create_watch(owner, pid)
         tid = task["id"]
         url = api(pid, f"/tasks/{tid}")
+        assert tick(peer, pid, task["next_run_at"]) == []
+        assert peer.get(url).json()["task"]["runs"] == []
         assert check_now(peer, pid, tid)["summary"] == "Baseline: NVDA: 155 USD"
         assert tick(owner, pid, task["next_run_at"]) == [tid]
         try:
@@ -118,23 +114,97 @@ def test_timezone_less_once_is_reported_as_a_gateway_local_instant(paths, pid):
         assert datetime.fromisoformat(task["schedule"]["at"]) == instant
 
 
+def test_compact_one_off_is_returned_as_an_instant_the_editor_can_parse(paths, pid):
+    with watch_gateway(paths) as client:
+        watch = create_watch(client, pid, {"kind": "once", "at": "20990101T100000+00:00"})
+        assert watch["schedule"]["at"] == watch["next_run_at"] == ONCE["at"]
+        updated = client.patch(
+            api(pid, f"/tasks/{watch['id']}"),
+            json={"schedule": {"kind": "once", "at": "20990102T100000Z"}},
+        ).json()["task"]
+        assert updated["schedule"]["at"] == updated["next_run_at"] == "2099-01-02T10:00:00Z"
+        assert tick(client, pid, ONCE["at"]) == []
+
+
+def test_failed_pause_keeps_inflight_check_alive(paths, pid):
+    slow = DeferredQuote(149)
+    with watch_gateway(paths, provider=slow) as client:
+        task = create_watch(client, pid)
+        url = api(pid, f"/tasks/{task['id']}")
+        tick(client, pid, task["next_run_at"])
+        try:
+            assert slow.pending.wait(5)
+            before = client.get(url).json()["task"]
+            with block_watch_writes(paths, pid), pytest.raises(sqlite3.Error, match="temporary"):
+                client.patch(url, json={"paused": True})
+            assert client.get(url).json()["task"] == before
+        finally:
+            slow.release.set()
+        assert wait_for_run(client, pid, before["last_run"])["status"] == "completed"
+
+
+def test_pause_discards_queued_slots_together_but_keeps_manual_check(paths, pid):
+    slow = DeferredQuote(149)
+    with watch_gateway(paths, provider=slow) as client:
+        task = create_watch(client, pid)
+        tid = task["id"]
+        url = api(pid, f"/tasks/{tid}")
+        tick(client, pid, task["next_run_at"])
+        try:
+            assert slow.pending.wait(5)
+            tick(client, pid, client.get(url).json()["task"]["next_run_at"])
+            queued = client.get(url).json()["task"]["last_run"]
+            manual = client.post(url + "/run").json()["run"]
+            paused = client.patch(url, json={"paused": True}).json()["task"]
+            assert {(r["id"], r["status"]) for r in paused["runs"]} == {
+                (queued["id"], "cancelled"),
+                (manual["id"], "running"),
+            }
+        finally:
+            slow.release.set()
+        assert wait_for_run(client, pid, manual)["summary"] == "Baseline: NVDA: 149 USD"
+        assert len(client.get(url).json()["task"]["runs"]) == 1
+
+
+@pytest.mark.parametrize("schedule", [ONCE, HOURLY])
+def test_stop_consumes_a_reserved_slot_even_across_restart(paths, pid, schedule):
+    with watch_gateway(paths) as client:
+        task = create_watch(client, pid, schedule)
+        slot = task["next_run_at"]
+        url = api(pid, f"/tasks/{task['id']}")
+        with block_watch_writes(paths, pid):
+            with pytest.raises(sqlite3.Error, match="temporary failure"):
+                tick(client, pid, slot)
+            run = client.get(url).json()["task"]["last_run"]
+            stop = api(pid, f"/runs/{run['id']}/stop")
+            with pytest.raises(sqlite3.Error, match="temporary failure"):
+                client.post(stop)
+            assert client.get(url).json()["task"]["last_run"] == run
+        assert client.post(stop).json()["ok"]
+        stopped = client.get(url).json()["task"]
+        assert stopped["last_run"]["status"] == "cancelled"
+        if schedule == ONCE:
+            assert stopped["next_run_at"] is None and stopped["schedule"]["kind"] == "manual"
+            assert not client.app.state.profiles.activity.holds()
+        else:
+            assert stopped["next_run_at"] > slot
+    with watch_gateway(paths, [quote(149)]) as client:
+        assert tick(client, pid, slot) == []
+        assert client.get(url).json()["task"]["last_run"] == stopped["last_run"]
+
+
 @pytest.mark.parametrize(
     "failure,replace", [("/runs/%", False), ("/tasks/%", False), ("/tasks/%", True)]
 )
 def test_failed_launch_leaves_one_off_armed_until_replaced(paths, pid, failure, replace):
-    with (
-        watch_gateway(paths) as client,
-        closing(sqlite3.connect(paths.profile_dir(pid) / "tasks.db")) as writer,
-    ):
+    with watch_gateway(paths) as client:
         watch = create_watch(client, pid, ONCE)
         tid = watch["id"]
-        writer.execute(f"""
-            CREATE TRIGGER unavailable BEFORE INSERT ON entries WHEN NEW.path LIKE '{failure}'
-            BEGIN SELECT RAISE(ROLLBACK, 'temporary failure'); END
-        """)
-        with pytest.raises(sqlite3.Error, match="temporary failure"):
+        with (
+            block_watch_writes(paths, pid, failure),
+            pytest.raises(sqlite3.Error, match="temporary"),
+        ):
             tick(client, pid, ONCE["at"])
-        writer.execute("DROP TRIGGER unavailable")
         url = api(pid, f"/tasks/{tid}")
         assert client.get(url).json()["task"]["next_run_at"] == ONCE["at"]
         if replace:

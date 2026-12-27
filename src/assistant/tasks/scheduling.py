@@ -9,7 +9,7 @@ are wall-clock in the local timezone.
 """
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 
 from cronsim import CronSim, CronSimError
 
@@ -72,6 +72,20 @@ def parse_dt(iso: str | None) -> datetime | None:
     # Honour an explicit timezone as-is (so schedules don't drift by server tz);
     # only naive strings are assumed to be in the local timezone.
     return dt if dt.tzinfo else dt.astimezone()
+
+
+def schedule_instant(value: str) -> str | None:
+    """Render a one-off as a browser-readable instant, resolving local times on the Gateway."""
+    instant = parse_dt(value)
+    if instant is None:
+        return None
+    offset = instant.utcoffset()
+    if offset and offset.total_seconds() % 60:
+        instant = instant.astimezone(UTC)
+    if value.endswith("Z"):
+        precision = "milliseconds" if "." in value and not instant.microsecond % 1000 else "auto"
+        return instant.isoformat(timespec=precision).removesuffix("+00:00") + "Z"
+    return instant.isoformat()
 
 
 def is_due(scheduled_for: str | None, now: datetime) -> bool:

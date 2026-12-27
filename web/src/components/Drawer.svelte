@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { get } from 'svelte/store'
-  import { chats, tasks, listsLoaded, profiles, profileEpoch, pendingTaskEdit } from '../store.ts'
+  import { chats, tasks, listsLoaded, profiles, profileEpoch, pendingTaskEdit, patchTaskInStore } from '../store.ts'
   import { route, go, goTab, newChatId } from '../router.ts'
   import { api } from '../transport/api/index.ts'
   import { switchProfile, chatHistory } from '../controller.ts'
@@ -354,7 +354,7 @@
     $tasks = $tasks.map((x) => (x.id === t.id ? { ...x, paused: next } : x))
     try {
       const updated = await api.updateTask(t.id, { paused: next })
-      if (get(profileEpoch) === epoch) $tasks = $tasks.map(x => x.id === t.id ? updated : x)
+      patchTaskInStore(updated, epoch)
     } catch (error) {
       if (get(profileEpoch) !== epoch) return
       $tasks = $tasks.map((x) => (x.id === t.id ? { ...x, paused: !next } : x))

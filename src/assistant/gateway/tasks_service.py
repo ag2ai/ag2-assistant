@@ -29,10 +29,9 @@ from assistant.tasks.model import (
     Task,
     WatchFailure,
     WatchObservation,
-    manual_schedule,
     normalize_schedule,
 )
-from assistant.tasks.scheduling import compute_next_run, parse_dt, schedule_text
+from assistant.tasks.scheduling import parse_dt, schedule_instant, schedule_text
 from assistant.tasks.summary import default_summarizer, suggest_task_meta, summarize_run
 
 if TYPE_CHECKING:
@@ -180,8 +179,14 @@ def _run_view(r: Run) -> dict:
 def _task_row(
     t: Task, last_run: Run | None, unread: int, needs_input: bool, *, local_timed_tasks: bool = True
 ) -> dict:
-    desc = schedule_text(t.schedule)
-    if not local_timed_tasks and t.schedule.get("kind") != ScheduleKind.MANUAL:
+    schedule = t.schedule
+    next_run_at = t.next_run_at if local_timed_tasks else None
+    if schedule.get("kind") == ScheduleKind.ONCE and schedule.get("at"):
+        schedule = {**schedule, "at": schedule_instant(schedule["at"]) or schedule["at"]}
+        if next_run_at:
+            next_run_at = schedule_instant(next_run_at) or next_run_at
+    desc = schedule_text(schedule)
+    if not local_timed_tasks and schedule.get("kind") != ScheduleKind.MANUAL:
         desc += " (local timed tasks disabled)"
     return {
         "id": t.id,
@@ -190,12 +195,12 @@ def _task_row(
         "price_watch": t.watch_rule(),
         "model": t.model,
         "description": t.description,
-        "schedule": t.schedule,
+        "schedule": schedule,
         "schedule_desc": desc,
         "paused": t.paused,
         "starred": t.starred,
         "recall_depth": t.recall_depth,
-        "next_run_at": t.next_run_at if local_timed_tasks else None,
+        "next_run_at": next_run_at,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
         "last_run": _run_view(last_run) if last_run else None,
@@ -489,7 +494,7 @@ class TaskService:
         selected_revision: str | None = None,
     ) -> dict:
         """Create a task, naming it from the watch rule or the prompt when needed."""
-        schedule = normalize_schedule(schedule)
+        schedule = normalize_schedule(schedule, pin_once=price_watch is not None)
         if not self.local_timed_tasks and schedule["kind"] != ScheduleKind.MANUAL:
             raise ValueError("Local timed tasks are disabled")
         self._validate_model(model)
@@ -525,23 +530,20 @@ class TaskService:
     async def update_task(self, task_id: str, **patch) -> dict | None:
         if {"price_watch", "watch_revision"} & patch.keys():
             raise ValueError("Recreate the watch to change its rule")
-        if "schedule" in patch:
-            patch["schedule"] = normalize_schedule(patch["schedule"])
         store = self._require_store()
         async with store.control_task(task_id) as current:
             if current is None:
                 return None
             self._validate_and_normalize_patch(current, patch)
-            if current.price_watch:
-                if patch.get("paused"):
-                    await store.cancel_scheduled_checks(task_id)
-                elif "schedule" in patch and current.next_run_at:
-                    await store.cancel_scheduled_checks(task_id, slot=current.next_run_at)
             task = await store.update_task(task_id, **patch)
         await self.refresh_scheduled()
         return None if task is None else await self.get_task(task_id)
 
     def _validate_and_normalize_patch(self, current: Task, patch: dict) -> None:
+        if "schedule" in patch:
+            patch["schedule"] = normalize_schedule(
+                patch["schedule"], pin_once=current.price_watch is not None
+            )
         schedule = patch.get("schedule", current.schedule)
         if current.price_watch and patch.keys() - {
             "name",
@@ -787,56 +789,41 @@ class TaskService:
 
     # ---- execution ----
 
+    async def tick(self, now: datetime) -> list[str]:
+        """Scan due slots on the owning Gateway only."""
+        return await self._scheduler.tick(now) if self._scheduler else []
+
     async def _fire(self, task_id: str, slot: str) -> None:
         """Claim only the slot observed by this scheduler scan."""
-        if self.local_timed_tasks:
-            await self._start_run(task_id, "schedule", slot)
+        if self.scheduler_running and self.local_timed_tasks:
+            await self._start_run(task_id, slot)
 
-    async def _advance_slot(self, t: Task) -> None:
-        once = t.schedule.get("kind") == ScheduleKind.ONCE
-        # Advance beyond both the scanned slot and any occurrences missed during downtime.
-        now = datetime.now().astimezone()
-        slot = parse_dt(t.next_run_at)
-        base = slot if slot is not None and slot > now else now
-        # Re-arm BEFORE running, so a slow run can never double-fire this slot.
-        rearm: dict = {"next_run_at": compute_next_run(t.schedule, base, after_fire=True)}
-        if once:
-            rearm["schedule"] = manual_schedule()  # exhausted → back to on-demand
-        await self._require_store().update_task(t.id, **rearm)
-        await self.refresh_scheduled()
+    async def start_run(self, task_id: str) -> Run | None:
+        """Start a manual Run without moving its scheduled slot."""
+        return await self._start_run(task_id, None)
 
-    async def start_run(self, task_id: str, trigger: RunTrigger = "manual") -> Run | None:
-        """Start a Run without moving its scheduled slot."""
-        if not self.local_timed_tasks and trigger != "manual":
-            raise ValueError("Local timed tasks are disabled")
-        return await self._start_run(task_id, trigger, None)
-
-    async def _start_run(self, task_id: str, trigger: RunTrigger, slot: str | None) -> Run | None:
+    async def _start_run(self, task_id: str, slot: str | None) -> Run | None:
         """Hold activity through reservation, re-arm and execution without an idle gap."""
         store = self._require_store()
         release = self._activity.acquire("run")
         try:
             async with store.control_task(task_id) as task:
-                if (
-                    not task
-                    or (task.paused and trigger != "manual")
-                    or (slot is not None and task.next_run_at != slot)
-                ):
+                if not task or (slot is not None and (task.paused or task.next_run_at != slot)):
                     release()
                     return None
-                if slot and task.schedule["kind"] == ScheduleKind.ONCE:
-                    trigger = "once"
+                trigger: RunTrigger = "manual"
+                if slot:
+                    trigger = "once" if task.schedule["kind"] == ScheduleKind.ONCE else "schedule"
+                run = None
                 if task.price_watch:
                     run = await store.create_run(task.id, trigger, watch=True, scheduled_for=slot)
-                    if slot:
-                        await self._advance_slot(task)
-                else:
-                    if slot:
-                        await self._advance_slot(task)
-                        task = await store.get_task(task_id)
-                        if not task:
-                            release()
-                            return None
+                if slot:
+                    task = await store.update_task(task.id, **task.after_fire())
+                    await self.refresh_scheduled()
+                    if not task:
+                        release()
+                        return None
+                if run is None:
                     run = await store.create_run(task.id, trigger)
                 if run.id in self._jobs:
                     release()
@@ -976,6 +963,8 @@ class TaskService:
                 return False
             if job := self._jobs.get(run_id):
                 job.cancel()
+            if run.scheduled_for:
+                await self.refresh_scheduled()
             return True
         self._stopping.add(run_id)
         stopped_turn = False
