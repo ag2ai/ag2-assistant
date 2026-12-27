@@ -41,9 +41,11 @@ unused file but never a reference to nothing. Stored files are removed only with
 chat: a shortened chat may still have an archived segment that needs them.
 
 With `gateway.store_attachments_once` on, attachments of 64 KB or more in new events are
-stored. If storing one fails, its event is saved inline. Turning the setting off affects only
-later events. Existing inline attachments are not converted: SQLite does not return freed
-space without a `VACUUM`, so converting would about double an affected database file.
+stored. If storing one fails, or the event's own data has a `__stored__` key, the event is
+saved inline. A stored file found damaged is written again when a new event has its content.
+Turning the setting off affects only later events. Existing inline attachments are not
+converted: SQLite does not return freed space without a `VACUUM`, so converting would about
+double an affected database file.
 
 Reading ships before writing, so that the version before the first writer can open what the
 writer saved. That version keeps stored attachments stored and saves new ones inline.

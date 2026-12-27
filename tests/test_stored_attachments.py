@@ -11,6 +11,7 @@ from ag2.compact import CompactionSummary
 from ag2.events import (
     BinaryInput,
     BinaryResult,
+    DataInput,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -22,6 +23,7 @@ from ag2.knowledge import MemoryKnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 from ag2.stream import MemoryStream
+from pydantic import BaseModel
 
 from assistant.compaction import load_checkpoint
 from assistant.config import Config, apply_env_overrides
@@ -566,3 +568,101 @@ async def test_an_event_without_notes_is_saved_as_the_plain_log_writes_it():
     await EventLogWriter(plain).persist("c1", events)
     path = f"{LOG_PREFIX}c1.jsonl"
     assert await store.read(path) == await plain.read(path)
+
+
+async def test_a_damaged_stored_attachment_is_written_again():
+    store, original = MemoryKnowledgeStore(), _request()
+    await _writer(store).persist("c1", [_request()])
+    await store.write(media_root("c1") + hashlib.sha256(CLIP).hexdigest(), "bm90IHRoZSBjbGlw")
+
+    await _writer(store).persist("c1", [original])
+
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(original)
+
+
+async def test_an_intact_stored_attachment_is_not_written_again():
+    class SealedStore(MemoryKnowledgeStore):
+        sealed = False
+
+        async def write(self, path, content):
+            if self.sealed and path.startswith("/media/"):
+                raise OSError("sealed")
+            await super().write(path, content)
+
+    store = SealedStore()
+    await _writer(store).persist("c1", [_request()])
+    store.sealed = True
+    await _writer(store).persist("c1", [_request("again")])
+    (record,) = await _records(store, "c1")
+    assert record["stored"] == [hashlib.sha256(CLIP).hexdigest()]
+
+
+class Holder(BaseModel):
+    extra: dict
+
+
+DIGEST = hashlib.sha256(CLIP).hexdigest()
+MARKER = {"__stored__": DIGEST}
+
+
+def _with_data(data):
+    return ModelRequest([_bare(), DataInput(data)])
+
+
+LOOKALIKES = {
+    "plain": lambda: _with_data(MARKER),
+    "nested": lambda: _with_data({"a": [1, {"b": MARKER}]}),
+    "tuple": lambda: _with_data((MARKER,)),
+    "list value": lambda: _with_data({"__stored__": [DIGEST]}),
+    "pydantic": lambda: _with_data(Holder(extra=MARKER)),
+    "dataclass": lambda: ModelResponse(files=[BinaryResult(CLIP, MARKER)]),
+    "tool result": lambda: ToolResultEvent(
+        parent_id="t1", name="shot", result=ToolResult(MARKER, _bare())
+    ),
+}
+
+
+@pytest.mark.parametrize("build", LOOKALIKES.values(), ids=LOOKALIKES)
+async def test_user_data_with_the_marker_key_is_saved_inline(build):
+    store, original = MemoryKnowledgeStore(), build()
+
+    await _writer(store).persist("c1", [original])
+
+    (record,) = await _records(store, "c1")
+    assert "stored" not in record
+    assert await store.list(media_root("c1")) == []
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(original)
+    assert event_ref(loaded) == event_ref(original)
+
+
+def _two_clips():
+    request = _request()
+    request.parts.append(_bare(OTHER))
+    return request
+
+
+def _two_files():
+    return ModelResponse(files=[BinaryResult(CLIP), BinaryResult(OTHER)])
+
+
+@pytest.mark.parametrize("build", [_two_clips, _two_files])
+async def test_a_copy_saved_by_the_writer_while_an_attachment_was_missing_loses_nothing(build):
+    store, original = MemoryKnowledgeStore(), build()
+    await _writer(store).persist("c1", [original])
+    expected, reference = _line(original), event_ref(original)
+    path = media_root("c1") + hashlib.sha256(OTHER).hexdigest()
+    encoded = await store.read(path)
+    await store.delete(path)
+
+    (during,) = await ChatEventLog(store).load_current("c1")
+    await _writer(store).persist("c1", [copy.copy(during)])
+    (record,) = await _records(store, "c1")
+    await store.write(path, encoded)
+
+    assert record["stored"] == sorted(hashlib.sha256(data).hexdigest() for data in (CLIP, OTHER))
+    assert "ref" not in record
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == expected
+    assert event_ref(loaded) == reference
