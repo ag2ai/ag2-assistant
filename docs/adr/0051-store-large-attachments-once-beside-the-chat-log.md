@@ -36,10 +36,12 @@ is next loaded from storage.
 The note carries the hash of what it replaced, so a copy of the event saved in the meantime
 gets its marker back. Such a record has no `ref`; it is computed, and saved, once every
 attachment it lists can be read again. Until then the event is referenced by its content with
-each attachment given by its hash, and history shows the complete event if it has both.
+each attachment given by its hash, and history shows an event without a note if it has both.
 
 A checkpoint keeps the current request, notes included. Before each model call, notes in it
-whose attachments can be read again are replaced by them.
+whose attachments can be read again are replaced by them. Within a turn, one that is still
+missing is read again at most every 30 seconds, and once more when the turn's compacted
+history is written. The warning is logged on the turn's first try only.
 
 An attachment is written before the record that names it, so a crash in between can leave an
 unused file but never a reference to nothing. Stored files are removed only with their whole
