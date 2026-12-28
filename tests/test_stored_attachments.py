@@ -7,6 +7,7 @@ import json
 from functools import partial
 
 import pytest
+from ag2 import tool
 from ag2.compact import CompactionSummary
 from ag2.events import (
     BinaryInput,
@@ -16,6 +17,7 @@ from ag2.events import (
     ModelRequest,
     ModelResponse,
     TextInput,
+    ToolCallEvent,
     ToolResult,
     ToolResultEvent,
 )
@@ -25,7 +27,7 @@ from ag2.knowledge.log import EventLogWriter
 from ag2.stream import MemoryStream
 from pydantic import BaseModel
 
-from assistant.compaction import load_checkpoint
+from assistant.compaction import CHECKPOINT_SCHEMA, load_checkpoint
 from assistant.config import Config, apply_env_overrides
 from assistant.event_log import StoredMediaLog, event_ref, media_root
 from assistant.gateway.core import Gateway
@@ -666,3 +668,188 @@ async def test_a_copy_saved_by_the_writer_while_an_attachment_was_missing_loses_
     (loaded,) = await ChatEventLog(store).load_current("c1")
     assert _line(loaded) == expected
     assert event_ref(loaded) == reference
+
+
+async def _writer_copy_during_outage(store, original):
+    """Save ``original`` stored, then a copy of it loaded while attachments are unreadable."""
+    await _writer(store).persist("c1", [original])
+    store.failing = True
+    (during,) = await ChatEventLog(store).load_current("c1")
+    live = copy.copy(during)
+    await ChatEventLog(store).persist("c1", [live])
+    return live
+
+
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize("build", [_request, _response, _bare, _two_clips])
+async def test_history_shows_a_copy_with_a_missing_attachment_once(build, back):
+    store = FlakyStore()
+    live = await _writer_copy_during_outage(store, build())
+    store.failing = not back
+    log = ChatEventLog(store)
+
+    (shown,) = await log.replay("c1", [live])
+
+    (alone,) = await log.load_for_display("c1")
+    assert event_ref(shown) == event_ref(alone)
+    assert event_page([shown], 10).start == event_ref(alone)
+
+
+@pytest.mark.parametrize("live_first", [False, True])
+async def test_history_prefers_the_archived_event_over_a_copy_missing_its_attachment(live_first):
+    store, original = FlakyStore(), _request()
+    reference = event_ref(original)
+    await _writer(store).persist("c1.dropped-1", [original])
+    store.failing = True
+    (during,) = await StoredMediaLog(store).load("c1.dropped-1")
+    live = _round_trip(during)
+    if live_first:
+        await ChatEventLog(store).persist("c1", [live])
+
+    (shown,) = await ChatEventLog(store).replay("c1", [live])
+
+    assert event_ref(shown) == reference
+
+
+async def test_two_different_events_missing_the_same_attachment_both_show():
+    store = FlakyStore()
+    await _writer(store).persist("c1", [_request("one"), _request("two")])
+    store.failing = True
+    live = [copy.copy(event) for event in await ChatEventLog(store).load_current("c1")]
+    await ChatEventLog(store).persist("c1", live)
+
+    shown = await ChatEventLog(store).replay("c1", live)
+
+    assert [event.parts[0].content for event in shown] == ["one", "two"]
+
+
+@pytest.mark.parametrize("writes", [False, True])
+@pytest.mark.parametrize(
+    "data",
+    [
+        MARKER,
+        {"a": [1, {"b": MARKER}]},
+        {"__event__": "ag2.events.input_events.BinaryInput", "data": MARKER},
+    ],
+)
+async def test_user_data_naming_a_missing_attachment_stays_user_data(data, writes):
+    store, original = FlakyStore(), _request()
+    await _store_once(store, "c1", [original])
+    store.failing = True
+    (during,) = await ChatEventLog(store).load_current("c1")
+    edited = copy.copy(during)
+    edited.parts = [*during.parts, DataInput(data), _bare(OTHER)]
+    await _writer(store, writes).persist("c1", [edited])
+    store.failing = False
+
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+
+    assert loaded.parts[1].data == CLIP
+    assert loaded.parts[2].data == data
+    assert loaded.parts[3].data == OTHER
+    await ChatEventLog(store).persist("c1", [copy.copy(loaded)])
+    (again,) = await ChatEventLog(store).load_current("c1")
+    assert _line(again) == _line(loaded)
+
+
+async def test_a_copy_with_a_note_and_a_new_attachment_is_checked_once():
+    store = CountingStore()
+    await _writer(store).persist("c1", [_two_clips()])
+    path = media_root("c1") + hashlib.sha256(OTHER).hexdigest()
+    encoded = await store.read(path)
+    await store.delete(path)
+    (during,) = await ChatEventLog(store).load_current("c1")
+    live, log = copy.copy(during), _writer(store)
+    await log.persist("c1", [live])
+    first = await _records(store, "c1")
+    store.reads.clear()
+
+    await log.persist("c1", [live])
+
+    assert [read for read in store.reads if read.startswith("/media/")] == []
+    assert await _records(store, "c1") == first
+    await log.persist("c2", [live])
+    await store.write(path, encoded)
+    await store.write(path.replace(media_root("c1"), media_root("c2")), encoded)
+    for chat in ("c1", "c2"):
+        (loaded,) = await log.load_current(chat)
+        assert [part.data for part in loaded.parts[1:]] == [CLIP, OTHER]
+
+
+async def test_a_reference_can_be_made_beside_data_that_looks_like_bytes():
+    store, original = FlakyStore(), _with_data({"__bytes__": "not base64!"})
+    live = await _writer_copy_during_outage(store, original)
+    (shown,) = await ChatEventLog(store).replay("c1", [live])
+    assert event_ref(shown) == event_ref(live)
+
+
+def _clips(events):
+    parts = [part for event in events for part in getattr(event, "parts", [])]
+    return [part.data for part in parts if isinstance(part, BinaryInput)]
+
+
+async def test_a_compaction_with_an_unreadable_attachment_loses_nothing():
+    store, stream = FlakyStore(), MemoryStream()
+    log, asked = _writer(store), _request("describe the clip")
+    reference = event_ref(asked)
+    old = ModelRequest([TextInput("old " + "x" * 20_000)])
+    replies = [ModelResponse(ModelMessage(text)) for text in ("fine", "a clip")]
+    await log.persist(stream.id, [old, replies[0], asked, replies[1]])
+    knowledge = build_compaction_config(max_tokens=4_000, store=store, store_media=True)
+
+    async def times_shown(live):
+        shown = await log.replay(stream.id, await live.history.get_events())
+        return [event_ref(event) for event in shown].count(reference), len(
+            [e for e in shown if "describe the clip" in str(getattr(e, "parts", ""))]
+        )
+
+    store.failing = True
+    await stream.history.replace(await log.load_current(stream.id))
+    config = CheckpointTestConfig("compacted")
+    await compacting_agent(config, knowledge).ask("go on", stream=stream)
+    events = list(await stream.history.get_events())
+    await log.persist(stream.id, events)
+    assert any(isinstance(event, CompactionSummary) for event in events)
+    assert await times_shown(stream) == (1, 1)
+    store.failing = False
+
+    restarted = MemoryStream(id=stream.id)
+    await restarted.history.replace(await log.load_current(stream.id))
+    assert await times_shown(restarted) == (1, 1)
+    record = await load_checkpoint(store, stream.id)
+    assert _clips(await StoredMediaLog(store).load(record.source_log)) == [CLIP]
+
+
+@pytest.mark.parametrize("back", [True, False])
+async def test_a_checkpoint_regains_its_requests_attachment_within_the_turn(back):
+    store, stream = FlakyStore(), MemoryStream()
+    await _writer(store).persist(stream.id, [_request("describe the clip")])
+    store.failing = True
+    (during,) = await ChatEventLog(store).load_current(stream.id)
+
+    @tool
+    def work(text: str) -> str:
+        return "worked"
+
+    @tool
+    def recover() -> str:
+        store.failing = not back
+        return "recovered"
+
+    rounds = [
+        ToolCallEvent(name="work", arguments=json.dumps({"text": str(n) * 10_000}))
+        for n in range(6)
+    ]
+    config = CheckpointTestConfig(*rounds, ToolCallEvent(name="recover"), "done")
+    knowledge = build_compaction_config(max_tokens=12_000, store=store, store_media=True)
+    agent = compacting_agent(config, knowledge, tools=[work, recover])
+
+    await agent.ask(*during.parts, stream=stream)
+
+    record = await load_checkpoint(store, stream.id)
+    assert NOTE in json.dumps(record.latest_request)
+    turns = [r[0] for r in config.requests if r[2].get("response_schema") is not CHECKPOINT_SCHEMA]
+    assert isinstance(turns[-2][0], CompactionSummary)
+    assert _clips(turns[-2]) == []
+    assert _clips(turns[-1]) == ([CLIP] if back else [])
+    assert _clips(await stream.history.get_events()) == ([CLIP] if back else [])
