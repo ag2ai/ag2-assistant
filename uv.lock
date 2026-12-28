@@ -143,7 +143,7 @@ openai = [
 [package.metadata]
 requires-dist = [
     { name = "ag2", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=1.4.0" },
-    { name = "ag2", extras = ["ddgs", "acp", "ag-ui", "a2ui", "mcp"], specifier = ">=1.4.0" },
+    { name = "ag2", extras = ["ddgs", "acp", "ag-ui", "a2ui", "mcp"], specifier = ">=1.4.0,<1.4.1" },
     { name = "ag2", extras = ["gemini"], marker = "extra == 'gemini'", specifier = ">=1.4.0" },
     { name = "ag2", extras = ["gemini", "openai"], marker = "extra == 'dev'", specifier = ">=1.4.0" },
     { name = "ag2", extras = ["ollama"], marker = "extra == 'ollama'", specifier = ">=1.4.0" },

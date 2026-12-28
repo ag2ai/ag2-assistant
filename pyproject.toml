@@ -15,7 +15,8 @@ dependencies = [
     # run the same AG2 the published wheel asks for. ddgs powers the native
     # DuckDuckSearchTool; mcp powers the MCP server toolkit; a2ui backs Cards. Model
     # provider libraries are extras (see below).
-    "ag2[ddgs,acp,ag-ui,a2ui,mcp]>=1.4.0",
+    # AG2 1.4.1+ loads stored events as untyped records, which the chat history cannot read.
+    "ag2[ddgs,acp,ag-ui,a2ui,mcp]>=1.4.0,<1.4.1",
     "typer>=0.15.0",
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
