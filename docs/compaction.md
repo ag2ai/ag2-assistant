@@ -60,7 +60,8 @@ protocol event once, with references to its contained calls/results. Source medi
 and current-request attachments use native AG2 inputs, counted in the same budget;
 their base64 and opaque encrypted provider reasoning are excluded from source text.
 Schema, size, Skill identifiers, resource references and
-evidence references are checked locally. Limits can be configured under memory
+evidence references are checked locally. Unknown Skills, resources and references
+are dropped from the checkpoint with a counted warning; the items citing them stay. Limits can be configured under memory
 in the profile's config.yaml:
 
 ~~~yaml
@@ -71,11 +72,14 @@ memory:
   compact_summary_max_tokens: 2000
 ~~~
 
-The call limit and timeout apply to one compaction attempt. Malformed output,
-provider failure, timeout, cancellation and exhausted call budgets fail the
-attempt while retaining source history. CompactionStarted, CompactionCompleted,
+The call limit and timeout apply to one compaction attempt. A malformed or
+oversized answer, or one that calls tools, is asked for again once with the reason, if
+the call limit and input budget leave room. A second unusable answer in a row, provider
+failure, timeout, cancellation and exhausted call budgets fail the attempt while
+retaining source history. CompactionStarted, CompactionCompleted,
 CompactionFailed and UsageEvent(kind="compaction") report lifecycle and cost;
 the model-call count remains accurate when a provider omits usage.
+A compaction also has to finish within `llm.call_timeout_s`, all its calls together.
 Deadline failures report the configured timeout explicitly and stop the Turn
 without entering the provider's automatic retry loop.
 

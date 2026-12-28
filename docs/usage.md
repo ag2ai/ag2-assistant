@@ -459,6 +459,34 @@ Every key above also has an env override (these win over `config.yaml`):
 | `AG2ASSISTANT_TRIM_MIN_CHARS` | `memory.stub_min_result_chars` (default `300`) |
 | `AG2ASSISTANT_TRIM_EXCLUDE_TOOLS` | `memory.stub_exclude_tools` (comma-separated tool names never trimmed) |
 
+### Uploading attachments once
+
+A chat's attachments are part of its history, so by default every model call carries all of
+them again, base64-encoded. A chat with many images or videos can outgrow the request limit
+of the provider or of a proxy in front of it.
+
+A Gemini model configuration can upload its attachments once instead, so that later calls
+carry only a reference. Set `files_url` in that configuration's Advanced options:
+
+```json
+{ "files_url": "https://llm-proxy.example/v1" }
+```
+
+The value is the base URL of an OpenAI-style files API; files go to its `/files` route with
+the configuration's own API key. The ids it returns must be accepted as file URIs by the
+Gemini endpoint in use, as with LiteLLM managed files on a proxy that resolves them.
+
+- The setting applies to that configuration only. Without a key of its own, the configuration
+  sends attachments inline: the shared Gemini key never goes to a files endpoint unless the
+  configuration references it.
+- An uploaded file is reused by every model that shares the endpoint and key, so the endpoint
+  must accept an id with any of them.
+- Ids are remembered in `uploads.db` in the data folder and replaced before 48 hours, or
+  when the model reports a file as missing or not permitted. The stored chat keeps the
+  original files.
+- An attachment that cannot be uploaded is replaced by a short note for that call only.
+- Images and PDFs returned by tools (such as `read_file`) are still sent inline.
+
 ### Trimming old tool results
 
 Model providers cache a prompt's prefix, so editing old history while the cache is warm
