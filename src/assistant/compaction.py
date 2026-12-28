@@ -45,7 +45,7 @@ from ag2.utils import MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY
 from fast_depends.pydantic import PydanticSerializer
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from assistant.event_log import StoredMediaLog, event_ref
+from assistant.event_log import StoredMediaLog, event_ref, unique_events
 
 logger = logging.getLogger(__name__)
 
@@ -359,8 +359,7 @@ async def recover_checkpoint_history(
     source = await StoredMediaLog(store, media=media).load(record.source_log)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
     if not snapshot_recoverable(source, current):
         return current
-    unique = {event_ref(event): event for event in [*source, *current]}
-    return sorted(unique.values(), key=lambda event: event.created_at)
+    return unique_events([*source, *current])
 
 
 async def retire_checkpoint(store: KnowledgeStore, stream_id: object, record: CheckpointRecord):
@@ -425,10 +424,21 @@ class CheckpointCompact:
         session = context.dependencies.get(CompactionSession)
         if session is None or session.record is None or not session.changed:
             return events
+        await self.regain(session, context)
         projected = self.project(events, session.record)
         retained = {event_ref(event) for event in projected}
         telemetry = [e for e in events if not is_conversational(e) and event_ref(e) not in retained]
         return [*projected, *telemetry]
+
+    async def regain(self, session: CompactionSession, context) -> None:
+        """Put back attachments missing from the checkpoint's request, once they can be read."""
+        record = session.record
+        if record is None or record.latest_request is None:
+            return
+        log = StoredMediaLog(session.store)
+        request = await log.regained(context.stream.id, record.latest_request)
+        if request is not record.latest_request:
+            session.record = record.model_copy(update={"latest_request": request})
 
     def project(self, events: Sequence[BaseEvent], record: CheckpointRecord | None):
         conversation = [e for e in events if is_conversational(e)]
@@ -635,6 +645,7 @@ class CheckpointCompact:
                         name=name, resource="SKILL.md", text=body
                     )
             raw = list(await context.stream.history.get_events())
+        await self.regain(session, context)
         original = self.project(events, session.record)
         source = self.deduplicate(original, session)
         protected = self.skill_events(source, session)

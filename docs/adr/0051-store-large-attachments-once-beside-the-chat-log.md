@@ -17,7 +17,8 @@ An attachment may be stored once, under `/media/<chat>/<sha256 of its content>`,
 store as the chat's log. The log record then holds the hash:
 
 - `data` has `{"__stored__": "<sha256>"}` where it would have `{"__bytes__": "<base64>"}`.
-- `stored` lists the hashes the record uses. A marker not listed there is ordinary data.
+- `stored` lists the hashes the record uses. A marker not listed there is ordinary data. User
+  data that looks like a marker is escaped in such a record, as AG2 escapes its own markers.
 - `ref` is the event's reference, computed over its complete content. Compaction checkpoints
   and history cursors made from the inline form therefore stay valid.
 
@@ -34,7 +35,11 @@ is next loaded from storage.
 
 The note carries the hash of what it replaced, so a copy of the event saved in the meantime
 gets its marker back. Such a record has no `ref`; it is computed, and saved, once every
-attachment it lists can be read again.
+attachment it lists can be read again. Until then the event is referenced by its content with
+each attachment given by its hash, and history shows the complete event if it has both.
+
+A checkpoint keeps the current request, notes included. Before each model call, notes in it
+whose attachments can be read again are replaced by them.
 
 An attachment is written before the record that names it, so a crash in between can leave an
 unused file but never a reference to nothing. Stored files are removed only with their whole

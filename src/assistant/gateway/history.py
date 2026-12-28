@@ -10,7 +10,7 @@ from ag2.knowledge import KnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 
 from assistant.compaction import checkpoint_root, recover_checkpoint_history
-from assistant.event_log import StoredMediaLog, delete_media, event_ref
+from assistant.event_log import StoredMediaLog, delete_media, event_ref, unique_events
 
 
 class ChatEventLog(StoredMediaLog):
@@ -42,8 +42,7 @@ class ChatEventLog(StoredMediaLog):
         if archive is not None:
             events.extend(await StoredMediaLog(archive, media=False).load(stream_id))
         events.extend(current)
-        unique = {event_ref(event): event for event in events}
-        return sorted(unique.values(), key=lambda event: event.created_at)
+        return unique_events(events)
 
     async def delete(self, stream_id: StreamId, archive: KnowledgeStore | None = None) -> bool:
         """Remove this stream's current log and archived segments from both stores."""
