@@ -11,18 +11,22 @@ from ag2.compact import CompactionSummary
 from ag2.events import (
     BinaryInput,
     BinaryResult,
+    DataInput,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     TextInput,
+    ToolResult,
+    ToolResultEvent,
 )
 from ag2.knowledge import MemoryKnowledgeStore
 from ag2.knowledge.constants import LOG_PREFIX
 from ag2.knowledge.log import EventLogWriter
 from ag2.stream import MemoryStream
+from pydantic import BaseModel
 
 from assistant.compaction import load_checkpoint
-from assistant.config import Config
+from assistant.config import Config, apply_env_overrides
 from assistant.event_log import StoredMediaLog, event_ref, media_root
 from assistant.gateway.core import Gateway
 from assistant.gateway.history import ChatEventLog, event_page
@@ -272,6 +276,123 @@ async def test_a_turn_reads_the_stored_form_and_keeps_it(paths, tmp_path, missin
         await gw.close()
 
 
+def _writer(store, on=True):
+    return ChatEventLog(store, store_media=lambda: on)
+
+
+async def test_writing_stores_each_attachment_once_and_keeps_the_event_unchanged():
+    store, original = MemoryKnowledgeStore(), _request()
+    reference, before = event_ref(original), _line(original)
+    tool = ToolResultEvent(
+        parent_id="t1", name="shot", result=ToolResult("seen", original.parts[1])
+    )
+    small = _request("small", b"tiny")
+    events = [original, _request("again"), tool, small]
+
+    await _writer(store).persist("c1", events)
+
+    raw = await store.read(f"{LOG_PREFIX}c1.jsonl")
+    assert len(raw) < 5_000 and base64.b64encode(b"tiny").decode() in raw
+    assert len(await store.list(media_root("c1"))) == 1
+    assert _line(original) == before
+    assert event_ref(original) == reference
+    loaded = await ChatEventLog(store).load_current("c1")
+    assert [_line(event) for event in loaded] == [_line(event) for event in events]
+    assert [event_ref(event) for event in loaded] == [event_ref(event) for event in events]
+
+
+async def test_each_event_keeps_its_form_when_the_setting_changes():
+    store = MemoryKnowledgeStore()
+    old, stored, late = (_request(name, CLIP + name.encode()) for name in ("old", "new", "late"))
+
+    async def save(events, on):
+        await _writer(store, on).persist("c1", events)
+        raw = await store.read(f"{LOG_PREFIX}c1.jsonl")
+        return ["__stored__" in line for line in raw.split("\n")]
+
+    assert await save([old], on=False) == [False]
+    assert await save([old, stored], on=True) == [False, True]
+    loaded = await ChatEventLog(store).load_current("c1")
+    assert await save(loaded, on=True) == [False, True]
+    assert await save([*loaded, late], on=False) == [False, True, False]
+    final = await ChatEventLog(store).load_current("c1")
+    assert [_line(event) for event in final] == [_line(event) for event in (old, stored, late)]
+
+
+async def test_an_attachment_that_cannot_be_stored_stays_inline(caplog):
+    class FullStore(MemoryKnowledgeStore):
+        async def write(self, path, content):
+            if path.startswith("/media/"):
+                raise OSError("disk full")
+            await super().write(path, content)
+
+    store, original = FullStore(), _request()
+    await _writer(store).persist("c1", [original])
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(original)
+    assert "stay in the chat log: OSError" in caplog.text
+
+
+async def test_a_save_interrupted_after_the_attachment_leaves_the_old_log():
+    class DyingStore(MemoryKnowledgeStore):
+        dying = False
+
+        async def write(self, path, content):
+            if self.dying and path.startswith(LOG_PREFIX):
+                raise KeyboardInterrupt
+            await super().write(path, content)
+
+    store, earlier = DyingStore(), ModelResponse(ModelMessage("earlier"))
+    await _writer(store).persist("c1", [earlier])
+    store.dying = True
+    with pytest.raises(KeyboardInterrupt):
+        await _writer(store).persist("c1", [earlier, _request()])
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(earlier)
+
+
+async def test_a_compacted_chat_keeps_the_attachments_its_snapshot_needs():
+    store, stream = MemoryKnowledgeStore(), MemoryStream()
+    original = _request("old " + "x" * 20_000)
+    await stream.history.replace([original, ModelResponse(ModelMessage("nice"))])
+    knowledge = build_compaction_config(max_tokens=4_000, store=store, store_media=True)
+    await compacting_agent(CheckpointTestConfig("done"), knowledge).ask("go on", stream=stream)
+    compacted = list(await stream.history.get_events())
+    assert original not in compacted
+    await _writer(store).persist(stream.id, compacted)
+
+    record = await load_checkpoint(store, stream.id)
+    assert "__stored__" in await store.read(f"{LOG_PREFIX}{record.source_log}.jsonl")
+    snapshot = await StoredMediaLog(store).load(record.source_log)
+    assert original.parts[1].data in [
+        part.data
+        for event in snapshot
+        for part in getattr(event, "parts", [])
+        if isinstance(part, BinaryInput)
+    ]
+
+
+@pytest.mark.parametrize(("value", "stored"), [(None, False), ("1", True), ("off", False)])
+async def test_the_setting_decides_how_a_chat_is_saved(paths, tmp_path, value, stored):
+    env = {} if value is None else {"AG2ASSISTANT_STORE_ATTACHMENTS_ONCE": value}
+    config = Config.for_paths(paths, data_dir=tmp_path)
+    apply_env_overrides(config, env)
+    gw = Gateway(
+        config=config,
+        memory=False,
+        onboard=False,
+        model_factory=lambda config, name=None: CheckpointTestConfig("answer"),
+    )
+    await gw.start()
+    try:
+        await gw.send_message("look", chat_id="c1", attachments=[_request().parts[1]])
+        raw = await gw._event_store.read(f"{LOG_PREFIX}c1.jsonl")
+        assert ("__stored__" in raw) is stored
+        assert bool(await gw._event_store.list(media_root("c1"))) is stored
+    finally:
+        await gw.close()
+
+
 OTHER = b"\x01other\xfe" * 10_000
 NOTE = "[Attachment not available: video/mp4]"
 
@@ -447,3 +568,101 @@ async def test_an_event_without_notes_is_saved_as_the_plain_log_writes_it():
     await EventLogWriter(plain).persist("c1", events)
     path = f"{LOG_PREFIX}c1.jsonl"
     assert await store.read(path) == await plain.read(path)
+
+
+async def test_a_damaged_stored_attachment_is_written_again():
+    store, original = MemoryKnowledgeStore(), _request()
+    await _writer(store).persist("c1", [_request()])
+    await store.write(media_root("c1") + hashlib.sha256(CLIP).hexdigest(), "bm90IHRoZSBjbGlw")
+
+    await _writer(store).persist("c1", [original])
+
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(original)
+
+
+async def test_an_intact_stored_attachment_is_not_written_again():
+    class SealedStore(MemoryKnowledgeStore):
+        sealed = False
+
+        async def write(self, path, content):
+            if self.sealed and path.startswith("/media/"):
+                raise OSError("sealed")
+            await super().write(path, content)
+
+    store = SealedStore()
+    await _writer(store).persist("c1", [_request()])
+    store.sealed = True
+    await _writer(store).persist("c1", [_request("again")])
+    (record,) = await _records(store, "c1")
+    assert record["stored"] == [hashlib.sha256(CLIP).hexdigest()]
+
+
+class Holder(BaseModel):
+    extra: dict
+
+
+DIGEST = hashlib.sha256(CLIP).hexdigest()
+MARKER = {"__stored__": DIGEST}
+
+
+def _with_data(data):
+    return ModelRequest([_bare(), DataInput(data)])
+
+
+LOOKALIKES = {
+    "plain": lambda: _with_data(MARKER),
+    "nested": lambda: _with_data({"a": [1, {"b": MARKER}]}),
+    "tuple": lambda: _with_data((MARKER,)),
+    "list value": lambda: _with_data({"__stored__": [DIGEST]}),
+    "pydantic": lambda: _with_data(Holder(extra=MARKER)),
+    "dataclass": lambda: ModelResponse(files=[BinaryResult(CLIP, MARKER)]),
+    "tool result": lambda: ToolResultEvent(
+        parent_id="t1", name="shot", result=ToolResult(MARKER, _bare())
+    ),
+}
+
+
+@pytest.mark.parametrize("build", LOOKALIKES.values(), ids=LOOKALIKES)
+async def test_user_data_with_the_marker_key_is_saved_inline(build):
+    store, original = MemoryKnowledgeStore(), build()
+
+    await _writer(store).persist("c1", [original])
+
+    (record,) = await _records(store, "c1")
+    assert "stored" not in record
+    assert await store.list(media_root("c1")) == []
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == _line(original)
+    assert event_ref(loaded) == event_ref(original)
+
+
+def _two_clips():
+    request = _request()
+    request.parts.append(_bare(OTHER))
+    return request
+
+
+def _two_files():
+    return ModelResponse(files=[BinaryResult(CLIP), BinaryResult(OTHER)])
+
+
+@pytest.mark.parametrize("build", [_two_clips, _two_files])
+async def test_a_copy_saved_by_the_writer_while_an_attachment_was_missing_loses_nothing(build):
+    store, original = MemoryKnowledgeStore(), build()
+    await _writer(store).persist("c1", [original])
+    expected, reference = _line(original), event_ref(original)
+    path = media_root("c1") + hashlib.sha256(OTHER).hexdigest()
+    encoded = await store.read(path)
+    await store.delete(path)
+
+    (during,) = await ChatEventLog(store).load_current("c1")
+    await _writer(store).persist("c1", [copy.copy(during)])
+    (record,) = await _records(store, "c1")
+    await store.write(path, encoded)
+
+    assert record["stored"] == sorted(hashlib.sha256(data).hexdigest() for data in (CLIP, OTHER))
+    assert "ref" not in record
+    (loaded,) = await ChatEventLog(store).load_current("c1")
+    assert _line(loaded) == expected
+    assert event_ref(loaded) == reference

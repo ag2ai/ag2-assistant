@@ -8,13 +8,14 @@ A missing attachment loads as a note that carries its hash, and is saved as the 
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import logging
 import re
 import weakref
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
 from ag2.context import StreamId
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 DROPPED_SEGMENT_RE = re.compile(r"\.dropped-\d+$")
 
 STORED = "__stored__"
+# Attachments at least this large are stored beside the log; smaller ones stay inline.
+STORE_FROM_BYTES = 64 * 1024
 MISSING_MEDIA = "[Attachment not available: {media_type}]"
 # The ``TextInput`` metadata key holding, as JSON text, the part a note stands for.
 REPLACED_PART = "assistant.replaced_part"
@@ -105,6 +108,51 @@ def _restored(value: Any, stored: dict[str, str | None]) -> Any:
     return {key: _restored(item, stored) for key, item in value.items()}
 
 
+def _detached(value: Any, found: list[tuple[str, bytes]]) -> Any:
+    """``value`` with each large attachment replaced by its marker and added to ``found``.
+
+    Returns ``value`` itself when it holds none; the original is never changed."""
+    if isinstance(value, bytes):
+        if len(value) < STORE_FROM_BYTES:
+            return value
+        digest = hashlib.sha256(value).hexdigest()
+        found.append((digest, value))
+        return {STORED: digest}
+    if isinstance(value, (list, tuple)):
+        items = [_detached(item, found) for item in value]
+        return items if any(a is not b for a, b in zip(items, value, strict=True)) else value
+    if isinstance(value, dict):
+        entries = {key: _detached(item, found) for key, item in value.items()}
+        return entries if any(entries[key] is not value[key] for key in value) else value
+    if isinstance(value, BaseEvent):
+        names = [name for name in value.__dict__ if not name.startswith("_")]
+    elif is_dataclass(value) and not isinstance(value, type):
+        names = [field.name for field in fields(value)]
+    else:
+        return value
+    changed = {
+        name: held
+        for name in names
+        if (held := _detached(getattr(value, name), found)) is not getattr(value, name)
+    }
+    if not changed:
+        return value
+    duplicate = copy.copy(value)
+    for name, held in changed.items():
+        object.__setattr__(duplicate, name, held)
+    return duplicate
+
+
+def _keep_inline(event: BaseEvent) -> None:
+    """Mark an event whose log record holds its attachments; a copy is not marked."""
+    event.__dict__["_inline"] = weakref.ref(event)
+
+
+def _kept_inline(event: BaseEvent) -> bool:
+    marked = event.__dict__.get("_inline")
+    return marked is not None and marked() is event
+
+
 def _noted_digest(encoded: Any) -> str | None:
     """The hash named by base64 note bytes, or None for any other value."""
     if not isinstance(encoded, str) or len(encoded) != _MISSING_BYTES_LENGTH:
@@ -137,29 +185,33 @@ def _replaced_part(note: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _turned_back(value: Any, digests: set[str]) -> Any:
-    """Serialized data with each note replaced by what it stands for, collecting the hashes."""
+def _turned_back(value: Any, digests: set[str], marked: list[Any]) -> Any:
+    """Serialized data with notes turned back, collecting their hashes and any marked dicts."""
     if isinstance(value, list):
-        return [_turned_back(item, digests) for item in value]
+        return [_turned_back(item, digests, marked) for item in value]
     if not isinstance(value, dict):
         return value
+    if STORED in value:
+        marked.append(value)
     if len(value) == 1:
         if (digest := _noted_digest(value.get("__bytes__"))) is not None:
             digests.add(digest)
             return {STORED: digest}
         if isinstance(escaped := value.get(_DICT_MARKER), dict):
             # The keys of an escaped dict are data, so only its values are read.
-            return {_DICT_MARKER: {k: _turned_back(v, digests) for k, v in escaped.items()}}
+            entries = {k: _turned_back(v, digests, marked) for k, v in escaped.items()}
+            return {_DICT_MARKER: entries}
     if value.get("__event__") == _TEXT_INPUT and (part := _replaced_part(value)) is not None:
         digests.add(part["data"][STORED])
         return part
-    return {key: _turned_back(item, digests) for key, item in value.items()}
+    return {key: _turned_back(item, digests, marked) for key, item in value.items()}
 
 
-def _record(event: BaseEvent) -> dict[str, Any]:
+def _record(event: BaseEvent, marked: list[Any]) -> dict[str, Any]:
     """A new record of the event; ``stored`` lists the attachments its notes stood for."""
     digests: set[str] = set()
-    data = _turned_back({"__event__": qualified_name(event), **event.to_dict()}, digests)
+    root = {"__event__": qualified_name(event), **event.to_dict()}
+    data = _turned_back(root, digests, marked)
     record = {"type": data.pop("__event__"), "data": data}
     if digests:
         record["stored"] = sorted(digests)
@@ -192,21 +244,71 @@ class _Held:
 class StoredMediaLog(EventLogWriter):
     """Load event logs in either form. ``media=False`` leaves stored attachments empty.
 
-    An event with stored attachments is saved again as the record it came from."""
+    ``store_media`` says whether large attachments of new events are stored. An event already
+    in a log is saved again in the form it has there."""
 
-    def __init__(self, store: KnowledgeStore, *, media: bool = True) -> None:
+    def __init__(
+        self,
+        store: KnowledgeStore,
+        *,
+        media: bool = True,
+        store_media: Callable[[], bool] = lambda: False,
+    ) -> None:
         super().__init__(store)
         self._media = media
+        self._store_media = store_media
 
     async def persist(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
-        """Write the events as the stream's log."""
+        """Write the events as the stream's log, new stored attachments first."""
         root = media_root(stream_id)
         lines = [await self._line(event, root) for event in events]
         await self._store.write(f"{LOG_PREFIX}{stream_id}.jsonl", "\n".join(lines))
 
     async def _line(self, event: BaseEvent, root: str) -> str:
         record = self._held_record(event, root)
-        return json.dumps(record if record is not None else _record(event), default=str)
+        if record is None and self._store_media() and not _kept_inline(event):
+            record = await self._stored_record(event, root)
+        if record is None:
+            record = _record(event, [])
+            if "stored" not in record:
+                _keep_inline(event)
+        return json.dumps(record, default=str)
+
+    async def _stored_record(self, event: BaseEvent, root: str) -> dict[str, Any] | None:
+        """Store the event's large attachments; None if it has none, cannot be marked, or fails.
+
+        A record with attachments that were missing has no reference."""
+        found: list[tuple[str, bytes]] = []
+        detached = await asyncio.to_thread(_detached, event, found)
+        if not found:
+            return None
+        marked: list[Any] = []
+        record = _record(detached, marked)
+        if len(marked) != len(found):
+            return None
+        attachments = dict(found)
+        try:
+            for digest, data in attachments.items():
+                existing = await self._store.read(root + digest)
+                if existing is None or not await asyncio.to_thread(_intact, existing, digest):
+                    encoded = await asyncio.to_thread(base64.b64encode, data)
+                    await self._store.write(root + digest, encoded.decode("ascii"))
+        except Exception as exc:
+            logger.warning("Attachments stay in the chat log: %s", type(exc).__name__)
+            return None
+        noted = record.get("stored", [])
+        record["stored"] = sorted({*attachments, *noted})
+        if noted:
+            return record
+        ref = await asyncio.to_thread(event_ref, event)
+        record["ref"] = ref
+        record = json.loads(json.dumps(record, default=str))
+        pin_ref(event, ref)
+        self._hold(event, record, root, complete=True)
+        return record
+
+    def _hold(self, event: BaseEvent, record: dict[str, Any], root: str, complete: bool) -> None:
+        event.__dict__["_held"] = _Held(weakref.ref(event), record, self._store, root, complete)
 
     def _held_record(self, event: BaseEvent, root: str) -> dict[str, Any] | None:
         """The event's stored record, if it is valid here or all that is left of the event."""
@@ -231,7 +333,9 @@ class StoredMediaLog(EventLogWriter):
         name, data = record["type"], record["data"]
         digests = record.get("stored")
         if not digests:
-            return _build(name, data, {})
+            event = _build(name, data, {})
+            _keep_inline(event)
+            return event
         fetched: dict[str, str | None] = {}
         if self._media or not record.get("ref"):
             fetched = {digest: await self._fetch(root, digest) for digest in digests}
@@ -240,7 +344,7 @@ class StoredMediaLog(EventLogWriter):
         if not record.get("ref") and None not in fetched.values():
             record["ref"] = event_ref(event if self._media else _build(name, data, fetched))
         complete = self._media and None not in fetched.values()
-        event.__dict__["_held"] = _Held(weakref.ref(event), record, self._store, root, complete)
+        self._hold(event, record, root, complete)
         if record.get("ref"):
             pin_ref(event, record["ref"])
         return event
