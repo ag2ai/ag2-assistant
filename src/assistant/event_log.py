@@ -319,9 +319,16 @@ class StoredMediaLog(EventLogWriter):
 
     async def persist(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> None:
         """Write the events as the stream's log, new stored attachments first."""
+        await self.write(stream_id, await self.text(stream_id, events))
+
+    async def text(self, stream_id: StreamId, events: Iterable[BaseEvent]) -> str:
+        """The log text of the events, whose new large attachments are stored first."""
         root = media_root(stream_id)
-        lines = [await self._line(event, root) for event in events]
-        await self._store.write(f"{LOG_PREFIX}{stream_id}.jsonl", "\n".join(lines))
+        return "\n".join([await self._line(event, root) for event in events])
+
+    async def write(self, stream_id: StreamId, text: str) -> None:
+        """Replace the stream's log with ``text``."""
+        await self._store.write(f"{LOG_PREFIX}{stream_id}.jsonl", text)
 
     async def _line(self, event: BaseEvent, root: str) -> str:
         record = self._held_record(event, root)
