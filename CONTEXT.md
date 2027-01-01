@@ -430,6 +430,20 @@ outranks the needs-input float — a starred task that needs input stays in the
 Starred section, its row's status icon still signalling the request.
 _Avoid_: pinned, favorite
 
+## Tasks
+
+**Task**:
+A standing instruction or rule that can be run repeatedly. A prompt Task asks the
+assistant to act; a **Price Watch** checks a quote.
+
+**Price Watch**:
+A **Task** that compares one exact ticker and quote currency from a saved **Card
+instance** against a threshold. Its first valid price is the baseline.
+
+**Run**:
+One execution of a **Task**. A prompt Run has a **Chat**; a Price Watch Run records
+an observation or a failure without an assistant **Turn**.
+
 ## Connections
 
 **Connection**:

@@ -13,6 +13,7 @@ from typing import Any
 
 from ag2.knowledge import SqliteKnowledgeStore
 
+from assistant.card_sources.watch import BoundPriceWatch
 from assistant.storage import SerialStore as _SerialStore
 from assistant.storage import new_id, now_iso
 from assistant.tasks.model import (
@@ -71,6 +72,7 @@ class TaskStore:
         origin_chat: str | None = None,
         description: str = "",
         recall_depth: int = 0,
+        price_watch: BoundPriceWatch | None = None,
     ) -> Task:
         sched = schedule or manual_schedule()
         task = Task(
@@ -83,6 +85,7 @@ class TaskStore:
             origin_chat=origin_chat,
             description=description,
             recall_depth=recall_depth,
+            price_watch=price_watch,
             next_run_at=compute_next_run(sched, _now_dt()),
             created_at=now_iso(),
             updated_at=now_iso(),

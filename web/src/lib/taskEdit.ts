@@ -9,6 +9,24 @@
 // the profile grant. Editing buffers an intended effective mode per folder; on Save we
 // diff it against the current grant reality and replay create/set-grant/revoke ops.
 
+// Compare decimal spellings without rounding the input through Number first.
+function decimalKey(text: string): string {
+  const [mantissa, exponent = '0'] = text.toLowerCase().split('e')
+  const [whole, fraction = ''] = mantissa.replace(/^[+-]/, '').split('.')
+  const digits = (whole + fraction).replace(/^0+/, '')
+  if (!digits) return '0'
+  return `${digits.replace(/0+$/, '')}e${Number(exponent) - fraction.length + digits.length}`
+}
+
+export function watchThreshold(text: string): number | undefined {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return undefined
+  const value = Number(text)
+  if (!Number.isFinite(value) || decimalKey(text) !== decimalKey(String(value))) return undefined
+  // JSON encodes some large integers with different final digits than their binary value.
+  if (Number.isInteger(value) && !String(value).includes('e') && BigInt(value) !== BigInt(String(value))) return undefined
+  return value
+}
+
 // A folder's grant mode at one scope; `none` is a block, null is no grant there.
 export type TaskFolderMode = 'read' | 'read_write' | 'none'
 

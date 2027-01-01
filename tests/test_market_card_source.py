@@ -1,7 +1,5 @@
 """MarketBoard data conversion and backend source requests."""
 
-import json
-
 import httpx
 
 from assistant.cards.bundled.marketboard import (
@@ -145,7 +143,8 @@ def test_market_source_resolves_names_and_preserves_the_requested_order():
         )
 
     with client(respond) as http:
-        result = json.loads(fetch_quotes("Toyota,AAPL", "Watchlist", client=http))
+        result = fetch_quotes("Toyota,AAPL", "Watchlist", client=http)
+        assert isinstance(result, dict)
         assert result["title"] == "Watchlist"
         assert [quote["symbol"] for quote in result["quotes"]] == ["7203.T", "AAPL"]
         assert all(quote["changePercent"] == 10 for quote in result["quotes"])

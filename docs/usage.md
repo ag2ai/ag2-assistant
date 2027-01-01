@@ -875,13 +875,13 @@ Chats are persisted locally in `~/.ag2assistant/chats.db`.
 
 ## Tasks — standing jobs on a schedule
 
-A **task** is just a name, a prompt, an optional per-task model, and a schedule
+A **prompt task** has a name, a prompt, an optional per-task model, and a schedule
 — **manual** (on demand only), **once** (a single future run), or **cron**
 (recurring), with UI presets for hourly/daily/weekly/weekdays plus a raw cron
 field for anything else. Create one from the **Tasks** tab in the web app, or
 ask the agent to do it from any chat or channel (see below).
 
-Every **run** of a task is a real chat, on its own stream
+Every **run** of a prompt task is a real chat, on its own stream
 (`task-run:{run_id}`): open it to watch the agent work live, send a message
 mid-run to steer it, hit **Stop** to end it early (keeping whatever it already
 produced), or keep chatting in it after it finishes.
@@ -914,6 +914,29 @@ sends me a morning news digest at 8am"*, or *"Run my news digest task now"* —
 the agent manages tasks with the same six operations (list, get, create,
 update, run now, delete) the UI uses. (This is a gateway/channel capability;
 the single-shot `ag2-assistant agent` CLI command doesn't carry task tools.)
+
+### Price watches
+
+1. Save a MarketBoard card in **Files**. The quotes source must retain the full
+   MarketBoard result fields (`title`, `source`, `quotes`, `currency`, `status`,
+   `asOf`). The saved file must have no hard links. The path from the install
+   root through the Profile and workspace to the file must not contain symlinks.
+2. In **Tasks → New task**, choose **Price watch**. Select the saved card, its
+   quotes source and a ticker. Use exact ticker symbols in the source, not
+   company names. Use uppercase tickers unless the saved quotes confirm the
+   exact spelling. A partial set of saved quotes doesn't hide uppercase tickers.
+   Enter the exact three-letter quote currency and a threshold condition, such
+   as `NVDA < 150 USD`. Fractional and exponential notation are supported. Both
+   the editor and the Gateway reject thresholds that would silently round to a
+   different number.
+3. Click **Save**. Leave the name blank to use the rule as the name.
+4. Click **Check now** to fetch a fresh price. **History** shows the result and
+   time of each check. The first valid price sets the baseline, even if the
+   condition already holds. A failed check leaves the last valid price intact.
+
+Checks are manual. They don't call a model, open a Chat or send alerts. Recreate
+the watch to change the rule or after moving, editing or replacing the saved file.
+Deleting the watch leaves the file intact.
 
 ## How It Works
 

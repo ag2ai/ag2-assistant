@@ -597,9 +597,11 @@
               <button class="cmitem" role="menuitem" onclick={() => startTaskRename(t)}>
                 <Icon name="pencil" size={14} /> Rename
               </button>
-              <button class="cmitem" role="menuitem" onclick={() => toggleTaskPause(t)}>
-                <Icon name={t.paused ? 'play' : 'pause'} size={14} /> {t.paused ? 'Enable' : 'Disable'}
-              </button>
+              {#if !t.price_watch}
+                <button class="cmitem" role="menuitem" onclick={() => toggleTaskPause(t)}>
+                  <Icon name={t.paused ? 'play' : 'pause'} size={14} /> {t.paused ? 'Enable' : 'Disable'}
+                </button>
+              {/if}
               <button class="cmitem" role="menuitem" onclick={() => editTask(t)}>
                 <Icon name="pencil" size={14} /> Edit…
               </button>

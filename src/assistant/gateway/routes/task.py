@@ -1,20 +1,14 @@
-"""Tasks (standing configuration), their runs, and the durable HITL inquiries a
-run blocks on. Each run is a chat on the stream ``task-run:<id>``.
+"""Tasks, their runs and the durable HITL inquiries a prompt run can block on.
+Task permissions live in routes/permission.py alongside their schema contract."""
 
-Pairs with gateway/schemas/task.py (the response models) and
-web/src/schemas/task.ts (their zod twins) — same file name in all three trees.
+import json
+from decimal import Decimal, InvalidOperation
 
-The two ``/tasks/{task_id}/permissions`` routes are NOT here: their zod twin
-(``TaskRules``) lives in permission.ts, so they sit in routes/permission.py.
-``/hitl/pending`` is here for the same reason in reverse — it reads a registry
-this module otherwise knows nothing about, but ``HitlPending`` is declared in
-task.ts, and the client renders its rows in the same strip as the inquiries.
-"""
-
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
+from assistant.card_sources.watch import PriceWatch, watch_options
 from assistant.gateway.profile_manager import ProfileRuntime
 from assistant.gateway.routes.deps import GatewayDeps
 from assistant.gateway.schemas import (
@@ -27,21 +21,39 @@ from assistant.gateway.schemas import (
     TaskEnvelopeResponse,
     TaskListResponse,
 )
+from assistant.gateway.schemas.task import PriceWatchSources
 from assistant.tasks import TaskStoreCorruptionError
 
 
 class TaskCreate(BaseModel):
-    # Empty name triggers the service's cheap-model auto-naming from the prompt.
     name: str = ""
-    prompt: str
+    prompt: str = ""
+    price_watch: PriceWatch | None = None
+    watch_revision: str | None = None
     model: str | None = None
     schedule: dict | None = None
     description: str = ""
     recall_depth: int = 0
 
 
+def _validate_threshold(body: bytes, threshold: int | float) -> None:
+    """Compare the original JSON number with the browser's round-trip decimal spelling."""
+    raw = json.loads(body, parse_float=str)["price_watch"]["threshold"]
+    try:
+        original = Decimal(raw)
+        value = float(threshold)
+    except (InvalidOperation, OverflowError) as exc:
+        raise ValueError("Threshold is out of range") from exc
+    if not original.is_finite() or original != Decimal(str(value)):
+        raise ValueError("Enter a finite threshold that can be saved without rounding")
+    # Below 1e21 the browser serializes integral values as JSON integers, not exponents.
+    if value.is_integer() and abs(value) < 1e21 and original != int(value):
+        raise ValueError("Threshold would round to a different integer")
+
+
 class TaskPatch(BaseModel):
     name: str | None = None
+    price_watch: PriceWatch | None = None  # rejected by the service: rules are immutable
     prompt: str | None = None
     model: str | None = None  # "" clears back to the profile default
     schedule: dict | None = None
@@ -65,14 +77,31 @@ def build_profile_router(d: GatewayDeps, get_runtime) -> APIRouter:
         """Task rows for the drawer (needs-input first, then newest)."""
         return {"tasks": await runtime.require_tasks().list_tasks()}
 
-    @r.post("/tasks", response_model=NewTaskEnvelopeResponse)
-    async def create_task(req: TaskCreate, runtime: ProfileRuntime = Depends(get_runtime)):
-        """Create a task; empty ``name`` auto-generates one from the prompt
-        (service-side). 422 with {error} on a bad schedule/model."""
+    @r.get("/tasks/price-watch/sources", response_model=PriceWatchSources)
+    async def watch_sources(path: str, runtime: ProfileRuntime = Depends(get_runtime)):
         try:
+            revision, sources = watch_options(runtime.require_gateway().card_sources, path)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        return {"revision": revision, "sources": sources}
+
+    @r.post("/tasks", response_model=NewTaskEnvelopeResponse)
+    async def create_task(
+        req: TaskCreate, request: Request, runtime: ProfileRuntime = Depends(get_runtime)
+    ):
+        """Create a prompt task or a manual price watch."""
+        if req.price_watch is None and "prompt" not in req.model_fields_set:
+            return JSONResponse(
+                {"error": "A task requires a prompt or price watch"}, status_code=422
+            )
+        try:
+            if req.price_watch is not None:
+                _validate_threshold(await request.body(), req.price_watch.threshold)
             task = await runtime.require_tasks().create_task(
                 name=req.name,
                 prompt=req.prompt,
+                price_watch=req.price_watch,
+                selected_revision=req.watch_revision,
                 model=req.model,
                 schedule=req.schedule,
                 description=req.description,
