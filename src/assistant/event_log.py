@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields, is_dataclass
@@ -87,8 +88,16 @@ def _hashed(value: Any) -> Any:
     return {key: _hashed(item) for key, item in value.items()}
 
 
+def _shows_note(event: BaseEvent) -> bool:
+    """Whether a loaded event has a note where its record has an attachment."""
+    held = event.__dict__.get("_held")
+    if held is None or held.event() is not event or held.complete:
+        return False
+    return "stored" in _record(event, [])
+
+
 def unique_events(events: Iterable[BaseEvent]) -> list[BaseEvent]:
-    """Each event once, oldest first; a complete event replaces one missing an attachment."""
+    """Each event once, oldest first; one with a note never replaces another."""
     referenced = [(event_ref(event), event) for event in events]
     complete: dict[str, str] = {}
     for ref, event in referenced:
@@ -100,7 +109,7 @@ def unique_events(events: Iterable[BaseEvent]) -> list[BaseEvent]:
     unique: dict[str, BaseEvent] = {}
     for ref, event in referenced:
         key = complete.get(ref, ref)
-        if key == ref or key not in unique:
+        if key not in unique or (key == ref and not _shows_note(event)):
             unique[key] = event
     return sorted(unique.values(), key=lambda event: event.created_at)
 
@@ -406,28 +415,41 @@ class StoredMediaLog(EventLogWriter):
         pin_ref(event, record.get("ref") or _partial_ref(record))
         return event
 
-    async def regained(self, stream_id: StreamId, data: dict[str, Any]) -> dict[str, Any]:
-        """A chat's serialized event, with the attachments its notes stand for if readable now."""
+    async def regained(
+        self, stream_id: StreamId, data: dict[str, Any], tried: dict[str, float], wait: float
+    ) -> dict[str, Any]:
+        """A chat's serialized event, with the attachments its notes stand for if readable now.
+
+        ``tried`` holds when each missing one was last read; it is read again after ``wait`` s."""
         digests: set[str] = set()
         _turned_back(data, digests, [])
-        if not digests:
-            return data
         root = media_root(stream_id)
-        fetched = {digest: await self._fetch(root, digest) for digest in digests}
+        fetched: dict[str, str | None] = dict.fromkeys(digests)
+        for digest in digests:
+            last = tried.get(digest)
+            if last is not None and time.monotonic() - last < wait:
+                continue
+            fetched[digest] = await self._fetch(root, digest, warn=last is None)
+            if fetched[digest] is None:
+                tried[digest] = time.monotonic()
+            else:
+                tried.pop(digest, None)
         if not any(fetched.values()):
             return data
         return _restored(_turned_back(data, set(), [], escape=True), fetched)
 
-    async def _fetch(self, root: str, digest: str) -> str | None:
+    async def _fetch(self, root: str, digest: str, *, warn: bool = True) -> str | None:
         """One stored attachment as base64, or None when missing or damaged."""
+        level = logging.WARNING if warn else logging.DEBUG
         try:
             encoded = await self._store.read(root + digest)
         except Exception as exc:
-            logger.warning("A stored attachment could not be read: %s", type(exc).__name__)
+            logger.log(level, "A stored attachment could not be read: %s", type(exc).__name__)
             return None
         if encoded is not None and await asyncio.to_thread(_intact, encoded, digest):
             return encoded
-        logger.warning(
+        logger.log(
+            level,
             "A stored attachment is %s; the chat continues without it",
             "missing" if encoded is None else "damaged",
         )

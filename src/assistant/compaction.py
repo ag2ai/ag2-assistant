@@ -191,6 +191,8 @@ class CompactionLimits:
     target_ratio: float = 0.5
     checkpoint_ratio: float = 0.25
     summary_max_tokens: int = 2_000
+    # How long a missing attachment waits before it is read again within a turn.
+    media_retry_seconds: float = 30
 
 
 class ContextBudgetError(ValueError):
@@ -394,6 +396,8 @@ class CompactionSession:
     required_skills: set[str] = field(default_factory=set)
     excerpt_sources: set[str] = field(default_factory=set)
     excerpts: dict[str, tuple[int, ToolResultEvent]] = field(default_factory=dict)
+    # When each attachment still missing from the checkpoint's request was last read.
+    missing_media: dict[str, float] = field(default_factory=dict)
     # Applied to the guarded events just before the provider call, never to checkpoint sources.
     trim: Callable[[Sequence[BaseEvent]], list[BaseEvent]] | None = None
 
@@ -424,19 +428,23 @@ class CheckpointCompact:
         session = context.dependencies.get(CompactionSession)
         if session is None or session.record is None or not session.changed:
             return events
-        await self.regain(session, context)
+        await self.regain(session, context, wait=0)
         projected = self.project(events, session.record)
         retained = {event_ref(event) for event in projected}
         telemetry = [e for e in events if not is_conversational(e) and event_ref(e) not in retained]
         return [*projected, *telemetry]
 
-    async def regain(self, session: CompactionSession, context) -> None:
-        """Put back attachments missing from the checkpoint's request, once they can be read."""
+    async def regain(self, session: CompactionSession, context, *, wait: float) -> None:
+        """Put back attachments missing from the checkpoint's request, once they can be read.
+
+        One that is still missing is read again only after ``wait`` seconds."""
         record = session.record
         if record is None or record.latest_request is None:
             return
         log = StoredMediaLog(session.store)
-        request = await log.regained(context.stream.id, record.latest_request)
+        request = await log.regained(
+            context.stream.id, record.latest_request, session.missing_media, wait
+        )
         if request is not record.latest_request:
             session.record = record.model_copy(update={"latest_request": request})
 
@@ -645,7 +653,7 @@ class CheckpointCompact:
                         name=name, resource="SKILL.md", text=body
                     )
             raw = list(await context.stream.history.get_events())
-        await self.regain(session, context)
+        await self.regain(session, context, wait=self.limits.media_retry_seconds)
         original = self.project(events, session.record)
         source = self.deduplicate(original, session)
         protected = self.skill_events(source, session)

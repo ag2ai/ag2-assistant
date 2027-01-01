@@ -27,9 +27,9 @@ from ag2.knowledge.log import EventLogWriter
 from ag2.stream import MemoryStream
 from pydantic import BaseModel
 
-from assistant.compaction import CHECKPOINT_SCHEMA, load_checkpoint
+from assistant.compaction import CHECKPOINT_SCHEMA, CompactionLimits, load_checkpoint
 from assistant.config import Config, apply_env_overrides
-from assistant.event_log import StoredMediaLog, event_ref, media_root
+from assistant.event_log import StoredMediaLog, event_ref, media_root, unique_events
 from assistant.gateway.core import Gateway
 from assistant.gateway.history import ChatEventLog, event_page
 from assistant.memory import build_compaction_config
@@ -841,7 +841,8 @@ async def test_a_checkpoint_regains_its_requests_attachment_within_the_turn(back
         for n in range(6)
     ]
     config = CheckpointTestConfig(*rounds, ToolCallEvent(name="recover"), "done")
-    knowledge = build_compaction_config(max_tokens=12_000, store=store, store_media=True)
+    limits = CompactionLimits(max_tokens=12_000, media_retry_seconds=0)
+    knowledge = build_compaction_config(limits=limits, store=store, store_media=True)
     agent = compacting_agent(config, knowledge, tools=[work, recover])
 
     await agent.ask(*during.parts, stream=stream)
@@ -853,3 +854,55 @@ async def test_a_checkpoint_regains_its_requests_attachment_within_the_turn(back
     assert _clips(turns[-2]) == []
     assert _clips(turns[-1]) == ([CLIP] if back else [])
     assert _clips(await stream.history.get_events()) == ([CLIP] if back else [])
+
+
+@pytest.mark.parametrize("damage", [None, "bm90IHRoZSBjbGlw"])
+async def test_a_missing_attachment_is_not_read_again_before_every_model_call(damage, caplog):
+    store, stream = CountingStore(), MemoryStream()
+    await _writer(store).persist(stream.id, [_request("describe the clip")])
+    path = media_root(stream.id) + hashlib.sha256(CLIP).hexdigest()
+    await store.delete(path)
+    if damage is not None:
+        await store.write(path, damage)
+    (during,) = await ChatEventLog(store).load_current(stream.id)
+
+    @tool
+    def work(text: str) -> str:
+        return "worked"
+
+    rounds = [
+        ToolCallEvent(name="work", arguments=json.dumps({"text": str(n) * 10_000}))
+        for n in range(6)
+    ]
+    rounds += [ToolCallEvent(name="work", arguments=json.dumps({"text": "x"})) for _ in range(5)]
+    config = CheckpointTestConfig(*rounds, "done")
+    limits = CompactionLimits(max_tokens=12_000, media_retry_seconds=3_600)
+    knowledge = build_compaction_config(limits=limits, store=store, store_media=True)
+    agent = compacting_agent(config, knowledge, tools=[work])
+    store.reads.clear()
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="assistant.event_log"):
+        await agent.ask(*during.parts, stream=stream)
+
+    record = await load_checkpoint(store, stream.id)
+    assert NOTE in json.dumps(record.latest_request)
+    assert store.reads.count(path) == 2
+    assert caplog.text.count("the chat continues without it") == 1
+
+
+@pytest.mark.parametrize("live_first", [False, True])
+async def test_history_shows_the_saved_event_over_a_loaded_one_with_a_note(live_first):
+    store, original = FlakyStore(), _request()
+    await _writer(store).persist("c1", [original])
+    store.failing = True
+    (live,) = await ChatEventLog(store).load_current("c1")
+    store.failing = False
+    (saved,) = await ChatEventLog(store).load_current("c1")
+
+    (shown,) = unique_events([live, saved] if live_first else [saved, live])
+    (replayed,) = await ChatEventLog(store).replay("c1", [live])
+
+    assert _attachments(shown) == [CLIP]
+    assert isinstance(replayed.parts[1], BinaryInput)
+    assert event_ref(replayed) == event_ref(original)
