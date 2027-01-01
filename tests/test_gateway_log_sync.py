@@ -8,6 +8,8 @@ import pytest
 from ag2.events import ModelMessage, ModelResponse
 from ag2.knowledge.constants import LOG_PREFIX
 
+from assistant.events import TurnCompleted
+from assistant.gateway.history import ChatEventLog
 from tests.support.apps import real_gateway
 from tests.support.fakes import TransientChatEventLog, fake_agent_factory
 
@@ -299,3 +301,110 @@ async def test_failed_first_open_retries_and_keeps_the_sidebar_status(config, st
     finally:
         await reader.close()
         await writer.close()
+
+
+class InterruptedChatEventLog(ChatEventLog):
+    """The real chat log, whose first save of a completed turn is followed by ``then``."""
+
+    def __init__(self, store, *, then=None, **options):
+        super().__init__(store, **options)
+        self.saved: list[str] = []
+        self.stopped = False
+        self._then = then
+
+    async def text(self, stream_id, events):
+        if self.stopped:
+            raise OSError("the process has stopped")
+        return await super().text(stream_id, events)
+
+    async def write(self, stream_id, text):
+        await super().write(stream_id, text)
+        self.saved.append(text)
+        if self._then is not None and "TurnCompleted" in text:
+            then, self._then = self._then, None
+            await then(self, stream_id)
+
+
+def interrupted_gateway(config, then=None):
+    """A gateway over an InterruptedChatEventLog, and a getter for that log."""
+    logs: list[InterruptedChatEventLog] = []
+
+    def chat_log(store, **options):
+        logs.append(InterruptedChatEventLog(store, then=then, **options))
+        return logs[-1]
+
+    return gateway(config, chat_log_factory=chat_log), lambda: logs[-1]
+
+
+async def test_a_turn_never_writes_the_same_log_twice(config):
+    gw, log = interrupted_gateway(config)
+    await gw.start()
+    try:
+        await gw.send_message("one", chat_id="c1")
+        await gw.send_message("two", chat_id="c1")
+        stored = await gw._event_store.read(f"{LOG_PREFIX}c1.jsonl")
+    finally:
+        await gw.close()
+    assert len(log().saved) == len(set(log().saved))
+    assert log().saved[-1] == stored
+    assert stored.count("TurnStarted") == stored.count("TurnCompleted") == 2
+
+
+@pytest.mark.parametrize("change", ["edit", "delete"])
+async def test_a_log_another_process_changed_is_saved_again(config, change):
+    async def other_process(log, stream_id):
+        path = f"{LOG_PREFIX}{stream_id}.jsonl"
+        if change == "edit":
+            await log._store.write(path, log.saved[0])
+        else:
+            await log._store.delete(path)
+
+    gw, log = interrupted_gateway(config, other_process)
+    await gw.start()
+    try:
+        await gw.send_message("hello", chat_id="c1")
+        stored = await gw._event_store.read(f"{LOG_PREFIX}c1.jsonl")
+    finally:
+        await gw.close()
+    assert stored is not None and "TurnCompleted" in stored
+    assert stored == log().saved[-1]
+
+
+async def test_a_stop_after_the_completed_turn_was_saved_loses_no_events(config):
+    async def stop(log, stream_id):
+        log.stopped = True
+
+    gw, log = interrupted_gateway(config, stop)
+    await gw.start()
+    try:
+        await gw.send_message("hello", chat_id="c1")
+        live = [event.to_dict() for event in await (await gw.stream_for("c1")).history.get_events()]
+    finally:
+        await gw.close()
+
+    restarted = gateway(config)
+    await restarted.start()
+    try:
+        events = await (await restarted.stream_for("c1")).history.get_events()
+        assert [event.to_dict() for event in events] == live
+        assert (await restarted.chat_status("c1"))["status"] == "completed"
+        await restarted.send_message("again", chat_id="c1")
+        assert (await restarted.chat_status("c1"))["status"] == "completed"
+    finally:
+        await restarted.close()
+
+
+async def test_a_change_made_while_a_log_is_saved_is_loaded_next(config):
+    async def other_process(log, stream_id):
+        path = f"{LOG_PREFIX}{stream_id}.jsonl"
+        await log._store.write(path, log.saved[-1].replace('"before"', '"edited"'))
+
+    gw, _ = interrupted_gateway(config, other_process)
+    await gw.start()
+    try:
+        await gw.emit_event("c1", ModelResponse(message=ModelMessage(content="before")))
+        await gw.emit_event("c1", TurnCompleted("c1", turn_id="t1"))
+        events = await (await gw.stream_for("c1")).history.get_events()
+        assert events[0].message.content == "edited"
+    finally:
+        await gw.close()

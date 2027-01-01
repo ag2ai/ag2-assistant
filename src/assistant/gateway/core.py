@@ -1016,11 +1016,17 @@ class Gateway:
         return await self._event_store.read(f"{LOG_PREFIX}{chat_id}.jsonl")
 
     async def _persist_log(self, chat_id: str, stream) -> None:
-        """Write the stream's events as the chat's log and remember the stored text."""
+        """Write the stream's events as the chat's log, unless it already holds them."""
         assert self._writer is not None
         async with self._log_locks.setdefault(chat_id, asyncio.Lock()):
-            await self._writer.persist(chat_id, list(await stream.history.get_events()))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-            self._synced[chat_id] = await self._log_fingerprint(chat_id)
+            events = list(await stream.history.get_events())
+            text = await self._writer.text(chat_id, events)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            digest = await asyncio.to_thread(_log_digest, text)
+            # A log another process changed since is written again.
+            if self._synced.get(chat_id) == digest == await self._log_fingerprint(chat_id):
+                return
+            await self._writer.write(chat_id, text)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            self._synced[chat_id] = digest
 
     async def _log_fingerprint(self, chat_id: str) -> str | None:
         """The sha256 of the chat's stored log, hashed in a worker thread."""
