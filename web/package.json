@@ -27,7 +27,7 @@
     "@ag-ui/client": "^1.0.5",
     "@ag-ui/core": "^1.0.2",
     "dompurify": "^3.5.0",
-    "html-to-image": "^1.11.13",
+    "html-to-image": "^2.3.6",
     "marked": "^18.3.0",
     "three": "^0.187.0",
     "zod": "^4.6.7"
