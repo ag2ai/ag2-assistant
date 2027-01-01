@@ -22,7 +22,14 @@ from ag_ui.core import (
     TextPart,
 )
 
-from assistant.events import Attachment, InquiryRaised, TurnCancelled, TurnFailed, TurnStarted
+from assistant.events import (
+    Attachment,
+    InquiryRaised,
+    TurnCancelled,
+    TurnCompleted,
+    TurnFailed,
+    TurnStarted,
+)
 from assistant.gateway.agui.projection import Projector
 from assistant.gateway.history import event_cursor
 from assistant.gateway.wire import as_drawn
@@ -30,6 +37,7 @@ from assistant.gateway.wire import as_drawn
 _log = logging.getLogger(__name__)
 
 _POLL_S = 0.2
+_TURN_ENDED = (TurnCompleted, TurnFailed, TurnCancelled)
 
 
 @dataclass
@@ -93,15 +101,21 @@ class ChatListener:
         self.projector = Projector()
         self.written: list[Event] = []
         self.error: str | None = None
+        self.in_turn: bool = False
 
     def feed(self, event: BaseEvent) -> list[Event]:
         """The AG-UI events ``event`` becomes, with Cards expanded as a client draws them."""
         if isinstance(event, TurnStarted):
             self.error = None
+            self.in_turn = True
+        elif isinstance(event, TurnCompleted):
+            self.in_turn = False
         elif isinstance(event, TurnFailed):
             self.error = event.error
+            self.in_turn = False
         elif isinstance(event, TurnCancelled):
             self.error = event.reason
+            self.in_turn = False
         return self.projector.feed(
             as_drawn(event, self._gateway.catalog, self._gateway.card_sources)
         )
@@ -141,6 +155,17 @@ def started(thread_id: str, run_id: str) -> Event:
 
 def finished(thread_id: str, run_id: str) -> Event:
     return RunFinishedEvent(thread_id=thread_id, run_id=run_id, outcome=RunFinishedSuccessOutcome())
+
+
+def _close_frame(chat_id: str, run_id: str, listener: ChatListener) -> list[Event]:
+    """Close any open message and emit the terminal AG-UI event for one Turn."""
+    out = list(listener.projector.close())
+    if listener.error is not None:
+        out.append(RunErrorEvent(message=listener.error))
+    else:
+        out.append(finished(chat_id, run_id))
+    listener.error = None
+    return out
 
 
 class ChatRuns:
@@ -206,6 +231,8 @@ class ChatRuns:
                 elif request is not None:
                     listener.error = None
                     turn = self.start(gateway, chat_id, replace(request, request_id=run_id))
+                owned_started = request is None
+                owned_ended = False
                 while True:
                     event = await listener.next()
                     if event is None:
@@ -213,6 +240,20 @@ class ChatRuns:
                         if idle:
                             break
                         continue
+                    if owned_ended:
+                        if (turn is not None and turn.done()) or (
+                            turn is None and isinstance(event, TurnStarted)
+                        ):
+                            break
+                        continue
+                    if isinstance(event, TurnStarted):
+                        if owned_started:
+                            owned_ended = True
+                            if turn is None or turn.done():
+                                break
+                            continue
+                        if event.request_id == run_id:
+                            owned_started = True
                     if isinstance(event, InquiryRaised):
                         for out in listener.projector.close():
                             yield out
@@ -224,9 +265,18 @@ class ChatRuns:
                         return
                     for out in listener.feed(event):
                         yield out
-                while (event := await listener.next(0)) is not None:
+                    if owned_started and isinstance(event, _TURN_ENDED):
+                        owned_ended = True
+                while not owned_ended and (event := await listener.next(0)) is not None:
+                    if isinstance(event, TurnStarted):
+                        if owned_started:
+                            break
+                        if event.request_id == run_id:
+                            owned_started = True
                     for out in listener.feed(event):
                         yield out
+                    if owned_started and isinstance(event, _TURN_ENDED):
+                        break
                 for out in listener.projector.close():
                     yield out
                 if turn is not None and not turn.cancelled() and (error := turn.exception()):
@@ -245,8 +295,10 @@ class ChatRuns:
         events while no Turn is running go out unframed. Ends once ``stop`` is set."""
         async with ChatListener(gateway, chat_id) as listener:
             run_id: str | None = None
+            frame_has_turn = False
             if gateway.is_running(chat_id):
                 run_id = uuid.uuid4().hex
+                frame_has_turn = listener.in_turn or bool(listener.written)
                 yield started(chat_id, run_id)
                 for out in listener.written:
                     yield out
@@ -254,17 +306,29 @@ class ChatRuns:
                 event = await listener.next()
                 if event is None:
                     if run_id is not None and not gateway.is_running(chat_id):
-                        for out in listener.projector.close():
+                        for out in _close_frame(chat_id, run_id, listener):
                             yield out
-                        if listener.error is not None:
-                            yield RunErrorEvent(message=listener.error)
-                        else:
-                            yield finished(chat_id, run_id)
                         run_id = None
+                        frame_has_turn = False
+                    continue
+                if isinstance(event, TurnStarted):
+                    if run_id is not None and frame_has_turn:
+                        for out in _close_frame(chat_id, run_id, listener):
+                            yield out
+                        run_id = None
+                    if run_id is None:
+                        run_id = uuid.uuid4().hex
+                        yield started(chat_id, run_id)
+                    frame_has_turn = True
+                    for item in listener.feed(event):
+                        yield item
                     continue
                 projected = listener.feed(event)
                 if projected and run_id is None and gateway.is_running(chat_id):
                     run_id = uuid.uuid4().hex
+                    frame_has_turn = True
                     yield started(chat_id, run_id)
+                elif run_id is not None and isinstance(event, _TURN_ENDED):
+                    frame_has_turn = True
                 for item in projected:
                     yield item

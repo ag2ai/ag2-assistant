@@ -775,3 +775,192 @@ async def test_reusing_a_turn_request_keeps_each_invocations_correlation(paths):
         runs.release.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         await gateway.close()
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed", "empty", "cancelled"])
+async def test_watch_frames_queued_turns_separately(paths, outcome):
+    config = Config.for_paths(paths)
+    config.gateway.chat_titles = False
+    agent = _Interrupted(outcome, partial=True)
+    gateway = _DelayedTranscriptGateway(
+        config, memory=False, agent_factory=fake_agent_factory(agent)
+    )
+    await gateway.start()
+    raised = asyncio.Event()
+    stream = await gateway.stream_for("c1")
+    stream.where(InquiryRaised).subscribe(lambda event: raised.set())
+    first = asyncio.create_task(gateway.send_message("second", chat_id="c1"))
+    ready = asyncio.Event()
+    terminal_seen = asyncio.Event()
+    resume = asyncio.Event()
+    frames = []
+    watcher = None
+    queued = None
+
+    async def collect():
+        next_started = False
+        next_completed = False
+        async for event in ChatRuns().watch(gateway, "c1"):
+            if event.type == "RUN_STARTED":
+                frames.append({"id": event.run_id, "text": "", "terminal": None})
+                ready.set()
+            elif event.type == "TEXT_MESSAGE_CONTENT":
+                frames[-1]["text"] += event.delta
+            elif event.type in {"RUN_FINISHED", "RUN_ERROR"}:
+                frames[-1]["terminal"] = event.type
+                if next_completed:
+                    return
+            elif event.type == "CUSTOM":
+                if event.name.endswith("TurnStarted"):
+                    next_started = True
+                elif event.name.endswith(("TurnCompleted", "TurnFailed", "TurnCancelled")):
+                    if not next_started:
+                        terminal_seen.set()
+                        await resume.wait()
+                    elif event.name.endswith("TurnCompleted"):
+                        next_completed = True
+
+    try:
+        await asyncio.wait_for(raised.wait(), 5)
+        watcher = asyncio.create_task(collect())
+        await asyncio.wait_for(ready.wait(), 5)
+        if outcome == "cancelled":
+            assert await gateway.cancel_turn("c1")
+        else:
+            agent.answer.set()
+        await asyncio.wait_for(gateway.saving.wait(), 5)
+        await asyncio.wait_for(terminal_seen.wait(), 5)
+        queued = asyncio.create_task(gateway.send_message("third", chat_id="c1"))
+        gateway.save_allowed.set()
+        await asyncio.gather(first, queued, return_exceptions=True)
+        resume.set()
+        await asyncio.wait_for(watcher, 5)
+        assert len(frames) == 2
+        assert frames[0]["terminal"] == ("RUN_FINISHED" if outcome == "success" else "RUN_ERROR")
+        assert frames[1]["terminal"] == "RUN_FINISHED"
+        assert frames[0]["id"] != frames[1]["id"]
+        assert "queued answer" in frames[1]["text"]
+        assert "old partial" not in frames[1]["text"]
+    finally:
+        agent.answer.set()
+        gateway.save_allowed.set()
+        resume.set()
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        await asyncio.gather(
+            *(task for task in (first, queued) if task is not None), return_exceptions=True
+        )
+        await gateway.close()
+
+
+class _PauseBeforeTurnStartedGateway(Gateway):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.before_start = asyncio.Event()
+        self.allow_start = asyncio.Event()
+
+    async def emit_event(self, chat_id, event):
+        if isinstance(event, TurnStarted):
+            self.before_start.set()
+            await self.allow_start.wait()
+        return await super().emit_event(chat_id, event)
+
+
+async def test_watch_join_before_turn_started_keeps_single_frame(paths):
+    config = Config.for_paths(paths)
+    config.gateway.chat_titles = False
+    gateway = _PauseBeforeTurnStartedGateway(
+        config, memory=False, agent_factory=fake_agent_factory(_Agent({}))
+    )
+    await gateway.start()
+    frames = []
+    ready = asyncio.Event()
+
+    async def collect():
+        async for event in ChatRuns().watch(gateway, "c1"):
+            if event.type == "RUN_STARTED":
+                frames.append({"id": event.run_id, "terminal": None})
+                ready.set()
+            elif event.type in {"RUN_FINISHED", "RUN_ERROR"}:
+                frames[-1]["terminal"] = event.type
+                return
+
+    turn = asyncio.create_task(gateway.send_message("hello", chat_id="c1"))
+    watcher = None
+    try:
+        await asyncio.wait_for(gateway.before_start.wait(), 5)
+        watcher = asyncio.create_task(collect())
+        await asyncio.wait_for(ready.wait(), 5)
+        gateway.allow_start.set()
+        await asyncio.wait_for(turn, 5)
+        await asyncio.wait_for(watcher, 5)
+        assert len(frames) == 1
+        assert frames[0]["terminal"] == "RUN_FINISHED"
+    finally:
+        gateway.allow_start.set()
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        await asyncio.gather(turn, return_exceptions=True)
+        await gateway.close()
+
+
+@pytest.mark.parametrize("foreign_outcome", ["failed", "cancelled"])
+async def test_owned_run_ignores_later_queued_turn_failure_during_drain(paths, foreign_outcome):
+    config = Config.for_paths(paths)
+    config.gateway.chat_titles = False
+    agent = _Interrupted(foreign_outcome, partial=True)
+    gateway = Gateway(config, memory=False, agent_factory=fake_agent_factory(agent))
+    await gateway.start()
+    body = RunAgentInput(
+        thread_id="c1",
+        run_id="owned-1",
+        state={},
+        messages=[],
+        tools=[],
+        context=[],
+        forwarded_props={},
+    )
+    raised = asyncio.Event()
+    stream = await gateway.stream_for("c1")
+    stream.where(InquiryRaised).subscribe(lambda event: raised.set())
+    owned_done = asyncio.Event()
+    resume = asyncio.Event()
+    events = []
+    foreign = None
+
+    async def collect():
+        async for event in ChatRuns().run(
+            gateway, "c1", body, TurnRequest(text="first"), answer=None
+        ):
+            events.append(event)
+            if event.type == "CUSTOM" and event.name.endswith("TurnCompleted"):
+                owned_done.set()
+                await resume.wait()
+
+    runner = asyncio.create_task(collect())
+    try:
+        await asyncio.wait_for(owned_done.wait(), 5)
+        foreign = asyncio.create_task(gateway.send_message("second", chat_id="c1"))
+        await asyncio.wait_for(raised.wait(), 5)
+        if foreign_outcome == "cancelled":
+            assert await gateway.cancel_turn("c1")
+        else:
+            agent.answer.set()
+        await asyncio.gather(foreign, return_exceptions=True)
+        resume.set()
+        await asyncio.wait_for(runner, 5)
+        assert events[-1].type == "RUN_FINISHED"
+        text = "".join(e.delta for e in events if e.type == "TEXT_MESSAGE_CONTENT")
+        assert "previous answer" in text
+        assert "old partial" not in text
+    finally:
+        agent.answer.set()
+        resume.set()
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+        if foreign is not None:
+            await asyncio.gather(foreign, return_exceptions=True)
+        await gateway.close()
